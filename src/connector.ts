@@ -16,6 +16,7 @@ import { deriveThreadTitle } from "./discord/format.ts";
 import { DiscordRenderer, type RenderTarget } from "./discord/renderer.ts";
 import { type DiscordContext, type DiscordRest, DiscordRpcServer } from "./discord/rpc.ts";
 import { OperatorLog } from "./diagnostics.ts";
+import { ModelProxy } from "./model/proxy.ts";
 import { route, type RoutedRequest, selectPolicy } from "./route.ts";
 
 const attempt = <A>(work: () => Promise<A>) => Effect.tryPromise({ try: work, catch: (error) => error });
@@ -99,6 +100,12 @@ export function runConnector(options: { token: string; config: ConnectorConfig }
       Effect.sync(() => new DiscordRpcServer(client.rest as unknown as DiscordRest, options.config.limits.rpcBytes)),
       (rpc) => Effect.promise(() => rpc.close()),
     );
+    const models = Object.values(options.config.policies).some((policy) => policy.modelAccess.size)
+      ? yield* Effect.acquireRelease(
+        Effect.sync(() => new ModelProxy()),
+        (models) => Effect.promise(() => models.close()),
+      )
+      : undefined;
     const log = new OperatorLog();
     yield* Effect.promise(() => log.record("connector", "connector.started"));
     const fibers = yield* FiberMap.make<string>();
@@ -113,7 +120,7 @@ export function runConnector(options: { token: string; config: ConnectorConfig }
         void work.target.send({ content: "Agent queue is full. Try again later.", allowedMentions: { parse: [] } });
         return;
       }
-      const owned = semaphore.withPermits(1)(task(work, options.config, rpc, log)).pipe(
+      const owned = semaphore.withPermits(1)(task(work, options.config, rpc, models, log)).pipe(
         Effect.scoped,
         Effect.matchEffect({
           onFailure: (error) =>
@@ -296,7 +303,13 @@ async function interactionWork(
   };
 }
 
-function task(work: Work, config: ConnectorConfig, rpc: DiscordRpcServer, log: OperatorLog) {
+function task(
+  work: Work,
+  config: ConnectorConfig,
+  rpc: DiscordRpcServer,
+  models: ModelProxy | undefined,
+  log: OperatorLog,
+) {
   return Effect.gen(function* () {
     const activeAt = performance.now();
     const observations: Array<{ stage: string; childUs: number; receivedMs: number; logWriteMs?: number }> = [];
@@ -329,6 +342,17 @@ function task(work: Work, config: ConnectorConfig, rpc: DiscordRpcServer, log: O
         (grant) => Effect.sync(() => grant.revoke()),
       )
       : undefined;
+    const modelGrants: Record<string, { origin: string; token: string }> = Object.create(null);
+    for (const name of new Set([work.context.policy, ...Object.values(policy.imports).map((item) => item.policy)])) {
+      const access = config.policies[name].modelAccess;
+      if (!access.size) continue;
+      if (!models) return yield* Effect.fail(new Error("model proxy is unavailable"));
+      const grant = yield* Effect.acquireRelease(
+        Effect.sync(() => models.grant(access)),
+        (grant) => Effect.sync(() => grant.revoke()),
+      );
+      modelGrants[name] = grant.config;
+    }
     const target: RenderTarget = work.typingChannel || config.profiling
       ? {
         send: async (options) => {
@@ -371,6 +395,7 @@ function task(work: Work, config: ConnectorConfig, rpc: DiscordRpcServer, log: O
       input: work.input,
       override: work.override,
       discord: grant,
+      modelGateways: modelGrants,
       profile: config.profiling,
     }).pipe(
       Stream.runForEach((event) => {

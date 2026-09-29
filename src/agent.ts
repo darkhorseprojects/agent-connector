@@ -86,6 +86,7 @@ export function runAgent(options: {
   input: string;
   override: Readonly<Record<string, unknown>>;
   discord?: DiscordGrant;
+  modelGateways: Readonly<Record<string, { origin: string; token: string }>>;
   profile: boolean;
 }) {
   return Stream.unwrap(Effect.gen(function* () {
@@ -96,7 +97,12 @@ export function runAgent(options: {
       imports.push({
         name,
         agent: yield* makePolicyAgent(policy),
-        config: invocationConfig(policy, { ...options.context, policy: value.policy }, value.config),
+        config: invocationConfig(
+          policy,
+          { ...options.context, policy: value.policy },
+          value.config,
+          options.modelGateways[value.policy],
+        ),
       });
     }
     if (options.policy.discord) {
@@ -113,7 +119,12 @@ export function runAgent(options: {
     }
     return root.stream(
       encoder.encode(options.input),
-      invocationConfig(options.policy, options.context, options.override),
+      invocationConfig(
+        options.policy,
+        options.context,
+        options.override,
+        options.modelGateways[options.context.policy],
+      ),
       imports,
       options.profile,
     );

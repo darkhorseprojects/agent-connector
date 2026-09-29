@@ -85,6 +85,7 @@ jobs:
               entry: entry
               memory_bytes: 1048576
               discord: true
+              model_access: ["openrouter:example/model"]
               config: {}
           members: {}
           channels: {}
@@ -127,6 +128,7 @@ jobs:
               entry: entry
               memory_bytes: 1048576
               discord: true
+              model_access: ["openrouter:example/model"]
               config: {}
           members: {}
           channels: {}

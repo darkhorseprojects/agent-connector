@@ -42,8 +42,11 @@ agc check .
 agc run .
 ```
 
-`connect` validates the bot token, registers the `/agent` command, and stores credentials in the platform's native
-credential store. The token is not written to `ac.yaml` or passed to an Agent process.
+`connect` validates the bot token, registers the `/agent` command, and stores its directory-scoped credential in the
+platform keyring. For OpenRouter chat, run `agc login openrouter` in a terminal, open the printed browser URL, and paste
+the authorization code. OpenRouter mints the key; Connector stores it globally for this OS user. `agc auth status` shows
+whether it is stored; `agc logout openrouter` removes the local copy (revoke it at OpenRouter separately). Neither
+credential is written to `ac.yaml` or passed to an Agent process.
 
 ## Configure a policy
 
@@ -59,9 +62,9 @@ policies:
     memory_bytes: 100663296
     discord: true
     images: true
-    overrides: [run, models, retrieval]
+    overrides: [run, retrieval, models.chat.provider, models.chat.name, models.rerank.name]
     config:
-      version: 1
+      version: 2
       actor: "discord:${application}:${policy}:member:${member}:channel:${channel}"
       preset: safe
 members: {}
@@ -70,9 +73,13 @@ guilds: {}
 ```
 
 The sample demonstrates Zinc's actor-scoped memory and optional Discord import. Set routes explicitly; empty route maps
-deny access. `overrides` grants `/agent` callers permission to change only the listed top-level config fields. Without a
-grant, per-call changes are denied. See the [wiki](https://github.com/darkhorseprojects/agent-connector/wiki) for the
-complete configuration reference and routing precedence.
+deny access. `overrides` grants `/agent` callers permission to change only listed fields, including dotted leaves.
+Without a grant, per-call changes are denied. To enable hosted chat, add `model_access: ["openrouter:<provider/model>"]`
+to the policy and select that ID under `models.chat` in Zinc config or an allowed `/agent config` override. Connector
+issues a revocable per-invocation loopback grant and proxies only allowlisted OpenRouter chat requests. Local reranking
+is configured with the same `models.rerank.provider/name` shape; OpenRouter reranking is not supported. See the
+[wiki](https://github.com/darkhorseprojects/agent-connector/wiki) for the complete configuration reference and routing
+precedence.
 
 ## How requests work
 
@@ -84,7 +91,8 @@ complete configuration reference and routing precedence.
   not retained for follow-up turns.
 - Completed assistant turns are sent as Discord messages; Connector does not publish provisional text. Mentions are
   disabled in agent output.
-- `agent` is resolved through `PATH`. Agent child processes inherit Connector's environment unchanged.
+- `agent` is resolved through `PATH`. Agent child processes inherit Connector's environment unchanged; only a scoped
+  loopback grant, never the OpenRouter key, is included in an authorized model invocation's opaque config.
 - Bounded metadata-only diagnostics are stored locally. Profiling is opt-in.
 
 ## Development

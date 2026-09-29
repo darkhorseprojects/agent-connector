@@ -30,6 +30,7 @@ const PolicySource = Schema.Struct({
   images: Schema.optional(Schema.Boolean),
   imports: Schema.optional(Schema.Record(Schema.String, ImportSource)),
   overrides: Schema.optional(Schema.Array(Text)),
+  model_access: Schema.optional(Schema.Array(Text)),
   config: Schema.Record(Schema.String, Schema.Unknown),
 });
 const Root = Schema.Struct({
@@ -121,9 +122,20 @@ export function parseOverride(source: string, allowed: ReadonlySet<string>): Rec
     throw new TypeError("config override must be an object");
   }
   const override = jsonObject(value, "config override");
-  for (const key of Object.keys(override)) {
-    if (!allowed.has(key)) throw new TypeError(`config field '${key}' cannot be overridden`);
-  }
+  const inspect = (value: Record<string, unknown>, prefix: string) => {
+    for (const [key, field] of Object.entries(value)) {
+      const path = prefix ? `${prefix}.${key}` : key;
+      if (allowed.has(path)) continue;
+      if (
+        !field || typeof field !== "object" || Array.isArray(field) ||
+        ![...allowed].some((name) => name.startsWith(`${path}.`))
+      ) {
+        throw new TypeError(`config field '${path}' cannot be overridden`);
+      }
+      inspect(field as Record<string, unknown>, path);
+    }
+  };
+  inspect(override, "");
   return override;
 }
 
@@ -131,6 +143,7 @@ export function invocationConfig(
   policy: Policy,
   context: InvocationContext,
   override: Readonly<Record<string, unknown>> = {},
+  modelGateway?: { origin: string; token: string },
 ): Uint8Array {
   const values: Record<string, string> = {
     application: context.application,
@@ -153,11 +166,29 @@ export function invocationConfig(
     }
     return value;
   };
-  return new TextEncoder().encode(JSON.stringify(expand(merge(policy.config, override))));
+  if (Object.hasOwn(policy.config, "model_gateway") || Object.hasOwn(override, "model_gateway")) {
+    throw new TypeError("model_gateway is reserved");
+  }
+  const config = expand(merge(policy.config, override)) as Record<string, unknown>;
+  if (modelGateway) config.model_gateway = modelGateway;
+  return new TextEncoder().encode(JSON.stringify(config));
 }
 
 function parsePolicy(name: string, value: unknown, directory: string) {
   const input = decodePolicy(value);
+  if (
+    Object.hasOwn(input.config, "model_gateway") ||
+    (input.overrides ?? []).some((name) =>
+      name === "model_gateway" || name === "models" || name.startsWith("model_gateway.")
+    )
+  ) throw new TypeError(`policy '${name}' reserves model routing`);
+  const modelAccess = new Set(input.model_access ?? []);
+  if (
+    modelAccess.size !== (input.model_access ?? []).length ||
+    [...modelAccess].some((id) => !/^openrouter:[A-Za-z0-9][A-Za-z0-9._~:/-]{0,199}$/.test(id))
+  ) {
+    throw new TypeError(`policy '${name}' has invalid model access`);
+  }
   if (!moduleName.test(input.entry) || input.entry === "pa") throw new TypeError(`policy '${name}' entry is invalid`);
   const source = relativePath(input.source, `policy '${name}' source`);
   const imports: Record<string, { policy: string; config: Record<string, unknown> }> = Object.create(null);
@@ -180,6 +211,7 @@ function parsePolicy(name: string, value: unknown, directory: string) {
     instructions: input.instructions === undefined ? undefined : BigInt(input.instructions),
     discord: input.discord ?? false,
     images: input.images ?? false,
+    modelAccess,
     imports,
     overrides: new Set(input.overrides ?? []),
     config: jsonObject(input.config, `policy '${name}' config`),

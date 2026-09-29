@@ -4,6 +4,7 @@ import { Cause, Effect, Exit } from "effect";
 import { checkAgent, materializeDiscordPackage } from "./agent.ts";
 import { emptyConfig, parseConfig } from "./config.ts";
 import { runConnector } from "./connector.ts";
+import { loginOpenRouter, logoutOpenRouter, openRouterStatus } from "./model/auth.ts";
 import {
   botInviteUrl,
   loadCredential,
@@ -84,10 +85,15 @@ async function run(path: string): Promise<void> {
 async function main(): Promise<void> {
   const [command, ...args] = Deno.args;
   if (!command || ["help", "--help", "-h"].includes(command)) {
-    console.log("Usage: agc connect [DIRECTORY]\n       agc check [DIRECTORY]\n       agc run [DIRECTORY]");
+    console.log(
+      "Usage: agc connect [DIRECTORY]\n       agc check [DIRECTORY]\n       agc run [DIRECTORY]\n       agc login openrouter\n       agc logout openrouter\n       agc auth status",
+    );
     return;
   }
   if (["--version", "-V"].includes(command)) return console.log(manifest.version);
+  if (command === "login" && args.length === 1 && args[0] === "openrouter") return await loginOpenRouter();
+  if (command === "logout" && args.length === 1 && args[0] === "openrouter") return await logoutOpenRouter();
+  if (command === "auth" && args.length === 1 && args[0] === "status") return await openRouterStatus();
   if (args.length > 1) throw new Error(`usage: agc ${command} [DIRECTORY]`);
   const execute = ({ connect, check, run } as Record<string, (path: string) => Promise<void>>)[command];
   if (!execute) throw new Error(`unknown command: ${command}`);
