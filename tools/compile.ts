@@ -1,7 +1,20 @@
-import { dirname, fromFileUrl, join } from "@std/path";
+import { dirname, fromFileUrl, join, resolve, toFileUrl } from "@std/path";
+import manifest from "../deno.json" with { type: "json" };
 
 const root = fromFileUrl(new URL("..", import.meta.url));
 const output = join(root, "dist", Deno.build.os === "windows" ? "agc.exe" : "agc");
+if (Deno.args.length > 1) throw new Error("usage: deno task compile [PA_SDK_PATH]");
+const imports = Deno.args[0]
+  ? [
+    "--import-map",
+    "data:application/json," + encodeURIComponent(JSON.stringify({
+      imports: {
+        ...manifest.imports,
+        "@darkhorseprojects/portable-agents": toFileUrl(resolve(root, Deno.args[0])).href,
+      },
+    })),
+  ]
+  : [];
 
 await Deno.remove(join(root, "dist"), { recursive: true }).catch((error) => {
   if (!(error instanceof Deno.errors.NotFound)) throw error;
@@ -11,6 +24,7 @@ const status = await new Deno.Command(Deno.execPath(), {
   cwd: root,
   args: [
     "compile",
+    ...imports,
     "--frozen",
     "--allow-read",
     "--allow-write",
@@ -18,6 +32,7 @@ const status = await new Deno.Command(Deno.execPath(), {
     "--allow-run",
     "--allow-env",
     "--allow-ffi",
+    "--allow-sys=uid,gid",
     "--include",
     "packages/discord",
     "--output",

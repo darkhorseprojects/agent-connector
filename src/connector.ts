@@ -1,5 +1,6 @@
 import {
   type Attachment,
+  type AutocompleteInteraction,
   type ChatInputCommandInteraction,
   Client,
   Events,
@@ -10,8 +11,8 @@ import {
   type TextBasedChannel,
 } from "discord.js";
 import { Effect, FiberMap, Semaphore, Stream } from "effect";
-import { runAgent } from "./agent.ts";
-import { type ConnectorConfig, type InvocationContext, parseOverride } from "./config.ts";
+import { modelCatalog, runAgent } from "./agent.ts";
+import { type ConnectorConfig, type InvocationContext, invocationInput } from "./config.ts";
 import { deriveThreadTitle } from "./discord/format.ts";
 import { DiscordRenderer, type RenderTarget } from "./discord/renderer.ts";
 import { type DiscordContext, type DiscordRest, DiscordRpcServer } from "./discord/rpc.ts";
@@ -23,8 +24,8 @@ const attempt = <A>(work: () => Promise<A>) => Effect.tryPromise({ try: work, ca
 const IMAGE_BYTES = 4 * 1024 * 1024;
 const IMAGE_COUNT = 4;
 
-async function imageInput(question: string, attachments: readonly Attachment[]): Promise<string> {
-  if (!attachments.length) return question;
+async function loadImages(attachments: readonly Attachment[]): Promise<{ type: string; data: string }[]> {
+  if (!attachments.length) return [];
   if (attachments.length > IMAGE_COUNT) throw new Error("too many image attachments");
   const images: { type: string; data: string }[] = [];
   let total = 0;
@@ -57,9 +58,9 @@ async function imageInput(question: string, attachments: readonly Attachment[]):
     ) throw new Error("image attachment signature is invalid");
     images.push({ type, data: data.toBase64() });
   }
-  return "\x1e" + JSON.stringify({ question: question || "Describe the attached image.", images });
+  return images;
 }
-type Work = Readonly<{
+type Work = {
   id: string;
   receivedAt: number;
   readyAt: number;
@@ -69,18 +70,42 @@ type Work = Readonly<{
   grant: DiscordContext;
   target: RenderTarget;
   typingChannel?: SendableChannels;
-}>;
+  stage: string;
+  branch?: number;
+};
 
-async function reportIncident(target: RenderTarget, id: string, error: unknown, log: OperatorLog): Promise<void> {
+async function reportIncident(
+  target: RenderTarget,
+  id: string,
+  error: unknown,
+  log: OperatorLog,
+  work?: Work,
+): Promise<void> {
   const code = error instanceof Error && "code" in error && typeof error.code === "string"
     ? error.code
     : error instanceof Error
     ? error.name
     : "UnknownFailure";
-  await log.record(id, "request.failed", undefined, code)
+  const message = error instanceof Error ? error.message : String(error);
+  const detail = error instanceof Error && "detail" in error && typeof error.detail === "string"
+    ? error.detail
+    : undefined;
+  await log.recordFailure(id, {
+    code,
+    message,
+    detail,
+    policy: work?.context.policy,
+    stage: work?.stage,
+    branch: work?.branch,
+  })
     .catch(() => console.error(`[${id}] Operator log write failed`));
-  console.error(`[${id}] Agent request failed: ${code}`);
-  await target.send({ content: `Request failed. Incident: ${id}`, allowedMentions: { parse: [] } })
+  console.error(`[${id}] ${code}: ${message}\nInspect with: agc incident ${id}`);
+  const summary = code === "LuaFailure"
+    ? "The agent could not complete this request."
+    : code === "TimeoutError"
+    ? "The request timed out."
+    : "Request failed.";
+  await target.send({ content: `${summary} Incident: ${id}`, allowedMentions: { parse: [] } })
     .catch(() => console.error(`[${id}] Incident delivery failed`));
 }
 
@@ -124,7 +149,9 @@ export function runConnector(options: { token: string; config: ConnectorConfig }
         Effect.scoped,
         Effect.matchEffect({
           onFailure: (error) =>
-            attempt(() => reportIncident(work.target, work.id, error, log)).pipe(Effect.orElseSucceed(() => undefined)),
+            attempt(() => reportIncident(work.target, work.id, error, log, work)).pipe(
+              Effect.orElseSucceed(() => undefined),
+            ),
           onSuccess: () => Effect.void,
         }),
       );
@@ -163,13 +190,22 @@ export function runConnector(options: { token: string; config: ConnectorConfig }
       void interactionWork(interaction, options.config, id, receivedAt).then((work) => {
         if (work) enqueue(work);
       }).catch((error) => {
-        void log.record(id, "interaction.failed", undefined, error instanceof Error ? error.name : "UnknownFailure");
+        void log.recordFailure(id, {
+          code: error instanceof Error ? error.name : "UnknownFailure",
+          message: error instanceof Error ? error.message : String(error),
+          stage: "interaction.prepare",
+        });
         console.error(`[${id}] Discord command handling failed`);
       });
     };
     client.on(Events.MessageCreate, receiveMessage);
     client.on(Events.InteractionCreate, (interaction) => {
       if (interaction.isChatInputCommand()) receiveInteraction(interaction);
+      else if (interaction.isAutocomplete() && interaction.commandName === "agent") {
+        void autocomplete(interaction, options.config, models, log).catch((error) =>
+          console.error(`Autocomplete failed: ${String(error)}`)
+        );
+      }
     });
     yield* Effect.addFinalizer(() =>
       Effect.sync(() => {
@@ -212,13 +248,19 @@ async function messageWork(
     id,
     receivedAt,
     readyAt: performance.now(),
-    input: config.policies[request.policy].images
-      ? await imageInput(
-        request.input,
-        [...message.attachments.values()].filter((attachment) => attachment.contentType?.startsWith("image/")),
-      )
-      : request.input,
+    input: invocationInput(
+      config.policies[request.policy],
+      context,
+      request.input || "Describe the attached image.",
+      config.policies[request.policy].images
+        ? await loadImages(
+          [...message.attachments.values()].filter((attachment) => attachment.contentType?.startsWith("image/")),
+        )
+        : [],
+      {},
+    ),
     override: {},
+    stage: "request.ready",
     context,
     grant: {
       policy: context.policy,
@@ -244,7 +286,7 @@ async function interactionWork(
   const member = interaction.user.id;
   const parent = channel?.isThread() ? channel.parentId ?? undefined : undefined;
   const selected = selectPolicy(config, member, interaction.channelId, parent, interaction.guildId ?? undefined);
-  if (!selected.policy || !channel) {
+  if (!selected.policy || !channel || interaction.options.getSubcommand() !== selected.policy) {
     await interaction.reply({ content: "This command is not configured here.", ephemeral: true });
     return undefined;
   }
@@ -258,13 +300,16 @@ async function interactionWork(
     await interaction.reply({ content: "Prompt cannot be empty.", ephemeral: true });
     return undefined;
   }
-  let override: Record<string, unknown> = {};
-  try {
-    const source = interaction.options.getString("config");
-    if (source) override = parseOverride(source, config.policies[selected.policy].overrides);
-  } catch (error) {
-    await interaction.reply({ content: error instanceof Error ? error.message : String(error), ephemeral: true });
-    return undefined;
+  const override: Record<string, unknown> = {};
+  for (const field of config.policies[selected.policy].parameters) {
+    const value = field.type === "string"
+      ? interaction.options.getString(field.name)
+      : field.type === "boolean"
+      ? interaction.options.getBoolean(field.name)
+      : field.type === "integer"
+      ? interaction.options.getInteger(field.name)
+      : interaction.options.getNumber(field.name);
+    if (value !== null) override[field.name] = value;
   }
   await interaction.deferReply();
   let initial = true;
@@ -289,8 +334,15 @@ async function interactionWork(
     id,
     receivedAt,
     readyAt: performance.now(),
-    input: await imageInput(input, image ? [image] : []),
+    input: invocationInput(
+      config.policies[selected.policy],
+      context,
+      input || "Describe the attached image.",
+      await loadImages(image ? [image] : []),
+      override,
+    ),
     override,
+    stage: "request.ready",
     context,
     grant: {
       policy: context.policy,
@@ -301,6 +353,62 @@ async function interactionWork(
     },
     target,
   };
+}
+
+async function autocomplete(
+  interaction: AutocompleteInteraction,
+  config: ConnectorConfig,
+  models: ModelProxy | undefined,
+  log: OperatorLog,
+): Promise<void> {
+  const channel = interaction.channel;
+  const parent = channel?.isThread() ? channel.parentId ?? undefined : undefined;
+  const selected = selectPolicy(
+    config,
+    interaction.user.id,
+    interaction.channelId,
+    parent,
+    interaction.guildId ?? undefined,
+  );
+  const focused = interaction.options.getFocused(true);
+  if (!selected.policy || interaction.options.getSubcommand() !== selected.policy) {
+    await interaction.respond([]);
+    return;
+  }
+  const policy = config.policies[selected.policy];
+  const field = policy.parameters.find((field) => field.name === focused.name);
+  if (!field?.autocomplete) throw new Error("autocomplete option is not enabled");
+  if (policy.modelAccess.size && !models) throw new Error("model proxy is unavailable");
+  const grant = policy.modelAccess.size ? models!.grant(policy.modelAccess) : undefined;
+  try {
+    const context: InvocationContext = {
+      application: config.identity.application,
+      policy: selected.policy,
+      member: interaction.user.id,
+      channel: interaction.channelId,
+      guild: interaction.guildId ?? undefined,
+      message: interaction.id,
+    };
+    const catalog = await Effect.runPromise(
+      modelCatalog(policy, context, field.autocomplete, grant?.config).pipe(Effect.timeout("2 seconds")),
+    );
+    const query = String(focused.value).toLowerCase();
+    const matches = catalog.filter((model) => `${model.ref} ${model.name}`.toLowerCase().includes(query)).slice(0, 25);
+    if (matches.some((model) => model.ref.length > 100)) {
+      throw new Error("model reference exceeds Discord autocomplete's 100-character limit");
+    }
+    await interaction.respond(matches.map((model) => ({ name: model.ref, value: model.ref })));
+  } catch (error) {
+    await log.recordFailure(interaction.id, {
+      code: "AutocompleteFailure",
+      message: error instanceof Error ? error.message : String(error),
+      policy: selected.policy,
+      stage: "models.catalog",
+    });
+    await interaction.respond([]);
+  } finally {
+    grant?.revoke();
+  }
 }
 
 function task(
@@ -383,7 +491,7 @@ function task(
         }),
       );
     }
-    const renderer = new DiscordRenderer(target, config.limits.outputMessages);
+    const renderer = new DiscordRenderer(target, config.limits.outputMessages, policy.input !== undefined);
     const decoder = new TextDecoder("utf-8", { fatal: true });
     const started = performance.now();
     let firstDelta = true;
@@ -400,6 +508,8 @@ function task(
     }).pipe(
       Stream.runForEach((event) => {
         if (event.type === "log") {
+          if (event.stage.endsWith(".begin")) work.stage = event.stage.slice(0, -6);
+          if (!config.profiling) return Effect.void;
           const received = performance.now();
           let observation: (typeof observations)[number] | undefined;
           if (config.profiling) {
@@ -414,10 +524,10 @@ function task(
             if (observation) observation.logWriteMs = performance.now() - received;
           });
         }
-        if (event.type === "traceback") {
-          return Effect.promise(() => log.record(work.id, "lua.traceback", performance.now() - started));
-        }
-        if (config.profiling && (event.type === "append" || event.type === "emit") && event.output.length > 0) {
+        if (
+          config.profiling && !policy.input && (event.type === "append" || event.type === "emit") &&
+          event.output.length > 0
+        ) {
           firstOutputReceivedMs ??= performance.now() - work.receivedAt;
         }
         return attempt(async () => {
@@ -427,7 +537,26 @@ function task(
             decoder.decode();
             text = decoder.decode(event.output);
           }
-          if (event.type === "append") {
+          if (policy.input && event.type !== "result") {
+            if (event.type !== "emit") throw new Error("JSON agent events must use emit frames");
+            const frame = JSON.parse(text);
+            await renderer.event(text);
+            if (frame.type === "start" && frame.root) work.branch = frame.branch;
+            if (frame.type === "tool_result" && frame.ok === false) {
+              await log.recordFailure(work.id, {
+                code: "ToolFailure",
+                message: frame.text.split("\n").slice(0, 2).join(" "),
+                detail: frame.text,
+                policy: work.context.policy,
+                stage: `tool.${frame.call}`,
+              });
+            }
+            if (frame.type === "delta" && frame.channel === "content" && firstDelta) {
+              firstDelta = false;
+              firstOutputReceivedMs ??= performance.now() - work.receivedAt;
+              if (config.profiling) await log.record(work.id, "model.first_delta", performance.now() - started);
+            }
+          } else if (event.type === "append") {
             if (firstDelta) {
               firstDelta = false;
               const received = performance.now();
@@ -436,7 +565,6 @@ function task(
             }
             renderer.append(text);
           } else if (event.type === "result") await renderer.result(text);
-          else if (text === "") await renderer.turn();
           else renderer.write(text);
         });
       }),

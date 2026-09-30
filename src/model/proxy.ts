@@ -42,13 +42,47 @@ export class ModelProxy {
     const token = authorization?.startsWith("Bearer ") ? authorization.slice(7) : "";
     const grant = this.#grants.get(token);
     if (!grant) return new Response(null, { status: 401 });
-    if (request.method !== "POST" || new URL(request.url).pathname !== "/v1/chat/completions") {
+    const path = new URL(request.url).pathname;
+    if (
+      !(request.method === "POST" && path === "/v1/chat/completions" ||
+        request.method === "GET" && path === "/v1/models")
+    ) {
       return new Response(null, { status: 404 });
     }
     const controller = new AbortController();
     grant.requests.add(controller);
     let streaming = false;
     try {
+      if (request.method === "GET") {
+        const response = await fetch("https://openrouter.ai/api/v1/models", {
+          redirect: "error",
+          signal: AbortSignal.any([request.signal, controller.signal]),
+          headers: { authorization: `Bearer ${await loadOpenRouterKey()}` },
+        });
+        if (!response.ok || !response.body) throw new Error(`OpenRouter catalog failed: HTTP ${response.status}`);
+        const chunks: Uint8Array[] = [];
+        let length = 0;
+        for await (const chunk of response.body) {
+          length += chunk.length;
+          if (length > MAXIMUM_BYTES) {
+            controller.abort();
+            throw new Error("OpenRouter catalog exceeds byte limit");
+          }
+          chunks.push(chunk);
+        }
+        const bytes = new Uint8Array(length);
+        let offset = 0;
+        for (const chunk of chunks) {
+          bytes.set(chunk, offset);
+          offset += chunk.length;
+        }
+        const catalog = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+        if (!Array.isArray(catalog.data)) throw new Error("invalid OpenRouter catalog");
+        if (!this.#grants.has(token)) return new Response(null, { status: 401 });
+        return Response.json({
+          data: catalog.data.filter((model: { id: string }) => grant.models.has(`openrouter:${model.id}`)),
+        });
+      }
       let length = 0;
       const chunks: Uint8Array[] = [];
       for await (const chunk of request.body ?? []) {
@@ -120,8 +154,10 @@ export class ModelProxy {
         status: response.status,
         headers: { "content-type": response.headers.get("content-type") ?? "application/octet-stream" },
       });
-    } catch {
-      return new Response(null, { status: 502 });
+    } catch (error) {
+      return Response.json({ error: { message: error instanceof Error ? error.message : String(error) } }, {
+        status: 502,
+      });
     } finally {
       if (!streaming) grant.requests.delete(controller);
     }

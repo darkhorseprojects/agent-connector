@@ -1,33 +1,35 @@
-# Agent Connector v0.1.5
+# Agent Connector v0.2.0
 
-This release is built against Portable Agents SDK 0.1.5. Native CI checks `agent` lookup through `PATH`, inherited
-environment, and Discord package installation on all six platforms. The GitHub archives are published and verified
-before the JSR package. Connector still does not bundle `agent`, Lua, Zinc, or another agent package.
+Coordinated breaking update for Portable Agents SDK/protocol 2 and Zinc 0.2. These notes describe the source release;
+publication is separate.
 
-## Install
+- Strict YAML 2 puts PA resource ceilings under policy `limits`.
+- `options` authorizes typed controls from the package's named `describe` member. `/agent` uses one policy subcommand
+  with string, integer, boolean, or numeric fields; free-form YAML overrides are removed.
+- Policy `models` authorizes exact OpenRouter references. Trusted provider templates expand to scoped loopback grants.
+  Overrides are merged afterward and are never template-expanded.
+- Named `models` calls supply autocomplete catalogs. The proxy's bounded `/v1/models` response is filtered by the
+  grant's allowlist.
+- JSON events/results replace Zinc footer parsing. Rendering is root-branch/content-only and avoids repeating the final
+  turn.
+- PA terminal failures retain bounded messages/details in private incident records. `agc incident ID` reads retained
+  records. Logs may contain sensitive agent data.
+- The standalone binary permits `uid`/`gid` queries needed by its Node-compatible process/filesystem dependencies.
+- Behavior-test fixtures/jobs are removed. CI retains formatting, builds, and artifact verification.
 
-Install the JSR CLI:
+## Upgrade
 
-```sh
-deno install --global --name agc \
-  --allow-env --allow-ffi --allow-net --allow-read --allow-run=agent --allow-write \
-  jsr:@darkhorseprojects/agent-connector@^0.1.5
-```
+Preserve route maps while migrating YAML. Rename `model_access` to `models`; replace `overrides` with typed `options`
+and supply the package's JSON `input` template. Update agent config to the package's new contract. `agc check` checks
+compilation and the JSON description, not model availability or inference. `agc run` refreshes Discord commands before
+connecting.
 
-Or download a standalone archive:
+Existing directory-scoped Discord and user-scoped OpenRouter credentials are reused. Connector does not bundle PA, Lua,
+Zinc, a model server, or weights. Install an ABI-compatible Lua 5.5 shared library independently.
 
-| Platform            | Asset                                         |
-| ------------------- | --------------------------------------------- |
-| Linux x86-64        | `agent-connector-v0.1.5-linux-x86_64.tar.gz`  |
-| Linux ARM64         | `agent-connector-v0.1.5-linux-aarch64.tar.gz` |
-| macOS Intel         | `agent-connector-v0.1.5-macos-x86_64.tar.gz`  |
-| macOS Apple Silicon | `agent-connector-v0.1.5-macos-aarch64.tar.gz` |
-| Windows x86-64      | `agent-connector-v0.1.5-windows-x86_64.zip`   |
-| Windows ARM64       | `agent-connector-v0.1.5-windows-aarch64.zip`  |
+Publish PA binaries/SDK 0.2 first. Refresh Connector's registry lock with the published SDK, then perform the frozen
+build and publish Connector. A local source build uses `deno task compile ../portable-agents/sdk/mod.ts` and does not
+require SDK publication. Local validation does not establish execution on all six release targets.
 
-Install Portable Agents independently. Its `agent` executable must be on `PATH`, and its compatible Lua 5.5 shared
-library must be visible to the operating system's dynamic loader. Agent processes inherit Connector's environment
-unchanged; Connector does not filter, clear, rewrite, discover, or configure environment variables or Lua.
-
-Verify downloads against `SHA256SUMS`. The [wiki](https://github.com/darkhorseprojects/agent-connector/wiki) covers
-policy configuration, routing, Discord permissions, and deployment.
+For JSR CLI permissions and operational instructions, see README and the wiki. Verify published archives against
+`SHA256SUMS`.

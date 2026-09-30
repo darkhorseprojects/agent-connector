@@ -4,7 +4,7 @@ import * as NodePath from "@effect/platform-node/path";
 import { type Import, make as makeAgent } from "@darkhorseprojects/portable-agents";
 import { dirname, isAbsolute, join } from "@std/path";
 import { Effect, Layer, Stream } from "effect";
-import { invocationConfig, type InvocationContext, type Policy } from "./config.ts";
+import { configureParameters, invocationConfig, type InvocationContext, optionValues, type Policy } from "./config.ts";
 import type { DiscordGrant } from "./discord/rpc.ts";
 
 const encoder = new TextEncoder();
@@ -74,9 +74,42 @@ export function checkAgent(policy: Policy) {
         stderr: "piped",
       }).output();
       if (!output.success) throw new Error(decoder.decode(output.stderr).trim() || `agent check exited ${output.code}`);
+      if (policy.input) {
+        const description = await Effect.runPromise(
+          Effect.gen(function* () {
+            const agent = yield* makePolicyAgent(policy);
+            return yield* agent.call(encoder.encode(""), encoder.encode(JSON.stringify(policy.config)), {
+              member: "describe",
+            });
+          }).pipe(Effect.provide(processLayer)),
+        );
+        configureParameters(policy, JSON.parse(decoder.decode(description)));
+      }
     },
     catch: (error) => error instanceof Error ? error : new Error(String(error)),
   });
+}
+
+export function modelCatalog(
+  policy: Policy,
+  context: InvocationContext,
+  role: string,
+  gateway?: { origin: string; token: string },
+) {
+  return Effect.gen(function* () {
+    const agent = yield* makePolicyAgent(policy);
+    const output = yield* agent.call(encoder.encode(role), invocationConfig(policy, context, {}, gateway), {
+      member: "models",
+    });
+    const value: unknown = JSON.parse(decoder.decode(output));
+    if (
+      !Array.isArray(value) ||
+      value.some((model) => !model || typeof model.ref !== "string" || typeof model.name !== "string")
+    ) {
+      return yield* Effect.fail(new Error("invalid agent model catalog"));
+    }
+    return value as { ref: string; name: string }[];
+  }).pipe(Effect.provide(processLayer));
 }
 
 export function runAgent(options: {
@@ -122,11 +155,10 @@ export function runAgent(options: {
       invocationConfig(
         options.policy,
         options.context,
-        options.override,
+        optionValues(options.policy, options.override, "config"),
         options.modelGateways[options.context.policy],
       ),
-      imports,
-      options.profile,
+      { imports, profile: options.profile },
     );
   })).pipe(Stream.provide(processLayer));
 }

@@ -1,38 +1,92 @@
+import { Schema } from "effect";
 import { DiscordMessageStream } from "./format.ts";
 
 const options = (content: string) => ({ content, allowedMentions: { parse: [] as never[] } });
 export type RenderTarget = Readonly<{ send(message: ReturnType<typeof options>): Promise<unknown> }>;
+const Id = Schema.Number.check(Schema.isInt(), Schema.isBetween({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }));
+const Coordinate = Schema.Number.check(
+  Schema.isInt(),
+  Schema.isBetween({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER }),
+);
+const decodeEvent = Schema.decodeUnknownSync(
+  Schema.Union([
+    Schema.Struct({ type: Schema.Literal("start"), branch: Id, root: Schema.Boolean }),
+    Schema.Struct({
+      type: Schema.Literal("delta"),
+      branch: Id,
+      channel: Schema.Literals(["content", "reasoning"]),
+      text: Schema.String,
+    }),
+    Schema.Struct({ type: Schema.Literal("turn"), branch: Id, final: Schema.Boolean }),
+    Schema.Struct({ type: Schema.Literal("tool"), branch: Id, call: Id, code: Schema.String }),
+    Schema.Struct({
+      type: Schema.Literal("tool_result"),
+      branch: Id,
+      call: Id,
+      ok: Schema.Boolean,
+      text: Schema.String,
+    }),
+  ]),
+  { onExcessProperty: "error" },
+);
+const decodeResult = Schema.decodeUnknownSync(
+  Schema.Struct({
+    text: Schema.String,
+    run: Id,
+    branch: Id,
+    event: Id,
+    parent: Coordinate,
+    through: Coordinate,
+    usage: Schema.Struct({ total_tokens: Coordinate }),
+  }),
+  { onExcessProperty: "error" },
+);
 
 export class DiscordRenderer {
   #pending = "";
-  #model = "";
-  #lastTurn = "";
+  #root?: number;
+  #final = false;
   #sent = 0;
 
-  constructor(readonly target: RenderTarget, readonly maximum?: number) {}
+  constructor(readonly target: RenderTarget, readonly maximum: number, readonly json: boolean) {}
 
   append(text: string): void {
-    if (this.#pending && !this.#model) this.#pending += "\n\n";
     this.#pending += text;
-    this.#model += text;
   }
 
   write(text: string): void {
     if (text.trim()) this.#pending += (this.#pending.trim() ? "\n\n" : "") + text;
   }
 
-  async turn(): Promise<void> {
-    await this.#send(this.#pending);
-    this.#lastTurn = this.#model;
-    this.#pending = "";
-    this.#model = "";
+  async event(text: string): Promise<void> {
+    const event = decodeEvent(JSON.parse(text));
+    if (event.type === "start") {
+      if (event.root) {
+        if (this.#root !== undefined) throw new Error("duplicate root branch");
+        this.#root = event.branch;
+      }
+      return;
+    }
+    if (event.branch !== this.#root) return;
+    if (event.type === "delta" && event.channel === "content") this.append(event.text);
+    if (event.type === "turn") {
+      await this.#send(this.#pending);
+      this.#pending = "";
+      this.#final = event.final;
+    }
   }
 
   async result(text: string): Promise<void> {
-    if (this.#pending.trim()) await this.turn();
-    const marker = text.indexOf("\n\n-# result #");
-    const body = marker < 0 ? text : text.slice(0, marker);
-    if (this.#lastTurn && this.#lastTurn.endsWith(body)) text = marker < 0 ? "" : text.slice(marker).trim();
+    if (this.json) {
+      const result = decodeResult(JSON.parse(text));
+      if (this.#root !== undefined && result.branch !== this.#root) {
+        throw new Error("terminal result has the wrong branch");
+      }
+      if (!this.#final) await this.#send(result.text);
+      return;
+    }
+    await this.#send(this.#pending);
+    this.#pending = "";
     await this.#send(text);
   }
 
@@ -42,9 +96,7 @@ export class DiscordRenderer {
     chunks.append(text);
     chunks.finish();
     const messages = chunks.snapshot();
-    if (this.maximum !== undefined && this.#sent + messages.length > this.maximum) {
-      throw new Error("agent output exceeds configured message limit");
-    }
+    if (this.#sent + messages.length > this.maximum) throw new Error("agent output exceeds configured message limit");
     for (const message of messages) {
       await this.target.send(options(message.content));
       this.#sent++;

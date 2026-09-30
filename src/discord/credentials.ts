@@ -1,5 +1,6 @@
 import { AsyncEntry } from "@napi-rs/keyring";
 import { OAuth2Scopes, PermissionFlagsBits } from "discord.js";
+import type { Policy } from "../config.ts";
 
 const SERVICE = "io.darkhorseprojects.agent-connector";
 const PERMISSIONS = (
@@ -90,7 +91,11 @@ export async function validateToken(token: string) {
   return { bot, application: applicationId, botName };
 }
 
-export async function registerCommand(token: string, application: string): Promise<void> {
+export async function registerCommand(
+  token: string,
+  application: string,
+  policies: Readonly<Record<string, Policy>>,
+): Promise<void> {
   const headers = { Authorization: `Bot ${token}`, "content-type": "application/json" };
   const route = `https://discord.com/api/v10/applications/${application}/commands`;
   const existingResponse = await fetch(route, { headers });
@@ -104,11 +109,24 @@ export async function registerCommand(token: string, application: string): Promi
   const command = {
     name: "agent",
     description: "Run the configured agent policy",
-    options: [
-      { type: 3, name: "prompt", description: "Prompt for the agent", required: false, max_length: 6000 },
-      { type: 11, name: "image", description: "Image for the agent", required: false },
-      { type: 3, name: "config", description: "One-call YAML config override", required: false, max_length: 6000 },
-    ],
+    options: Object.entries(policies).map(([name, policy]) => ({
+      type: 1,
+      name,
+      description: `Run ${name}`,
+      options: [
+        { type: 3, name: "prompt", description: "Prompt for the agent", required: false, max_length: 6000 },
+        ...(policy.images ? [{ type: 11, name: "image", description: "Image for the agent", required: false }] : []),
+        ...policy.parameters.map((field) => ({
+          type: { string: 3, integer: 4, boolean: 5, number: 10 }[field.type],
+          name: field.name,
+          description: field.description,
+          required: false,
+          ...(field.autocomplete ? { autocomplete: true } : {}),
+          ...(field.minimum === undefined ? {} : { min_value: field.minimum }),
+          ...(field.maximum === undefined ? {} : { max_value: field.maximum }),
+        })),
+      ],
+    })),
   };
   const response = await fetch(current ? `${route}/${current.id}` : route, {
     method: current ? "PATCH" : "POST",

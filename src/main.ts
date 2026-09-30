@@ -4,6 +4,7 @@ import { Cause, Effect, Exit } from "effect";
 import { checkAgent, materializeDiscordPackage } from "./agent.ts";
 import { emptyConfig, parseConfig } from "./config.ts";
 import { runConnector } from "./connector.ts";
+import { OperatorLog } from "./diagnostics.ts";
 import { loginOpenRouter, logoutOpenRouter, openRouterStatus } from "./model/auth.ts";
 import {
   botInviteUrl,
@@ -32,10 +33,12 @@ async function connect(path: string): Promise<void> {
     source = emptyConfig();
     await Deno.writeTextFile(configPath, source, { createNew: true, mode: 0o644 });
   }
-  parseConfig(source, path, true);
+  const config = parseConfig(source, path, true);
+  if (Object.values(config.policies).some((policy) => policy.discord)) await materializeDiscordPackage();
+  for (const policy of Object.values(config.policies)) await Effect.runPromise(checkAgent(policy));
   const token = await readSecret("Discord bot token");
   const identity = await validateToken(token);
-  await registerCommand(token, identity.application);
+  await registerCommand(token, identity.application, config.policies);
   await saveCredential(path, { token, application: identity.application, bot: identity.bot });
   console.log(
     `Connected as ${identity.botName}\nInvite: ${botInviteUrl(identity.application)}\nConfig: ${configPath}`,
@@ -67,6 +70,7 @@ async function run(path: string): Promise<void> {
   const config = await settings(path);
   if (Object.values(config.policies).some((policy) => policy.discord)) await materializeDiscordPackage();
   for (const policy of Object.values(config.policies)) await Effect.runPromise(checkAgent(policy));
+  await registerCommand(config.token, config.identity.application, config.policies);
   const controller = new AbortController();
   const stop = () => controller.abort(new Error("Agent Connector interrupted"));
   const signals: Deno.Signal[] = Deno.build.os === "windows" ? ["SIGINT"] : ["SIGINT", "SIGTERM"];
@@ -86,7 +90,7 @@ async function main(): Promise<void> {
   const [command, ...args] = Deno.args;
   if (!command || ["help", "--help", "-h"].includes(command)) {
     console.log(
-      "Usage: agc connect [DIRECTORY]\n       agc check [DIRECTORY]\n       agc run [DIRECTORY]\n       agc login openrouter\n       agc logout openrouter\n       agc auth status",
+      "Usage: agc connect [DIRECTORY]\n       agc check [DIRECTORY]\n       agc run [DIRECTORY]\n       agc login openrouter\n       agc logout openrouter\n       agc auth status\n       agc incident ID",
     );
     return;
   }
@@ -94,6 +98,7 @@ async function main(): Promise<void> {
   if (command === "login" && args.length === 1 && args[0] === "openrouter") return await loginOpenRouter();
   if (command === "logout" && args.length === 1 && args[0] === "openrouter") return await logoutOpenRouter();
   if (command === "auth" && args.length === 1 && args[0] === "status") return await openRouterStatus();
+  if (command === "incident" && args.length === 1) return console.log(await new OperatorLog().incident(args[0]));
   if (args.length > 1) throw new Error(`usage: agc ${command} [DIRECTORY]`);
   const execute = ({ connect, check, run } as Record<string, (path: string) => Promise<void>>)[command];
   if (!execute) throw new Error(`unknown command: ${command}`);

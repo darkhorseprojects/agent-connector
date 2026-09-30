@@ -40,6 +40,46 @@ export class OperatorLog {
     return this.#write(JSON.stringify({ time: new Date().toISOString(), id, stage, elapsedMs, code }) + "\n");
   }
 
+  recordFailure(id: string, failure: {
+    code: string;
+    message: string;
+    detail?: string;
+    branch?: number;
+    call?: number;
+    policy?: string;
+    stage?: string;
+    elapsedMs?: number;
+  }): Promise<void> {
+    return this.#write(
+      JSON.stringify({
+        time: new Date().toISOString(),
+        id,
+        failure: { ...failure, message: failure.message.slice(0, 512), detail: failure.detail?.slice(0, 2048) },
+      }) + "\n",
+    );
+  }
+
+  async incident(id: string): Promise<string> {
+    if (!/^[a-f0-9-]{36}$/.test(id)) throw new Error("invalid incident ID");
+    const records: unknown[] = [];
+    for (const path of [this.#path + ".1", this.#path]) {
+      let source: string;
+      try {
+        source = await Deno.readTextFile(path);
+      } catch (error) {
+        if (error instanceof Deno.errors.NotFound) continue;
+        throw error;
+      }
+      for (const line of source.split("\n")) {
+        if (!line) continue;
+        const value = JSON.parse(line);
+        if (value.id === id) records.push(value);
+      }
+    }
+    if (!records.length) throw new Error("incident is not retained");
+    return JSON.stringify(records, null, 2);
+  }
+
   recordProfile(id: string, profile: RequestProfile): Promise<void> {
     return this.#write(JSON.stringify({ time: new Date().toISOString(), id, profile }) + "\n");
   }
