@@ -12,7 +12,7 @@ Their own license terms apply.
 
 ## Deno standard library
 
-The `@std/fs`, `@std/internal`, `@std/path`, and `@std/yaml` packages are Copyright the Deno authors and licensed under
+The `@std/fs`, `@std/internal`, `@std/path`, `@std/streams`, and `@std/yaml` packages are Copyright the Deno authors and licensed under
 MIT.
 
 - Source: https://github.com/denoland/std

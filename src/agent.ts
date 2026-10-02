@@ -4,7 +4,7 @@ import * as NodePath from "@effect/platform-node/path";
 import { type Import, make as makeAgent } from "@darkhorseprojects/portable-agents";
 import { dirname, isAbsolute, join } from "@std/path";
 import { Effect, Layer, Stream } from "effect";
-import { configureParameters, invocationConfig, type InvocationContext, optionValues, type Policy } from "./config.ts";
+import { configureParameters, invocationConfig, type InvocationContext, type Policy } from "./config.ts";
 import type { DiscordGrant } from "./discord/rpc.ts";
 
 const encoder = new TextEncoder();
@@ -13,10 +13,6 @@ const processLayer = Layer.provideMerge(
   NodeChildProcessSpawner.layer,
   Layer.merge(NodeFileSystem.layer, NodePath.layer),
 );
-
-export function agentExecutable(): string {
-  return "agent";
-}
 
 function discordSourceDir(): string {
   const home = Deno.env.get("HOME") ?? Deno.env.get("USERPROFILE");
@@ -54,7 +50,7 @@ export async function materializeDiscordPackage(): Promise<void> {
 
 function makePolicyAgent(policy: Policy) {
   return makeAgent({
-    executable: agentExecutable(),
+    executable: "agent",
     sourceDir: policy.sourceDir,
     entryModule: policy.entryModule,
     memoryBytes: policy.memoryBytes,
@@ -64,30 +60,34 @@ function makePolicyAgent(policy: Policy) {
 }
 
 export function checkAgent(policy: Policy) {
-  return Effect.tryPromise({
-    try: async () => {
-      const output = await new Deno.Command(agentExecutable(), {
-        args: ["check", policy.sourceDir, policy.entryModule],
-        cwd: policy.directory,
-        stdin: "null",
-        stdout: "null",
-        stderr: "piped",
-      }).output();
-      if (!output.success) throw new Error(decoder.decode(output.stderr).trim() || `agent check exited ${output.code}`);
-      if (policy.input) {
-        const description = await Effect.runPromise(
-          Effect.gen(function* () {
-            const agent = yield* makePolicyAgent(policy);
-            return yield* agent.call(encoder.encode(""), encoder.encode(JSON.stringify(policy.config)), {
-              member: "describe",
-            });
-          }).pipe(Effect.provide(processLayer)),
-        );
-        configureParameters(policy, JSON.parse(decoder.decode(description)));
-      }
-    },
-    catch: (error) => error instanceof Error ? error : new Error(String(error)),
-  });
+  return Effect.gen(function* () {
+    if (policy.input) {
+      const agent = yield* makePolicyAgent(policy);
+      const description = yield* agent.call(encoder.encode(""), encoder.encode(JSON.stringify(policy.config)), {
+        member: "describe",
+      });
+      yield* Effect.try({
+        try: () => configureParameters(policy, JSON.parse(decoder.decode(description))),
+        catch: (error) => error instanceof Error ? error : new Error(String(error)),
+      });
+    } else {
+      yield* Effect.tryPromise({
+        try: async () => {
+          const output = await new Deno.Command("agent", {
+            args: ["check", policy.sourceDir, policy.entryModule],
+            cwd: policy.directory,
+            stdin: "null",
+            stdout: "null",
+            stderr: "piped",
+          }).output();
+          if (!output.success) {
+            throw new Error(decoder.decode(output.stderr).trim() || `agent check exited ${output.code}`);
+          }
+        },
+        catch: (error) => error instanceof Error ? error : new Error(String(error)),
+      });
+    }
+  }).pipe(Effect.provide(processLayer));
 }
 
 export function modelCatalog(
@@ -143,7 +143,7 @@ export function runAgent(options: {
       imports.push({
         name: "discord",
         agent: yield* makeAgent({
-          executable: agentExecutable(),
+          executable: "agent",
           sourceDir: discordSourceDir(),
           entryModule: "discord",
         }),
@@ -155,7 +155,7 @@ export function runAgent(options: {
       invocationConfig(
         options.policy,
         options.context,
-        optionValues(options.policy, options.override, "config"),
+        options.override,
         options.modelGateways[options.context.policy],
       ),
       { imports, profile: options.profile },

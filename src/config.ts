@@ -162,9 +162,11 @@ export function configureParameters(policy: Policy, source: unknown): void {
 export function optionValues(
   policy: Policy,
   values: Readonly<Record<string, unknown>>,
-  scope: "input" | "config",
-): Record<string, unknown> {
-  const output: Record<string, unknown> = Object.create(null);
+) {
+  const output: Record<"input" | "config", Record<string, unknown>> = {
+    input: Object.create(null),
+    config: Object.create(null),
+  };
   for (const [name, value] of Object.entries(values)) {
     const field = policy.parameters.find((field) => field.name === name);
     if (!field) throw new TypeError(`option '${name}' is not enabled`);
@@ -186,8 +188,7 @@ export function optionValues(
       throw new TypeError(`option '${name}' is outside its configured limits`);
     }
     const [target, ...path] = field.path.split(".");
-    if (target !== scope) continue;
-    let object = output;
+    let object = output[target as "input" | "config"];
     for (const key of path.slice(0, -1)) object = (object[key] ??= Object.create(null)) as Record<string, unknown>;
     object[path.at(-1)!] = value;
   }
@@ -241,7 +242,7 @@ export function invocationInput(
   context: InvocationContext,
   prompt: string,
   images: readonly { type: string; data: string }[],
-  options: Readonly<Record<string, unknown>>,
+  override: Readonly<Record<string, unknown>>,
 ): string {
   if (!policy.input) return prompt;
   const input = merge(
@@ -252,7 +253,7 @@ export function invocationInput(
       prompt,
       images,
     }),
-    optionValues(policy, options, "input"),
+    override,
   );
   return JSON.stringify(input);
 }

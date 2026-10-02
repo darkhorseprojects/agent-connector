@@ -1,7 +1,8 @@
+import { ByteSliceStream } from "@std/streams/byte-slice-stream";
 import { loadOpenRouterKey } from "./auth.ts";
 
 const MAXIMUM_BYTES = 8 * 1024 * 1024;
-type Grant = { models: ReadonlySet<string>; requests: Set<AbortController> };
+type Grant = { models: ReadonlySet<string>; controller: AbortController };
 
 export class ModelProxy {
   readonly #grants = new Map<string, Grant>();
@@ -18,20 +19,20 @@ export class ModelProxy {
 
   grant(models: ReadonlySet<string>): { config: { origin: string; token: string }; revoke: () => void } {
     const token = crypto.getRandomValues(new Uint8Array(32)).toHex();
-    const grant: Grant = { models: new Set(models), requests: new Set() };
+    const grant: Grant = { models: new Set(models), controller: new AbortController() };
     this.#grants.set(token, grant);
     return {
       config: { origin: this.#origin, token },
       revoke: () => {
         this.#grants.delete(token);
-        for (const controller of grant.requests) controller.abort();
+        grant.controller.abort();
       },
     };
   }
 
   async close(): Promise<void> {
     for (const grant of this.#grants.values()) {
-      for (const controller of grant.requests) controller.abort();
+      grant.controller.abort();
     }
     this.#grants.clear();
     await this.#server.shutdown();
@@ -50,31 +51,20 @@ export class ModelProxy {
       return new Response(null, { status: 404 });
     }
     const controller = new AbortController();
-    grant.requests.add(controller);
-    let streaming = false;
     try {
       if (request.method === "GET") {
         const response = await fetch("https://openrouter.ai/api/v1/models", {
           redirect: "error",
-          signal: AbortSignal.any([request.signal, controller.signal]),
+          signal: AbortSignal.any([request.signal, grant.controller.signal, controller.signal]),
           headers: { authorization: `Bearer ${await loadOpenRouterKey()}` },
         });
         if (!response.ok || !response.body) throw new Error(`OpenRouter catalog failed: HTTP ${response.status}`);
-        const chunks: Uint8Array[] = [];
-        let length = 0;
-        for await (const chunk of response.body) {
-          length += chunk.length;
-          if (length > MAXIMUM_BYTES) {
-            controller.abort();
-            throw new Error("OpenRouter catalog exceeds byte limit");
-          }
-          chunks.push(chunk);
-        }
-        const bytes = new Uint8Array(length);
-        let offset = 0;
-        for (const chunk of chunks) {
-          bytes.set(chunk, offset);
-          offset += chunk.length;
+        const bytes = new Uint8Array(
+          await new Response(response.body.pipeThrough(new ByteSliceStream(0, MAXIMUM_BYTES))).arrayBuffer(),
+        );
+        if (bytes.length > MAXIMUM_BYTES) {
+          controller.abort();
+          throw new Error("OpenRouter catalog exceeds byte limit");
         }
         const catalog = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
         if (!Array.isArray(catalog.data)) throw new Error("invalid OpenRouter catalog");
@@ -83,19 +73,10 @@ export class ModelProxy {
           data: catalog.data.filter((model: { id: string }) => grant.models.has(`openrouter:${model.id}`)),
         });
       }
-      let length = 0;
-      const chunks: Uint8Array[] = [];
-      for await (const chunk of request.body ?? []) {
-        length += chunk.length;
-        if (length > MAXIMUM_BYTES) return new Response(null, { status: 413 });
-        chunks.push(chunk);
-      }
-      const bytes = new Uint8Array(length);
-      let offset = 0;
-      for (const chunk of chunks) {
-        bytes.set(chunk, offset);
-        offset += chunk.length;
-      }
+      const bytes = new Uint8Array(
+        await new Response(request.body?.pipeThrough(new ByteSliceStream(0, MAXIMUM_BYTES))).arrayBuffer(),
+      );
+      if (bytes.length > MAXIMUM_BYTES) return new Response(null, { status: 413 });
       let value: unknown;
       try {
         value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
@@ -114,7 +95,7 @@ export class ModelProxy {
       const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
         method: "POST",
         redirect: "error",
-        signal: AbortSignal.any([request.signal, controller.signal]),
+        signal: AbortSignal.any([request.signal, grant.controller.signal, controller.signal]),
         headers: {
           authorization: `Bearer ${await loadOpenRouterKey()}`,
           "content-type": "application/json",
@@ -123,34 +104,16 @@ export class ModelProxy {
         body: bytes,
       });
       if (!response.body) throw new Error("OpenRouter response has no body");
-      const reader = response.body.getReader();
       let received = 0;
-      const bounded = new ReadableStream<Uint8Array>({
-        async pull(output) {
-          try {
-            const next = await reader.read();
-            if (next.done) {
-              grant.requests.delete(controller);
-              output.close();
-              return;
-            }
-            received += next.value.length;
-            if (received > MAXIMUM_BYTES) throw new Error("OpenRouter response exceeds byte limit");
-            output.enqueue(next.value);
-          } catch (error) {
-            grant.requests.delete(controller);
-            controller.abort();
-            output.error(error);
-          }
-        },
-        async cancel(reason) {
-          grant.requests.delete(controller);
-          controller.abort();
-          await reader.cancel(reason);
+      const bounded = new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, output) {
+          received += chunk.length;
+          if (received > MAXIMUM_BYTES) throw new Error("OpenRouter response exceeds byte limit");
+          output.enqueue(chunk);
         },
       });
-      streaming = true;
-      return new Response(bounded, {
+      void response.body.pipeTo(bounded.writable).catch(() => controller.abort());
+      return new Response(bounded.readable, {
         status: response.status,
         headers: { "content-type": response.headers.get("content-type") ?? "application/octet-stream" },
       });
@@ -158,8 +121,6 @@ export class ModelProxy {
       return Response.json({ error: { message: error instanceof Error ? error.message : String(error) } }, {
         status: 502,
       });
-    } finally {
-      if (!streaming) grant.requests.delete(controller);
     }
   }
 }

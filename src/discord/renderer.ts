@@ -1,5 +1,5 @@
 import { Schema } from "effect";
-import { DiscordMessageStream } from "./format.ts";
+import { splitDiscordMessages } from "./format.ts";
 
 const options = (content: string) => ({ content, allowedMentions: { parse: [] as never[] } });
 export type RenderTarget = Readonly<{ send(message: ReturnType<typeof options>): Promise<unknown> }>;
@@ -58,22 +58,23 @@ export class DiscordRenderer {
     if (text.trim()) this.#pending += (this.#pending.trim() ? "\n\n" : "") + text;
   }
 
-  async event(text: string): Promise<void> {
+  async event(text: string) {
     const event = decodeEvent(JSON.parse(text));
     if (event.type === "start") {
       if (event.root) {
         if (this.#root !== undefined) throw new Error("duplicate root branch");
         this.#root = event.branch;
       }
-      return;
+      return event;
     }
-    if (event.branch !== this.#root) return;
+    if (event.branch !== this.#root) return event;
     if (event.type === "delta" && event.channel === "content") this.append(event.text);
     if (event.type === "turn") {
       await this.#send(this.#pending);
       this.#pending = "";
       this.#final = event.final;
     }
+    return event;
   }
 
   async result(text: string): Promise<void> {
@@ -92,13 +93,10 @@ export class DiscordRenderer {
 
   async #send(text: string): Promise<void> {
     if (!text.trim()) return;
-    const chunks = new DiscordMessageStream();
-    chunks.append(text);
-    chunks.finish();
-    const messages = chunks.snapshot();
+    const messages = splitDiscordMessages(text);
     if (this.#sent + messages.length > this.maximum) throw new Error("agent output exceeds configured message limit");
     for (const message of messages) {
-      await this.target.send(options(message.content));
+      await this.target.send(options(message));
       this.#sent++;
     }
   }

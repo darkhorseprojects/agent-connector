@@ -1,3 +1,4 @@
+import { ByteSliceStream } from "@std/streams/byte-slice-stream";
 import { Schema } from "effect";
 
 type ContextField = "policy" | "memberId" | "channelId";
@@ -173,14 +174,10 @@ export class DiscordRpcServer {
 }
 
 async function body(request: Request, expected: number): Promise<Uint8Array> {
-  const result = new Uint8Array(expected);
-  let received = 0;
-  for await (const chunk of request.body ?? []) {
-    if (chunk.length > expected - received) throw new RequestError("request length is invalid");
-    result.set(chunk, received);
-    received += chunk.length;
-  }
-  if (received !== expected) throw new RequestError("request length is invalid");
+  const result = new Uint8Array(
+    await new Response(request.body?.pipeThrough(new ByteSliceStream(0, expected))).arrayBuffer(),
+  );
+  if (result.length !== expected) throw new RequestError("request length is invalid");
   return result;
 }
 function decodeFiles(

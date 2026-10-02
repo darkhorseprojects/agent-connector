@@ -88,6 +88,7 @@ function entry.remove_reaction(config, message, emoji)
 end
 
 return setmetatable(entry, {
+    __tostring = entry.document,
     __call = function()
         error("use Discord module members", 0)
     end,

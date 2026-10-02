@@ -37,7 +37,7 @@ export class OperatorLog {
   }
 
   record(id: string, stage: string, elapsedMs?: number, code?: string): Promise<void> {
-    return this.#write(JSON.stringify({ time: new Date().toISOString(), id, stage, elapsedMs, code }) + "\n");
+    return this.#write({ id, stage, elapsedMs, code });
   }
 
   recordFailure(id: string, failure: {
@@ -50,13 +50,10 @@ export class OperatorLog {
     stage?: string;
     elapsedMs?: number;
   }): Promise<void> {
-    return this.#write(
-      JSON.stringify({
-        time: new Date().toISOString(),
-        id,
-        failure: { ...failure, message: failure.message.slice(0, 512), detail: failure.detail?.slice(0, 2048) },
-      }) + "\n",
-    );
+    return this.#write({
+      id,
+      failure: { ...failure, message: failure.message.slice(0, 512), detail: failure.detail?.slice(0, 2048) },
+    });
   }
 
   async incident(id: string): Promise<string> {
@@ -81,10 +78,11 @@ export class OperatorLog {
   }
 
   recordProfile(id: string, profile: RequestProfile): Promise<void> {
-    return this.#write(JSON.stringify({ time: new Date().toISOString(), id, profile }) + "\n");
+    return this.#write({ id, profile });
   }
 
-  #write(line: string): Promise<void> {
+  #write(record: object): Promise<void> {
+    const line = JSON.stringify({ time: new Date().toISOString(), ...record }) + "\n";
     const bytes = new TextEncoder().encode(line).length;
     const write = this.#pending.then(async () => {
       if (this.#size === undefined) {

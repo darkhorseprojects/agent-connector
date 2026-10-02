@@ -1,5 +1,5 @@
 import { AsyncEntry } from "@napi-rs/keyring";
-import { OAuth2Scopes, PermissionFlagsBits } from "discord.js";
+import { OAuth2Scopes, PermissionFlagsBits, REST } from "discord.js";
 import type { Policy } from "../config.ts";
 
 const SERVICE = "io.darkhorseprojects.agent-connector";
@@ -16,7 +16,7 @@ export type DiscordCredential = Readonly<{ token: string; application: string; b
 
 async function keyring(directory: string): Promise<AsyncEntry> {
   const digest = await crypto.subtle.digest("SHA-256", encoder.encode(await Deno.realPath(directory)));
-  const account = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  const account = new Uint8Array(digest).toHex();
   return new AsyncEntry(
     SERVICE,
     account,
@@ -74,15 +74,13 @@ export async function readSecret(label: string): Promise<string> {
 }
 
 export async function validateToken(token: string) {
-  const headers = { Authorization: `Bot ${token}`, "User-Agent": "AgentConnector/1" };
-  const request = async (path: string): Promise<Record<string, unknown>> => {
-    const response = await fetch(`https://discord.com/api/v10/${path}`, { headers });
-    if (!response.ok) throw new Error(`Discord ${path} failed: HTTP ${response.status}`);
-    const value: unknown = await response.json();
+  const rest = new REST({ version: "10" }).setToken(token);
+  const request = async (path: `/${string}`): Promise<Record<string, unknown>> => {
+    const value = await rest.get(path);
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`invalid Discord ${path} data`);
     return value as Record<string, unknown>;
   };
-  const [user, application] = await Promise.all([request("users/@me"), request("oauth2/applications/@me")]);
+  const [user, application] = await Promise.all([request("/users/@me"), request("/oauth2/applications/@me")]);
   const bot = typeof user.id === "string" && snowflake.test(user.id) ? user.id : "";
   const applicationId = typeof application.id === "string" && snowflake.test(application.id) ? application.id : "";
   const name = user.username;
@@ -96,11 +94,9 @@ export async function registerCommand(
   application: string,
   policies: Readonly<Record<string, Policy>>,
 ): Promise<void> {
-  const headers = { Authorization: `Bot ${token}`, "content-type": "application/json" };
-  const route = `https://discord.com/api/v10/applications/${application}/commands`;
-  const existingResponse = await fetch(route, { headers });
-  if (!existingResponse.ok) throw new Error(`Discord command lookup failed: HTTP ${existingResponse.status}`);
-  const existing: unknown = await existingResponse.json();
+  const rest = new REST({ version: "10" }).setToken(token);
+  const route = `/applications/${application}/commands` as const;
+  const existing = await rest.get(route);
   if (!Array.isArray(existing)) throw new Error("Discord command response is invalid");
   const current = existing.find((value) =>
     value && typeof value === "object" && (value as Record<string, unknown>).name === "agent" &&
@@ -128,12 +124,8 @@ export async function registerCommand(
       ],
     })),
   };
-  const response = await fetch(current ? `${route}/${current.id}` : route, {
-    method: current ? "PATCH" : "POST",
-    headers,
-    body: JSON.stringify(command),
-  });
-  if (!response.ok) throw new Error(`Discord command registration failed: HTTP ${response.status}`);
+  if (current) await rest.patch(`${route}/${current.id}`, { body: command });
+  else await rest.post(route, { body: command });
 }
 
 export function botInviteUrl(application: string): string {
