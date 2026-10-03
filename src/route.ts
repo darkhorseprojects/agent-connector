@@ -20,7 +20,7 @@ export function selectPolicy(
   guild: string | undefined,
 ): { policy?: string; channel: boolean } {
   if (!guild) return { policy: config.members[member], channel: false };
-  const channelPolicy = config.channels[parent ?? channel];
+  const channelPolicy = config.channels[channel] ?? (parent ? config.channels[parent] : undefined);
   if (channelPolicy) return { policy: channelPolicy, channel: true };
   return { policy: config.members[member] ?? config.guilds[guild], channel: false };
 }

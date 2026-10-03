@@ -1,7 +1,7 @@
 import * as NodeChildProcessSpawner from "@effect/platform-node/child-process";
 import * as NodeFileSystem from "@effect/platform-node/file-system";
 import * as NodePath from "@effect/platform-node/path";
-import { type Import, make as makeAgent } from "@darkhorseprojects/portable-agents";
+import { type Agent, type Import, make as makeAgent } from "@darkhorseprojects/portable-agents";
 import { dirname, isAbsolute, join } from "@std/path";
 import { Effect, Layer, Stream } from "effect";
 import { configureParameters, invocationConfig, type InvocationContext, type Policy } from "./config.ts";
@@ -125,11 +125,17 @@ export function runAgent(options: {
   return Stream.unwrap(Effect.gen(function* () {
     const root = yield* makePolicyAgent(options.policy);
     const imports: Import[] = [];
+    const agents = new Map<string, Agent>();
     for (const [name, value] of Object.entries(options.policy.imports)) {
       const policy = options.policies[value.policy];
+      let agent = agents.get(value.policy);
+      if (!agent) {
+        agent = yield* makePolicyAgent(policy);
+        agents.set(value.policy, agent);
+      }
       imports.push({
         name,
-        agent: yield* makePolicyAgent(policy),
+        agent,
         config: invocationConfig(
           policy,
           { ...options.context, policy: value.policy },

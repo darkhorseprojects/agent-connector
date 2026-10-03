@@ -278,7 +278,9 @@ function parsePolicy(name: string, value: unknown, directory: string) {
     : resolve(directory, input.directory);
   const options = new Set(input.options ?? []);
   if (options.size !== (input.options ?? []).length) throw new TypeError(`policy '${name}' has duplicate options`);
-  if (options.size && !input.input) throw new TypeError(`policy '${name}' options require a JSON input contract`);
+  if ((options.size || input.images) && !input.input) {
+    throw new TypeError(`policy '${name}' options and images require a JSON input contract`);
+  }
   return {
     directory: root,
     sourceDir: resolve(root, source),

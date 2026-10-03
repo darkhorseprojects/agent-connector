@@ -1,4 +1,4 @@
-type Observation = { stage: string; childUs: number; receivedMs: number; logWriteMs?: number };
+type Observation = { stage: string; childUs: number; receivedMs: number };
 type Profile = {
   readyMs: number;
   activeMs: number;
@@ -8,7 +8,6 @@ type Profile = {
   firstOutputReceivedMs?: number;
   firstSendStartedMs?: number;
   firstSendCompletedMs?: number;
-  firstDeltaLogMs?: number;
 };
 type RecordLine = { id: string; caseName?: string; profiled?: boolean; profile?: Profile; outcome?: string };
 
@@ -83,10 +82,7 @@ for (const row of profiles) {
     "protocol.decode.end",
     "image.compile.end",
     "store.open.end",
-    "memory.open.end",
     "memory.context.end",
-    "model.props.end",
-    "model.prompt.end",
     "model.chat.begin",
   ];
   const missing = expected.filter((stage) => first(stage) === undefined);
@@ -126,11 +122,6 @@ for (const row of profiles) {
       `  ${"  ".repeat(Math.min(depth, 5))}${span.name}: ${((span.end - span.begin) / 1000).toFixed(1)}ms` +
         (span.overlapping ? " [ambiguous concurrent pair]" : ""),
     );
-  }
-  const loggingMs = profile.observations.reduce((sum, item) => sum + (item.logWriteMs ?? 0), 0);
-  if (loggingMs) console.log(`  awaited operator logging: ${loggingMs.toFixed(1)}ms (not additive to nested spans)`);
-  if (profile.firstDeltaLogMs !== undefined) {
-    console.log(`  first-delta log wait: ${profile.firstDeltaLogMs.toFixed(1)}ms`);
   }
   if (missing.length || unmatched.length) console.log(`  missing/incomplete: ${[...missing, ...unmatched].join(", ")}`);
 }

@@ -11,7 +11,7 @@ import {
   type TextBasedChannel,
 } from "discord.js";
 import { ByteSliceStream } from "@std/streams/byte-slice-stream";
-import { Effect, FiberMap, Schedule, Semaphore, Stream } from "effect";
+import { Cause, Effect, FiberMap, Schedule, Semaphore, Stream } from "effect";
 import { modelCatalog, runAgent } from "./agent.ts";
 import { type ConnectorConfig, type InvocationContext, invocationInput, optionValues } from "./config.ts";
 import { deriveThreadTitle } from "./discord/format.ts";
@@ -134,7 +134,7 @@ export function runConnector(options: { token: string; config: ConnectorConfig }
     const log = new OperatorLog();
     yield* Effect.promise(() => log.record("connector", "connector.started"));
     const fibers = yield* FiberMap.make<string>();
-    const submit = yield* FiberMap.runtimePromise(fibers)<never>();
+    const submit = yield* FiberMap.runtime(fibers)<never>();
     const semaphore = Semaphore.makeUnsafe(options.config.concurrency);
     const receive = (source: Message | ChatInputCommandInteraction) => {
       const receivedAt = performance.now();
@@ -201,30 +201,46 @@ export function runConnector(options: { token: string; config: ConnectorConfig }
         }),
         Effect.timeout(options.config.limits.lifetimeMs),
         Effect.scoped,
-        Effect.matchEffect({
-          onFailure: (error) =>
-            attempt(() =>
+        Effect.matchCauseEffect({
+          onFailure: (cause) => {
+            if (Cause.hasInterruptsOnly(cause)) return Effect.void;
+            return attempt(() =>
               reportIncident(
                 work?.target ?? target,
                 id,
-                error,
+                Cause.squash(cause),
                 log,
                 work ??
                   { stage: command ? "interaction.prepare" : "message.prepare", context: { policy: request.policy } },
               )
-            )
-              .pipe(Effect.orElseSucceed(() => undefined)),
+            ).pipe(Effect.orElseSucceed(() => undefined));
+          },
           onSuccess: () => Effect.void,
         }),
       );
-      void submit(key, owned).catch(() => console.error(`[${id}] Discord request interrupted`));
+      submit(key, owned);
     };
     client.on(Events.MessageCreate, receive);
     client.on(Events.InteractionCreate, (interaction) => {
       if (interaction.isChatInputCommand()) receive(interaction);
       else if (interaction.isAutocomplete() && interaction.commandName === "agent") {
-        void autocomplete(interaction, options.config, models, log).catch((error) =>
-          console.error(`Autocomplete failed: ${String(error)}`)
+        const key = JSON.stringify(["models", interaction.user.id, interaction.channelId]);
+        if (!FiberMap.hasUnsafe(fibers, key) && [...fibers].length >= options.config.limits.pendingRequests) {
+          void interaction.respond([]).catch(() => console.error("Autocomplete admission reply failed"));
+          return;
+        }
+        submit(
+          key,
+          Effect.tryPromise({
+            try: (signal) => autocomplete(interaction, options.config, models, log, semaphore, signal),
+            catch: (error) => error,
+          }).pipe(
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.void
+                : Effect.sync(() => console.error(`Autocomplete failed: ${String(Cause.squash(cause))}`))
+            ),
+          ),
         );
       }
     });
@@ -326,6 +342,8 @@ async function autocomplete(
   config: ConnectorConfig,
   models: ModelProxy | undefined,
   log: OperatorLog,
+  semaphore: Semaphore.Semaphore,
+  signal: AbortSignal,
 ): Promise<void> {
   const channel = interaction.channel;
   const parent = channel?.isThread() ? channel.parentId ?? undefined : undefined;
@@ -356,7 +374,11 @@ async function autocomplete(
       message: interaction.id,
     };
     const catalog = await Effect.runPromise(
-      modelCatalog(policy, context, field.autocomplete, grant?.config).pipe(Effect.timeout("2 seconds")),
+      modelCatalog(policy, context, field.autocomplete, grant?.config).pipe(
+        semaphore.withPermits(1),
+        Effect.timeout("2 seconds"),
+      ),
+      { signal },
     );
     const query = String(focused.value).toLowerCase();
     const matches = catalog.filter((model) => `${model.ref} ${model.name}`.toLowerCase().includes(query)).slice(0, 25);
@@ -365,12 +387,14 @@ async function autocomplete(
     }
     await interaction.respond(matches.map((model) => ({ name: model.ref, value: model.ref })));
   } catch (error) {
-    await log.recordFailure(interaction.id, {
-      code: "AutocompleteFailure",
-      message: error instanceof Error ? error.message : String(error),
-      policy: selected.policy,
-      stage: "models.catalog",
-    });
+    if (!signal.aborted) {
+      await log.recordFailure(interaction.id, {
+        code: "AutocompleteFailure",
+        message: error instanceof Error ? error.message : String(error),
+        policy: selected.policy,
+        stage: "models.catalog",
+      });
+    }
     await interaction.respond([]);
   } finally {
     grant?.revoke();
@@ -446,7 +470,6 @@ function task(
     const renderer = new DiscordRenderer(target, config.limits.outputMessages, policy.input !== undefined);
     const decoder = new TextDecoder("utf-8", { fatal: true });
     const started = performance.now();
-    let firstDelta = true;
     yield* Effect.promise(() => log.record(work.id, "request.started"));
     const execution = runAgent({
       policy,
@@ -463,16 +486,11 @@ function task(
           if (event.stage.endsWith(".begin")) work.stage = event.stage.slice(0, -6);
           if (!config.profiling) return Effect.void;
           const received = performance.now();
-          let observation: (typeof observations)[number] | undefined;
           if (event.atUs === undefined) return Effect.fail(new Error("profile timestamp is unavailable"));
           if (observations.length < 256) {
-            observation = { stage: event.stage, childUs: event.atUs, receivedMs: received - work.receivedAt };
-            observations.push(observation);
+            observations.push({ stage: event.stage, childUs: event.atUs, receivedMs: received - work.receivedAt });
           } else profile.droppedStages++;
-          return Effect.promise(async () => {
-            await log.record(work.id, event.stage, received - started);
-            if (observation) observation.logWriteMs = performance.now() - received;
-          });
+          return Effect.void;
         }
         if (
           config.profiling && !policy.input && (event.type === "append" || event.type === "emit") &&
@@ -500,18 +518,13 @@ function task(
                 stage: `tool.${frame.call}`,
               });
             }
-            if (frame.type === "delta" && frame.channel === "content" && firstDelta) {
-              firstDelta = false;
+            if (
+              config.profiling && frame.type === "delta" && frame.channel === "content" &&
+              frame.branch === work.branch
+            ) {
               profile.firstOutputReceivedMs ??= performance.now() - work.receivedAt;
-              if (config.profiling) await log.record(work.id, "model.first_delta", performance.now() - started);
             }
           } else if (event.type === "append") {
-            if (firstDelta) {
-              firstDelta = false;
-              const received = performance.now();
-              await log.record(work.id, "model.first_delta", received - started);
-              if (config.profiling) profile.firstDeltaLogMs = performance.now() - received;
-            }
             renderer.append(text);
           } else if (event.type === "result") await renderer.result(text);
           else renderer.write(text);

@@ -11,7 +11,7 @@ type RestFile = Readonly<{ data: Uint8Array; name: string; contentType?: string 
 type RestOptions = Readonly<{ body?: unknown; query?: URLSearchParams; files?: readonly RestFile[] }>;
 type Method = "get" | "post" | "put" | "patch" | "delete";
 export type DiscordRest = Readonly<Record<Method, (route: string, options?: RestOptions) => Promise<unknown>>>;
-type Grant = { active: boolean; context: DiscordContext; owned: Set<string> };
+type Grant = { context: DiscordContext; owned: Set<string> };
 class RequestError extends Error {}
 
 const Id = Schema.String.check(Schema.isPattern(/^\d{17,20}$/));
@@ -53,27 +53,26 @@ export class DiscordRpcServer {
 
   grant(context: DiscordContext): DiscordGrant {
     const token = crypto.getRandomValues(new Uint8Array(32)).toHex();
-    const grant: Grant = { active: true, context: Object.freeze({ ...context }), owned: new Set() };
+    const grant: Grant = { context: Object.freeze({ ...context }), owned: new Set() };
     this.#grants.set(token, grant);
     return Object.freeze({
       config: `${this.#url}\0${token}`,
       revoke: () => {
-        grant.active = false;
         this.#grants.delete(token);
       },
     });
   }
 
   async close(): Promise<void> {
-    for (const grant of this.#grants.values()) grant.active = false;
     this.#grants.clear();
     await this.#server.shutdown();
   }
 
   async #handle(request: Request): Promise<Response> {
     const authorization = request.headers.get("authorization");
-    const grant = authorization?.startsWith("Bearer ") ? this.#grants.get(authorization.slice(7)) : undefined;
-    if (!grant?.active) return reply(401, { error: "unauthorized" }, this.maximumBytes);
+    const token = authorization?.startsWith("Bearer ") ? authorization.slice(7) : "";
+    const grant = this.#grants.get(token);
+    if (!grant) return reply(401, { error: "unauthorized" }, this.maximumBytes);
     if (request.method !== "POST" || new URL(request.url).pathname !== "/v1/request") {
       return reply(404, { error: "not found" }, this.maximumBytes);
     }
@@ -91,7 +90,7 @@ export class DiscordRpcServer {
       } catch {
         throw new RequestError("invalid Discord request");
       }
-      if (!grant.active) throw new RequestError("grant is revoked");
+      if (this.#grants.get(token) !== grant) throw new RequestError("grant is revoked");
       return reply(200, await this.#request(grant, value), this.maximumBytes);
     } catch (error) {
       return reply(error instanceof RequestError ? 400 : 502, {

@@ -96,12 +96,6 @@ export async function registerCommand(
 ): Promise<void> {
   const rest = new REST({ version: "10" }).setToken(token);
   const route = `/applications/${application}/commands` as const;
-  const existing = await rest.get(route);
-  if (!Array.isArray(existing)) throw new Error("Discord command response is invalid");
-  const current = existing.find((value) =>
-    value && typeof value === "object" && (value as Record<string, unknown>).name === "agent" &&
-    typeof (value as Record<string, unknown>).id === "string"
-  ) as Record<string, unknown> | undefined;
   const command = {
     name: "agent",
     description: "Run the configured agent policy",
@@ -124,8 +118,7 @@ export async function registerCommand(
       ],
     })),
   };
-  if (current) await rest.patch(`${route}/${current.id}`, { body: command });
-  else await rest.post(route, { body: command });
+  await rest.post(route, { body: command });
 }
 
 export function botInviteUrl(application: string): string {

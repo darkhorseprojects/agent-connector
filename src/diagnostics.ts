@@ -8,13 +8,11 @@ export type RequestProfile = Readonly<{
     stage: string;
     childUs: number;
     receivedMs: number;
-    logWriteMs?: number;
   }[];
   droppedStages: number;
   firstOutputReceivedMs?: number;
   firstSendStartedMs?: number;
   firstSendCompletedMs?: number;
-  firstDeltaLogMs?: number;
 }>;
 
 export class OperatorLog {

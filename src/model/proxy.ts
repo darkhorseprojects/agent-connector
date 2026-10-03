@@ -86,6 +86,7 @@ export class ModelProxy {
       if (!value || typeof value !== "object" || Array.isArray(value)) return new Response(null, { status: 400 });
       const body = value as Record<string, unknown>;
       if (
+        "models" in body || "route" in body || "fallbacks" in body ||
         typeof body.model !== "string" || !grant.models.has(`openrouter:${body.model}`) ||
         body.stream !== true || !Array.isArray(body.messages) || !Array.isArray(body.tools) ||
         !Number.isSafeInteger(body.max_tokens) || (body.max_tokens as number) < 1 ||
@@ -112,8 +113,7 @@ export class ModelProxy {
           output.enqueue(chunk);
         },
       });
-      void response.body.pipeTo(bounded.writable).catch(() => controller.abort());
-      return new Response(bounded.readable, {
+      return new Response(response.body.pipeThrough(bounded), {
         status: response.status,
         headers: { "content-type": response.headers.get("content-type") ?? "application/octet-stream" },
       });
