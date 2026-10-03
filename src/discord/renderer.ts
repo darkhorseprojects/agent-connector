@@ -34,6 +34,7 @@ const decodeResult = Schema.decodeUnknownSync(
     text: Schema.String,
     run: Id,
     branch: Id,
+    start: Id,
     event: Id,
     parent: Coordinate,
     through: Coordinate,
@@ -108,6 +109,11 @@ export class DiscordRenderer {
         throw new Error("terminal result has the wrong branch");
       }
       if (!this.#final) await this.#send(result.text);
+      await this.#send(
+        `-# result #${result.event} · start #${result.start} · parent ${
+          result.parent ? `#${result.parent}` : "none"
+        } · memory #${result.through}`,
+      );
       return;
     }
     await this.#send(this.#pending.map((chunk) => chunk.text).join("\n\n"));
