@@ -131,6 +131,7 @@ export function emptyConfig(): string {
 export function configureParameters(policy: Policy, source: unknown): void {
   const description = decodeDescription(source);
   const names = new Set<string>();
+  const paths = new Set<string>();
   for (const field of description.parameters) {
     if (
       !/^[a-z0-9_-]{1,32}$/.test(field.name) || field.name === "prompt" || field.name === "image" ||
@@ -141,8 +142,10 @@ export function configureParameters(policy: Policy, source: unknown): void {
     names.add(field.name);
     if (
       !/^(config|input)\.[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/.test(field.path) ||
-      field.path.split(".").some((key) => ["__proto__", "prototype", "constructor"].includes(key))
-    ) throw new TypeError(`invalid parameter path: ${field.path}`);
+      field.path.split(".").some((key) => ["__proto__", "prototype", "constructor"].includes(key)) ||
+      paths.has(field.path)
+    ) throw new TypeError(`invalid or duplicate parameter path: ${field.path}`);
+    paths.add(field.path);
     if (field.description.length > 100 || field.autocomplete && field.type !== "string") {
       throw new TypeError(`invalid Discord parameter: ${field.name}`);
     }
@@ -157,8 +160,8 @@ export function configureParameters(policy: Policy, source: unknown): void {
       field.minimum !== undefined && field.maximum !== undefined && field.minimum > field.maximum
     ) throw new TypeError(`invalid parameter bounds: ${field.name}`);
   }
-  for (const name of policy.options) if (!names.has(name)) throw new TypeError(`unknown configured option: ${name}`);
-  policy.parameters = description.parameters.filter((field) => policy.options.has(field.name));
+  for (const path of policy.options) if (!paths.has(path)) throw new TypeError(`unknown configured option: ${path}`);
+  policy.parameters = description.parameters.filter((field) => policy.options.has(field.path));
   if (policy.parameters.length + 1 + Number(policy.images) > 25) {
     throw new TypeError("Discord permits at most 25 options per policy");
   }

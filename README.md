@@ -35,9 +35,9 @@ agc run /path/to/zinc
 Existing credentials can be reused. `run` validates policy descriptions and refreshes typed commands before starting the
 gateway client.
 
-For hosted chat, `agc login openrouter` uses browser PKCE and stores the minted key globally for the OS user.
-`agc auth status` reports its presence; `agc logout openrouter` removes the local copy. Revoke the key at OpenRouter
-separately if needed. Neither account credential is written to YAML or passed to an agent.
+For hosted chat or reranking, `agc login openrouter` uses browser PKCE and stores the minted key globally for the OS
+user. `agc auth status` reports its presence; `agc logout openrouter` removes the local copy. Revoke the key at
+OpenRouter separately if needed. Neither account credential is written to YAML or passed to an agent.
 
 ## Configure
 
@@ -54,7 +54,15 @@ policies:
       instructions: 200000000
     discord: true
     images: true
-    options: [model, thinking, tokens, rounds, parent, through]
+    options: [
+      config.chat,
+      config.rerank,
+      config.thinking,
+      config.run.tokens,
+      config.run.rounds,
+      input.parent,
+      input.through,
+    ]
     input:
       text: "${prompt}"
       images: "${images}"
@@ -72,16 +80,21 @@ guilds: {}
 ```
 
 Empty routes deny access. A JSON policy's named `describe` member defines option types, paths, bounds, and autocomplete
-roles. Policy `options` both authorizes selected fields and generates `/agent zinc` controls. There is no free-form
-`/agent config` override. Non-JSON policies can still receive plain text without typed controls.
+roles. Policy `options` authorizes exact schema paths and generates `/agent zinc` controls. Zinc derives Discord names
+from paths: `config.run.tokens` becomes `run_tokens`, while `input.parent` becomes `input_parent`. Its complete config
+schema and defaults live in `package/zinc.md`; Connector does not maintain a separate Zinc setting list. There is no
+free-form `/agent config` override. Object-valued providers/tool grants stay in trusted YAML. Non-JSON policies can
+still receive plain text without typed controls.
 
-For hosted Zinc chat, add policy `models: ["openrouter:provider/model"]`, select that reference in `config.model`, and
-add `config.providers.openrouter` with `url: "${openrouter.url}"` and `token: "${openrouter.token}"`. The policy
-allowlist and the selected model are distinct settings. Local reranking still needs its server.
+For hosted Zinc models, add both remote references to policy `models`, select them independently in `config.chat` and
+`config.rerank`, and add `config.providers.openrouter` with `url: "${openrouter.url}"` and
+`token: "${openrouter.token}"`. The policy allowlist and selected references are distinct settings. The scoped proxy
+supports chat SSE, rerank JSON, and role-filtered model discovery. Local models still need their server.
 
 Only trusted templates are expanded, before typed overrides are merged. Caller strings containing `${...}` remain
-literal. Provider URLs/tokens and actor identity are not caller controls. Imported leaf policies receive their own model
-grants.
+literal. Only explicitly allowlisted scalar paths become caller controls; do not enable actor, preset, or database-path
+controls for untrusted callers. Imported leaf policies receive their own model grants. Migrate `config.model` to
+`config.chat` and old option aliases to schema paths explicitly; no compatibility aliases are retained.
 
 ## Requests and output
 

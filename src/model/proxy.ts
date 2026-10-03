@@ -43,9 +43,10 @@ export class ModelProxy {
     const token = authorization?.startsWith("Bearer ") ? authorization.slice(7) : "";
     const grant = this.#grants.get(token);
     if (!grant) return new Response(null, { status: 401 });
-    const path = new URL(request.url).pathname;
+    const url = new URL(request.url);
+    const path = url.pathname;
     if (
-      !(request.method === "POST" && path === "/v1/chat/completions" ||
+      !(request.method === "POST" && (path === "/v1/chat/completions" || path === "/v1/rerank") ||
         request.method === "GET" && path === "/v1/models")
     ) {
       return new Response(null, { status: 404 });
@@ -53,7 +54,9 @@ export class ModelProxy {
     const controller = new AbortController();
     try {
       if (request.method === "GET") {
-        const response = await fetch("https://openrouter.ai/api/v1/models", {
+        const modality = url.searchParams.get("output_modalities") ?? "text";
+        if (modality !== "text" && modality !== "rerank") return new Response(null, { status: 400 });
+        const response = await fetch(`https://openrouter.ai/api/v1/models?output_modalities=${modality}`, {
           redirect: "error",
           signal: AbortSignal.any([request.signal, grant.controller.signal, controller.signal]),
           headers: { authorization: `Bearer ${await loadOpenRouterKey()}` },
@@ -87,20 +90,29 @@ export class ModelProxy {
       const body = value as Record<string, unknown>;
       if (
         "models" in body || "route" in body || "fallbacks" in body ||
-        typeof body.model !== "string" || !grant.models.has(`openrouter:${body.model}`) ||
-        body.stream !== true || !Array.isArray(body.messages) || !Array.isArray(body.tools) ||
-        !Number.isSafeInteger(body.max_tokens) || (body.max_tokens as number) < 1 ||
-        (body.max_tokens as number) > 8192
+        typeof body.model !== "string" || !grant.models.has(`openrouter:${body.model}`)
+      ) return new Response(null, { status: 403 });
+      if (
+        path === "/v1/chat/completions" && (
+            body.stream !== true || !Array.isArray(body.messages) || !Array.isArray(body.tools) ||
+            !Number.isSafeInteger(body.max_tokens) || (body.max_tokens as number) < 1 ||
+            (body.max_tokens as number) > 8192
+          ) || path === "/v1/rerank" && (
+            typeof body.query !== "string" || !body.query || !Array.isArray(body.documents) ||
+            !body.documents.length || body.documents.some((document) => typeof document !== "string") ||
+            !Number.isSafeInteger(body.top_n) || (body.top_n as number) < 1 ||
+            (body.top_n as number) > body.documents.length
+          )
       ) return new Response(null, { status: 403 });
       if (!this.#grants.has(token)) return new Response(null, { status: 401 });
-      const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+      const response = await fetch(`https://openrouter.ai/api${path}`, {
         method: "POST",
         redirect: "error",
         signal: AbortSignal.any([request.signal, grant.controller.signal, controller.signal]),
         headers: {
           authorization: `Bearer ${await loadOpenRouterKey()}`,
           "content-type": "application/json",
-          accept: "text/event-stream",
+          accept: path === "/v1/rerank" ? "application/json" : "text/event-stream",
         },
         body: bytes,
       });
