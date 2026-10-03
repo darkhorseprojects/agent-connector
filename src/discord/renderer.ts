@@ -44,6 +44,7 @@ const decodeResult = Schema.decodeUnknownSync(
 
 export class DiscordRenderer {
   #pending = "";
+  #channel?: "content" | "reasoning";
   #root?: number;
   #final = false;
   #sent = 0;
@@ -68,11 +69,27 @@ export class DiscordRenderer {
       return event;
     }
     if (event.branch !== this.#root) return event;
-    if (event.type === "delta" && event.channel === "content") this.append(event.text);
+    if (event.type === "delta" && event.text) {
+      if (event.channel !== this.#channel) {
+        if (this.#pending) this.#pending += "\n\n";
+        if (event.channel === "reasoning") this.#pending += "> ";
+        this.#channel = event.channel;
+      }
+      this.append(event.channel === "reasoning" ? event.text.replace(/\n/g, "\n> ") : event.text);
+    }
     if (event.type === "turn") {
       await this.#send(this.#pending);
       this.#pending = "";
+      this.#channel = undefined;
       this.#final = event.final;
+    }
+    if (event.type === "tool" || event.type === "tool_result") {
+      const text = event.type === "tool" ? event.code : event.text;
+      const language = event.type === "tool" ? "lua" : "text";
+      let length = 3;
+      for (const [ticks] of text.matchAll(/`+/g)) length = Math.max(length, ticks.length + 1);
+      const fence = "`".repeat(length);
+      await this.#send(`${fence}${language}\n${text}\n${fence}`);
     }
     return event;
   }

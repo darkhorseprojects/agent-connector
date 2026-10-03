@@ -92,10 +92,10 @@ cancels in-flight work for the same policy/member/channel.
 Image-enabled policies accept up to four PNG/JPEG/WebP images with a combined 4 MiB limit. Images are not retained for
 follow-up requests. Global concurrency, pending-request, lifetime, RPC-byte, and output-message limits apply separately.
 
-For JSON policies, Connector validates Zinc's branch-tagged events and terminal result. Only completed root content is
-rendered; reasoning, nested replies, and tool chatter are not public output. Long messages are split with code fences
-preserved and mentions disabled. Terminal output does not duplicate an already-delivered final turn. No Markdown footer
-parsing is used.
+For JSON policies, Connector validates Zinc's branch-tagged events and terminal result. Completed root turns include
+quoted reasoning and response text; tool calls use Lua blocks and results use text blocks. Nested replies are not
+rendered. Long messages are split with code fences preserved and mentions disabled. Terminal output does not duplicate
+an already-delivered final turn. No Markdown footer parsing is used.
 
 Failures produce a concise public incident ID. Private, rotating JSONL records retain bounded messages, tracebacks,
 stage/policy/branch metadata, and tool failures. They can contain agent data: protect them as sensitive, not
