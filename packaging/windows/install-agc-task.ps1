@@ -12,7 +12,7 @@ $Executable = (Resolve-Path -LiteralPath $Executable).Path
 $ConfigDirectory = (Resolve-Path -LiteralPath $ConfigDirectory).Path
 $Action = New-ScheduledTaskAction -Execute $Executable -Argument ('run "{0}"' -f $ConfigDirectory.Replace('"', '""'))
 $Trigger = New-ScheduledTaskTrigger -AtLogOn
-$Settings = New-ScheduledTaskSettingsSet -RestartCount 10 -RestartInterval (New-TimeSpan -Seconds 5)
+$Settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 10 -RestartInterval (New-TimeSpan -Seconds 5)
 
 Register-ScheduledTask `
     -TaskName $TaskName `

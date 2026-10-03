@@ -49,7 +49,7 @@ async function loadImages(
       await new Response(response.body.pipeThrough(new ByteSliceStream(0, attachment.size))).arrayBuffer(),
     );
     total += data.length;
-    if (total > IMAGE_BYTES || data.length > attachment.size) throw new Error("images exceed declared size");
+    if (data.length !== attachment.size) throw new Error("image length does not match declared size");
     if (
       type === "image/png" && data.subarray(0, 8).toHex() !== "89504e470d0a1a0a" ||
       type === "image/jpeg" && (data[0] !== 0xff || data[1] !== 0xd8 || data[2] !== 0xff) ||
@@ -388,12 +388,14 @@ async function autocomplete(
     await interaction.respond(matches.map((model) => ({ name: model.ref, value: model.ref })));
   } catch (error) {
     if (!signal.aborted) {
-      await log.recordFailure(interaction.id, {
+      const id = crypto.randomUUID();
+      await log.recordFailure(id, {
         code: "AutocompleteFailure",
         message: error instanceof Error ? error.message : String(error),
         policy: selected.policy,
         stage: "models.catalog",
-      });
+      }).catch(() => console.error(`[${id}] Operator log write failed`));
+      console.error(`[${id}] Autocomplete failed. Inspect with: agc incident ${id}`);
     }
     await interaction.respond([]);
   } finally {

@@ -100,7 +100,7 @@ async function main(): Promise<void> {
   if (command === "auth" && args.length === 1 && args[0] === "status") return await openRouterStatus();
   if (command === "incident" && args.length === 1) return console.log(await new OperatorLog().incident(args[0]));
   if (args.length > 1) throw new Error(`usage: agc ${command} [DIRECTORY]`);
-  const execute = ({ connect, check, run } as Record<string, (path: string) => Promise<void>>)[command];
+  const execute = command === "connect" ? connect : command === "check" ? check : command === "run" ? run : undefined;
   if (!execute) throw new Error(`unknown command: ${command}`);
   await execute(await directory(args[0], command === "connect"));
 }

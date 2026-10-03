@@ -6,14 +6,14 @@ Their own license terms apply.
 ## Portable Agents SDK
 
 - Package: `@darkhorseprojects/portable-agents`
-- Version: 0.1.5
+- Version: 0.2.0
 - License: AGPL-3.0-only
 - Source: https://github.com/darkhorseprojects/portable-agents
 
 ## Deno standard library
 
-The `@std/fs`, `@std/internal`, `@std/path`, `@std/streams`, and `@std/yaml` packages are Copyright the Deno authors and licensed under
-MIT.
+The `@std/fs`, `@std/internal`, `@std/path`, `@std/streams`, and `@std/yaml` packages are Copyright the Deno authors and
+licensed under MIT.
 
 - Source: https://github.com/denoland/std
 - License: https://github.com/denoland/std/blob/main/LICENSE

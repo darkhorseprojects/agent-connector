@@ -42,7 +42,7 @@ const status = await new Deno.Command(Deno.execPath(), {
   stdin: "null",
   stdout: "inherit",
   stderr: "inherit",
-}).output();
+}).spawn().status;
 if (!status.success) throw new Error(`deno compile failed with status ${status.code}`);
 for (
   const path of [
@@ -59,15 +59,3 @@ for (
   await Deno.mkdir(dirname(destination), { recursive: true });
   await Deno.copyFile(join(root, path), destination);
 }
-for (
-  const path of [
-    output,
-    join(root, "dist", "LICENSE"),
-    join(root, "dist", "README.md"),
-    join(root, "dist", "THIRD_PARTY_NOTICES.md"),
-    join(root, "dist", "packaging", "systemd", "agc.service.example"),
-    join(root, "dist", "packaging", "launchd", "io.darkhorseprojects.agc.plist.example"),
-    join(root, "dist", "packaging", "windows", "install-agc-task.ps1"),
-    join(root, "dist", "packaging", "windows", "remove-agc-task.ps1"),
-  ]
-) if (!(await Deno.stat(path)).isFile) throw new Error(`compiled distribution is missing ${path}`);

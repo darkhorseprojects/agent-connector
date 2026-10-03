@@ -147,6 +147,11 @@ export function configureParameters(policy: Policy, source: unknown): void {
       throw new TypeError(`invalid Discord parameter: ${field.name}`);
     }
     if (
+      (field.minimum !== undefined || field.maximum !== undefined) &&
+        field.type !== "integer" && field.type !== "number" ||
+      field.type === "integer" &&
+        (field.minimum !== undefined && !Number.isSafeInteger(field.minimum) ||
+          field.maximum !== undefined && !Number.isSafeInteger(field.maximum)) ||
       field.minimum !== undefined && !Number.isFinite(field.minimum) ||
       field.maximum !== undefined && !Number.isFinite(field.maximum) ||
       field.minimum !== undefined && field.maximum !== undefined && field.minimum > field.maximum
