@@ -1,9 +1,7 @@
 # Agent Connector
 
-Agent Connector (`agc`) routes authorized Discord messages and typed `/agent` commands to
-[Portable Agents](https://github.com/darkhorseprojects/portable-agents) policies. It owns routing, credentials, scoped
-proxies, process lifetimes, and presentation. Packages own their behavior; Connector does not make trusted packages
-inherently safe.
+Agent Connector (`agc`) sends authorized Discord messages and `/agent` commands to
+[Portable Agents](https://github.com/darkhorseprojects/portable-agents) packages.
 
 ## Install
 
@@ -15,129 +13,77 @@ deno install --global --name agc \
   jsr:@darkhorseprojects/agent-connector@^0.2.0
 ```
 
-The 0.2 source update requires PA protocol 2 and SDK 0.2. Publish those before the Connector release. Install `agent`
-and an architecture-compatible Lua 5.5 shared library separately. Binaries request `liblua5.5.so.0` on Linux,
-`@rpath/liblua.5.5.dylib` on macOS, or `lua55.dll` on Windows.
+Install a protocol-2 `agent`, its Lua 5.5 shared library, and your agent package separately. For Zinc installation and
+local model startup, see the [Zinc README](https://github.com/darkhorseprojects/zinc).
 
-Connector does not bundle PA, Lua, Zinc, or model weights. Its private Discord Import package is embedded and
-materialized in the per-user application-data directory when a Discord-enabled policy is checked or run. Agent packages
-are selected independently through policy configuration.
+## Connect a bot
 
-## Connect
+Create a bot in the Discord Developer Portal and enable its Message Content Intent. Invite it with the `bot` and
+`applications.commands` scopes. Grant permission to view/send messages; channel-routed requests also need permission to
+create public threads and send messages in threads.
 
-```sh
-agc connect /path/to/zinc
-agc check /path/to/zinc
-agc run /path/to/zinc
-```
-
-`connect` validates a Discord bot token, registers commands, and stores a directory-scoped credential in the OS keyring.
-Existing credentials can be reused. `run` validates policy descriptions and refreshes typed commands before starting the
-gateway client.
-
-For hosted chat or reranking, `agc login openrouter` uses browser PKCE and stores the minted key globally for the OS
-user. `agc auth status` reports its presence; `agc logout openrouter` removes the local copy. Revoke the key at
-OpenRouter separately if needed. Neither account credential is written to YAML or passed to an agent.
-
-## Configure
-
-Connector reads strict YAML 2. A local Zinc policy looks like:
+Edit your package directory's `ac.yaml`. For a shipped Zinc policy, replace the empty member route with your Discord
+user ID. Enable Discord Developer Mode to copy IDs.
 
 ```yaml
-version: 2
-policies:
-  zinc:
-    source: package
-    entry: zinc
-    limits:
-      memory_bytes: 100663296
-      instructions: 200000000
-    discord: true
-    images: true
-    options: [
-      config.chat,
-      config.rerank,
-      config.thinking,
-      config.run.tokens,
-      config.run.rounds,
-      input.parent,
-      input.through,
-    ]
-    input:
-      text: "${prompt}"
-      images: "${images}"
-    config:
-      actor: "discord:${application}:${policy}:member:${member}:channel:${channel}"
-      preset: configured
-      store: "${directory}/state/zinc.db"
-      cygnet: "${directory}/data/cygnet.db"
-      providers:
-        llama:
-          url: http://127.0.0.1:8000
-members: {}
+members:
+  "123456789012345678": zinc
 channels: {}
 guilds: {}
 ```
 
-Empty routes deny access. A JSON policy's named `describe` member defines option types, paths, bounds, and autocomplete
-roles. Policy `options` authorizes exact schema paths and generates `/agent zinc` controls. Zinc derives Discord names
-from paths: `config.run.tokens` becomes `run_tokens`, while `input.parent` becomes `input_parent`. Its complete config
-schema and defaults live in `package/zinc.md`; Connector does not maintain a separate Zinc setting list. There is no
-free-form `/agent config` override. Object-valued providers/tool grants stay in trusted YAML. Non-JSON policies can
-still receive plain text without typed controls.
+Then run:
 
-For hosted Zinc models, add both remote references to policy `models`, select them independently in `config.chat` and
-`config.rerank`, and add `config.providers.openrouter` with `url: "${openrouter.url}"` and
-`token: "${openrouter.token}"`. The policy allowlist and selected references are distinct settings. The scoped proxy
-supports chat SSE, rerank JSON, and role-filtered model discovery. Local models still need their server.
+```sh
+agc check /path/to/zinc
+agc connect /path/to/zinc
+agc run /path/to/zinc
+```
 
-Only trusted templates are expanded, before typed overrides are merged. Caller strings containing `${...}` remain
-literal. Only explicitly allowlisted scalar paths become caller controls; do not enable actor, preset, or database-path
-controls for untrusted callers. Imported leaf policies receive their own model grants. Migrate `config.model` to
-`config.chat` and old option aliases to schema paths explicitly; no compatibility aliases are retained.
+`check` validates packages and option descriptions without starting the bot or requesting inference. `connect` stores
+the bot credential in your OS keyring and registers commands; skip it for an already connected directory. `run`
+refreshes commands and starts the bot.
 
-## Requests and output
+A member route works in DMs and requires a bot mention in servers. For example:
 
-Channel/thread-parent routes precede member and guild routes. Member/guild routes in servers require a bot mention; DMs
-require a member route. Slash commands use the same authorization and must select the routed policy. A newer request
-cancels in-flight work for the same policy/member/channel.
+```text
+@your-bot draw a heart
+/agent zinc prompt: draw a heart thinking: false input_parent: 0 input_through: 0
+```
 
-Image-enabled policies accept up to four PNG/JPEG/WebP images with a combined 4 MiB limit. Images are not retained for
-follow-up requests. Global concurrency, pending-request, lifetime, RPC-byte, and output-message limits apply separately.
+Only options enabled by the policy appear in Discord. For policies, channel routes, imports, and hosted models, see
+[Configuration](https://github.com/darkhorseprojects/agent-connector/wiki/Configuration).
 
-For JSON policies, Connector validates Zinc's branch-tagged events and terminal result. Completed root turns include
-quoted reasoning and response text; tool calls use Lua blocks and results use text blocks. Nested replies are not
-rendered. Long messages are split with code fences preserved and mentions disabled. Terminal output does not duplicate
-an already-delivered final turn. No Markdown footer parsing is used.
+## Output and failures
 
-Failures produce a concise public incident ID. Private, rotating JSONL records retain bounded messages, tracebacks,
-stage/policy/branch metadata, and tool failures. They can contain agent data: protect them as sensitive, not
-metadata-only logs.
+Active requests use Discord's typing indicator. Zinc delivers completed turns with quoted reasoning, Lua tool calls, and
+text tool results. A newer request cancels work for the same policy/member/channel.
+
+Failures include an incident ID. Inspect it locally:
 
 ```sh
 agc incident INCIDENT_ID
 ```
 
-`profiling: true` adds bounded timing observations. Child processes inherit Connector's environment unchanged; package
-code and native modules are trusted authority.
+Private logs can contain agent and tool data. See
+[Security and operations](https://github.com/darkhorseprojects/agent-connector/wiki/Security-and-Operations) for
+credentials, limits, and log locations. Packages and native modules are trusted code; review their permissions before
+exposing a bot.
 
-## Development
+## Build from source
 
 ```sh
 deno task check
 deno task compile
 ```
 
-Registry builds require the published PA SDK and its refreshed `deno.lock`. For coordinated source development before
-publication:
+To build against a local PA SDK checkout:
 
 ```sh
-deno fmt --check
-deno lint src tools
 deno task compile ../portable-agents/sdk/mod.ts
 ```
 
-Compilation also typechecks the entry and embeds the keyring addon and Discord assets. CI builds six platform archives
-and verifies release closure; no behavior tests are retained. See the
-[wiki](https://github.com/darkhorseprojects/agent-connector/wiki) for configuration and operations. License:
-[AGPL-3.0-only](LICENSE).
+The binary is `dist/agc`. See [Development](https://github.com/darkhorseprojects/agent-connector/wiki/Development) for
+local SDK typechecking.
+
+License: [AGPL-3.0-only](LICENSE).

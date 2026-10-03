@@ -333,7 +333,7 @@ async function prepareRequest(
       messageChannelId: command ? undefined : source.channelId,
     },
     target: command ? reply : channel as unknown as RenderTarget,
-    typingChannel: command ? undefined : channel as SendableChannels,
+    typingChannel: channel as SendableChannels,
   };
 }
 
@@ -485,7 +485,9 @@ function task(
     }).pipe(
       Stream.runForEach((event) => {
         if (event.type === "log") {
-          if (event.stage.endsWith(".begin")) work.stage = event.stage.slice(0, -6);
+          if (event.stage.endsWith(".begin") || event.stage.endsWith(".end")) {
+            work.stage = event.stage.slice(0, event.stage.lastIndexOf("."));
+          }
           if (!config.profiling) return Effect.void;
           const received = performance.now();
           if (event.atUs === undefined) return Effect.fail(new Error("profile timestamp is unavailable"));

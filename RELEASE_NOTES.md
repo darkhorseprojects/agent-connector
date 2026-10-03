@@ -1,35 +1,43 @@
 # Agent Connector v0.2.0
 
-Coordinated breaking update for Portable Agents SDK/protocol 2 and Zinc 0.2. These notes describe the source release;
-publication is separate.
+## Requirements
 
-- Strict YAML 2 puts PA resource ceilings under policy `limits`.
-- `options` authorizes typed controls from the package's named `describe` member. `/agent` uses one policy subcommand
-  with string, integer, boolean, or numeric fields; free-form YAML overrides are removed.
-- Policy `models` authorizes exact OpenRouter references. Trusted provider templates expand to scoped loopback grants.
-  Overrides are merged afterward and are never template-expanded.
-- Named `models` calls supply autocomplete catalogs. The proxy's bounded `/v1/models` response is filtered by the
-  grant's allowlist.
-- JSON events/results replace Zinc footer parsing. Rendering is root-branch/content-only and avoids repeating the final
-  turn.
-- PA terminal failures retain bounded messages/details in private incident records. `agc incident ID` reads retained
-  records. Logs may contain sensitive agent data.
-- The standalone binary permits `uid`/`gid` queries needed by its Node-compatible process/filesystem dependencies.
-- Behavior-test fixtures/jobs are removed. CI retains formatting, builds, and artifact verification.
+Install a protocol-2 `agent`, the matching Lua 5.5 shared library, and your agent package separately. For source builds,
+use PA SDK 0.2. Connector configuration uses YAML version 2.
 
-## Upgrade
+## Migrate configuration
 
-Preserve route maps while migrating YAML. Rename `model_access` to `models`; replace `overrides` with typed `options`
-and supply the package's JSON `input` template. Update agent config to the package's new contract. `agc check` checks
-compilation and the JSON description, not model availability or inference. `agc run` refreshes Discord commands before
-connecting.
+Stop Connector and back up `ac.yaml`. Preserve member/channel/guild routes and migrate these settings:
 
-Existing directory-scoped Discord and user-scoped OpenRouter credentials are reused. Connector does not bundle PA, Lua,
-Zinc, a model server, or weights. Install an ABI-compatible Lua 5.5 shared library independently.
+| Old setting                      | Current setting                                      |
+| -------------------------------- | ---------------------------------------------------- |
+| PA ceilings directly on a policy | Policy `limits.memory_bytes` / `limits.instructions` |
+| `model_access`                   | Policy `models`                                      |
+| Free-form `overrides`            | Allowed schema paths in `options`                    |
 
-Publish PA binaries/SDK 0.2 first. Refresh Connector's registry lock with the published SDK, then perform the frozen
-build and publish Connector. A local source build uses `deno task compile ../portable-agents/sdk/mod.ts` and does not
-require SDK publication. Local validation does not establish execution on all six release targets.
+JSON policies need an `input` template and a package providing the named `describe` member. For Zinc, rename
+`config.model` to `config.chat`; use paths such as `config.run.tokens` and `input.parent` instead of option aliases.
+`models` authorizes remote references, while `config.chat`/`config.rerank` select them. See
+[Configuration](https://github.com/darkhorseprojects/agent-connector/wiki/Configuration) for a complete policy.
 
-For JSR CLI permissions and operational instructions, see README and the wiki. Verify published archives against
-`SHA256SUMS`.
+Existing directory-scoped Discord and user-scoped OpenRouter credentials can be reused. Caller override strings are not
+expanded as credential templates.
+
+After migrating:
+
+```sh
+agc check /path/to/agent-directory
+agc run /path/to/agent-directory
+```
+
+`check` validates packages and descriptions without inference or Discord registration. `run` refreshes commands and
+starts the gateway. Verify model providers separately.
+
+## Output and failures
+
+Zinc delivers completed root turns with quoted reasoning, Lua tool calls, and text tool results. JSON packages must emit
+branch-tagged events and return the terminal result contract described in
+[Routing and requests](https://github.com/darkhorseprojects/agent-connector/wiki/Routing-and-Requests).
+
+Public failures carry incident IDs. Use `agc incident ID` to inspect retained private messages and details; logs can
+contain sensitive agent/tool data.

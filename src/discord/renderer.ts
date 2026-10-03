@@ -43,8 +43,7 @@ const decodeResult = Schema.decodeUnknownSync(
 );
 
 export class DiscordRenderer {
-  #pending = "";
-  #channel?: "content" | "reasoning";
+  #pending: { channel: "content" | "reasoning"; text: string }[] = [];
   #root?: number;
   #final = false;
   #sent = 0;
@@ -52,11 +51,13 @@ export class DiscordRenderer {
   constructor(readonly target: RenderTarget, readonly maximum: number, readonly json: boolean) {}
 
   append(text: string): void {
-    this.#pending += text;
+    const chunk = this.#pending.at(-1);
+    if (chunk) chunk.text += text;
+    else this.#pending.push({ channel: "content", text });
   }
 
   write(text: string): void {
-    if (text.trim()) this.#pending += (this.#pending.trim() ? "\n\n" : "") + text;
+    if (text.trim()) this.append((this.#pending.at(-1)?.text.trim() ? "\n\n" : "") + text);
   }
 
   async event(text: string) {
@@ -70,17 +71,23 @@ export class DiscordRenderer {
     }
     if (event.branch !== this.#root) return event;
     if (event.type === "delta" && event.text) {
-      if (event.channel !== this.#channel) {
-        if (this.#pending) this.#pending += "\n\n";
-        if (event.channel === "reasoning") this.#pending += "> ";
-        this.#channel = event.channel;
+      if (event.channel !== this.#pending.at(-1)?.channel) {
+        this.#pending.push({ channel: event.channel, text: "" });
       }
-      this.append(event.channel === "reasoning" ? event.text.replace(/\n/g, "\n> ") : event.text);
+      this.append(event.text);
     }
     if (event.type === "turn") {
-      await this.#send(this.#pending);
-      this.#pending = "";
-      this.#channel = undefined;
+      const parts: string[] = [];
+      for (const chunk of this.#pending) {
+        if (!chunk.text.trim()) continue;
+        parts.push(
+          chunk.channel === "reasoning"
+            ? chunk.text.trimEnd().replace(/\r\n?/g, "\n").replace(/^/gm, "> ")
+            : chunk.text,
+        );
+      }
+      await this.#send(parts.join("\n\n"));
+      this.#pending = [];
       this.#final = event.final;
     }
     if (event.type === "tool" || event.type === "tool_result") {
@@ -103,8 +110,8 @@ export class DiscordRenderer {
       if (!this.#final) await this.#send(result.text);
       return;
     }
-    await this.#send(this.#pending);
-    this.#pending = "";
+    await this.#send(this.#pending.map((chunk) => chunk.text).join("\n\n"));
+    this.#pending = [];
     await this.#send(text);
   }
 

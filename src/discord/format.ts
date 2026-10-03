@@ -4,8 +4,13 @@ export function splitDiscordMessages(text: string, maximum = 2000): string[] {
   if (!Number.isSafeInteger(maximum) || maximum < 16) throw new RangeError("maximum must be an integer of at least 16");
   const messages: string[] = [];
   let fence: Fence | undefined;
+  let quote = "";
   while (text.trim()) {
-    const prefix = fence ? `${fence.opening}\n` : "";
+    if (fence) {
+      const closing = text.match(/^(?:[ \t]*\r?\n)* {0,3}(`+|~+)[ \t]*(?:\r?\n[ \t]*)*$/);
+      if (closing && closing[1][0] === fence.marker[0] && closing[1].length >= fence.marker.length) break;
+    }
+    const prefix = fence ? `${fence.opening}\n` : quote;
     const finalFence = fenceAfter(text, fence, true, maximum);
     const preview = prefix + text;
     const final = preview + (finalFence ? `${preview.endsWith("\n") ? "" : "\n"}${finalFence.marker}` : "");
@@ -28,6 +33,18 @@ export function splitDiscordMessages(text: string, maximum = 2000): string[] {
         cut = whitespace ? whitespace.index! + whitespace[0].length : 0;
       }
       if (cut < budget / 2) cut = budget;
+      const start = text.lastIndexOf("\n", cut - 1) + 1;
+      const end = text.indexOf("\n", start);
+      const line = text.slice(start, end === -1 ? text.length : end);
+      const marker = line.match(/^ {0,3}(`{3,}|~{3,})([^\r\n]*)$/);
+      const before = fenceAfter(text.slice(0, start), fence, false, maximum);
+      if (
+        marker && cut > start && cut < start + line.length &&
+        (before
+          ? marker[1][0] === before.marker[0] && marker[1].length >= before.marker.length &&
+            /^[ \t]*$/.test(marker[2])
+          : marker[1][0] !== "`" || !marker[2].includes("`"))
+      ) cut = start;
       if (lowSurrogate(text.charCodeAt(cut))) cut--;
       if (!cut) throw new Error("code fence exceeds Discord message limit");
       const raw = text.slice(0, cut);
@@ -36,6 +53,11 @@ export function splitDiscordMessages(text: string, maximum = 2000): string[] {
       budget -= content.length - maximum;
     } while (content.length > maximum);
     if (content.trim()) messages.push(content);
+    const raw = text.slice(0, cut);
+    const line = raw.slice(raw.lastIndexOf("\n") + 1);
+    quote = !nextFence && !raw.endsWith("\n")
+      ? ((raw.includes("\n") ? "" : quote) + line).match(/^ {0,3}(?:>[ \t]?)+/)?.[0] ?? ""
+      : "";
     text = text.slice(cut);
     fence = nextFence;
   }
