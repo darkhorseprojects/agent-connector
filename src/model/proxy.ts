@@ -2,7 +2,7 @@ import { ByteSliceStream } from "@std/streams/byte-slice-stream";
 import { loadOpenRouterKey } from "./auth.ts";
 
 const MAXIMUM_BYTES = 8 * 1024 * 1024;
-type Grant = { models: ReadonlySet<string>; controller: AbortController };
+type Grant = { models: Map<string, number | null>; controller: AbortController };
 
 export class ModelProxy {
   readonly #grants = new Map<string, Grant>();
@@ -19,7 +19,10 @@ export class ModelProxy {
 
   grant(models: ReadonlySet<string>): { config: { origin: string; token: string }; revoke: () => void } {
     const token = crypto.getRandomValues(new Uint8Array(32)).toHex();
-    const grant: Grant = { models: new Set(models), controller: new AbortController() };
+    const grant: Grant = {
+      models: new Map([...models].map((model) => [model, null])),
+      controller: new AbortController(),
+    };
     this.#grants.set(token, grant);
     return {
       config: { origin: this.#origin, token },
@@ -72,9 +75,23 @@ export class ModelProxy {
         const catalog = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
         if (!Array.isArray(catalog.data)) throw new Error("invalid OpenRouter catalog");
         if (!this.#grants.has(token)) return new Response(null, { status: 401 });
-        return Response.json({
-          data: catalog.data.filter((model: { id: string }) => grant.models.has(`openrouter:${model.id}`)),
-        });
+        const records = catalog.data.filter((model: { id: string }) => grant.models.has(`openrouter:${model.id}`));
+        if (modality === "text") {
+          for (const model of records) {
+            const top = model.top_provider;
+            const output = top?.max_completion_tokens;
+            if (
+              !Number.isSafeInteger(model.context_length) || model.context_length < 1 ||
+              !Number.isSafeInteger(top?.context_length) || top.context_length < 1 ||
+              output !== null && (!Number.isSafeInteger(output) || output < 1)
+            ) throw new Error(`invalid model capacity: ${model.id}`);
+            grant.models.set(
+              `openrouter:${model.id}`,
+              Math.min(model.context_length, top.context_length, output === null ? top.context_length : output),
+            );
+          }
+        }
+        return Response.json({ data: records });
       }
       const bytes = new Uint8Array(
         await new Response(request.body?.pipeThrough(new ByteSliceStream(0, MAXIMUM_BYTES))).arrayBuffer(),
@@ -94,9 +111,10 @@ export class ModelProxy {
       ) return new Response(null, { status: 403 });
       if (
         path === "/v1/chat/completions" && (
-            body.stream !== true || !Array.isArray(body.messages) || !Array.isArray(body.tools) ||
+            body.stream !== true || !Array.isArray(body.messages) ||
+            body.tools !== undefined && !Array.isArray(body.tools) ||
             !Number.isSafeInteger(body.max_tokens) || (body.max_tokens as number) < 1 ||
-            (body.max_tokens as number) > 8192
+            (body.max_tokens as number) > (grant.models.get(`openrouter:${body.model}`) ?? 0)
           ) || path === "/v1/rerank" && (
             typeof body.query !== "string" || !body.query || !Array.isArray(body.documents) ||
             !body.documents.length || body.documents.some((document) => typeof document !== "string") ||

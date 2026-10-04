@@ -16,7 +16,12 @@ Stop Connector and back up `ac.yaml`. Preserve member/channel/guild routes and m
 | Free-form `overrides`            | Allowed schema paths in `options`                    |
 
 JSON policies need an `input` template and a package providing the named `describe` member. For Zinc, rename
-`config.model` to `config.chat`; use paths such as `config.run.tokens` and `input.parent` instead of option aliases.
+`config.model` to `config.chat`; use paths such as `config.run.tokens` and `input.parent` instead of option aliases. For
+current Zinc, replace boolean `thinking` with an explicit effort (`medium` or `none`) and use token value `0` for
+automatic budgets. Package-defined string choices now become Discord choices. Hosted chat uses capacity discovered
+through its scoped catalog instead of a fixed 8,192-token maximum; image models may omit tools. Model permissions and
+byte bounds remain unchanged.
+
 `models` authorizes remote references, while `config.chat`/`config.rerank` select them. See
 [Configuration](https://github.com/darkhorseprojects/agent-connector/wiki/Configuration) for a complete policy.
 

@@ -48,7 +48,7 @@ A member route works in DMs and requires a bot mention in servers. For example:
 
 ```text
 @your-bot draw a heart
-/agent zinc prompt: draw a heart thinking: false input_parent: 0 input_through: 0
+/agent zinc prompt: draw a heart thinking: medium input_parent: 0 input_through: 0
 ```
 
 Only options enabled by the policy appear in Discord. For policies, channel routes, imports, and hosted models, see

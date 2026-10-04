@@ -49,6 +49,7 @@ const ParameterSource = Schema.Struct({
   minimum: Schema.optional(Schema.Number),
   maximum: Schema.optional(Schema.Number),
   autocomplete: Schema.optional(Text),
+  choices: Schema.optional(Schema.Array(Text)),
 });
 const DescriptionSource = Schema.Struct({
   input: Schema.Literal("json"),
@@ -150,6 +151,14 @@ export function configureParameters(policy: Policy, source: unknown): void {
       throw new TypeError(`invalid Discord parameter: ${field.name}`);
     }
     if (
+      field.choices && (
+        field.type !== "string" || field.autocomplete ||
+        !field.choices.length || field.choices.length > 25 ||
+        new Set(field.choices).size !== field.choices.length ||
+        field.choices.some((value) => value.length > 100)
+      )
+    ) throw new TypeError(`invalid parameter choices: ${field.name}`);
+    if (
       (field.minimum !== undefined || field.maximum !== undefined) &&
         field.type !== "integer" && field.type !== "number" ||
       field.type === "integer" &&
@@ -194,6 +203,9 @@ export function optionValues(
       (field.minimum !== undefined && value < field.minimum || field.maximum !== undefined && value > field.maximum)
     ) {
       throw new TypeError(`option '${name}' is outside its configured limits`);
+    }
+    if (field.choices && !field.choices.includes(value as string)) {
+      throw new TypeError(`option '${name}' is outside its configured choices`);
     }
     const [target, ...path] = field.path.split(".");
     let object = output[target as "input" | "config"];

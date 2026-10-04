@@ -112,6 +112,7 @@ export async function registerCommand(
           description: field.description,
           required: false,
           ...(field.autocomplete ? { autocomplete: true } : {}),
+          ...(field.choices ? { choices: field.choices.map((value) => ({ name: value, value })) } : {}),
           ...(field.minimum === undefined ? {} : { min_value: field.minimum }),
           ...(field.maximum === undefined ? {} : { max_value: field.maximum }),
         })),
