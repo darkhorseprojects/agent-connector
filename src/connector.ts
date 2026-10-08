@@ -8,28 +8,28 @@ import {
   type Message,
   Partials,
   type SendableChannels,
-  type TextBasedChannel,
 } from "discord.js";
 import { ByteSliceStream } from "@std/streams/byte-slice-stream";
 import { Cause, Effect, FiberMap, Schedule, Semaphore, Stream } from "effect";
 import { modelCatalog, runAgent } from "./agent.ts";
 import { type ConnectorConfig, type InvocationContext, invocationInput, optionValues } from "./config.ts";
 import { deriveThreadTitle } from "./discord/format.ts";
-import { DiscordRenderer, type RenderTarget } from "./discord/renderer.ts";
+import { decodeEvent, DiscordRenderer, type RenderTarget } from "./discord/renderer.ts";
 import { type DiscordContext, type DiscordRest, DiscordRpcServer } from "./discord/rpc.ts";
 import { OperatorLog, type RequestProfile } from "./diagnostics.ts";
+import { loadOpenRouterKey } from "./model/auth.ts";
 import { ModelProxy } from "./model/proxy.ts";
-import { route, type RoutedRequest, selectPolicy } from "./route.ts";
+import { route, selectPolicy } from "./route.ts";
+import { type Admission, Store } from "./store.ts";
 
 const attempt = <A>(work: () => Promise<A>) => Effect.tryPromise({ try: work, catch: (error) => error });
 const IMAGE_BYTES = 4 * 1024 * 1024;
 const IMAGE_COUNT = 4;
 
 async function loadImages(
-  attachments: readonly Attachment[],
+  attachments: readonly Pick<Attachment, "contentType" | "size" | "url">[],
   signal: AbortSignal,
 ): Promise<{ type: string; data: string }[]> {
-  if (!attachments.length) return [];
   if (attachments.length > IMAGE_COUNT) throw new Error("too many image attachments");
   const images: { type: string; data: string }[] = [];
   let total = 0;
@@ -43,35 +43,46 @@ async function loadImages(
     if (url.protocol !== "https:" || url.hostname !== "cdn.discordapp.com") {
       throw new Error("invalid image attachment URL");
     }
-    const response = await fetch(url, { redirect: "error", signal });
-    if (!response.ok || !response.body) throw new Error("image download failed");
+    let response: Response;
+    try {
+      response = await fetch(url, { redirect: "error", signal });
+    } catch {
+      signal.throwIfAborted();
+      throw new Error("image download failed");
+    }
+    if (!response.ok || !response.body) throw new Error(`image download failed: HTTP ${response.status}`);
+    const remaining = IMAGE_BYTES - total;
     const data = new Uint8Array(
-      await new Response(response.body.pipeThrough(new ByteSliceStream(0, attachment.size))).arrayBuffer(),
+      await new Response(response.body.pipeThrough(new ByteSliceStream(0, remaining))).arrayBuffer(),
     );
+    const diagnostic = `declared=${attachment.size}, downloaded=${data.length}, remaining=${remaining}, content-type=${
+      response.headers.get("content-type")
+    }, content-length=${response.headers.get("content-length")}`;
+    if (!data.length || data.length > remaining) throw new Error(`invalid image length: ${diagnostic}`);
     total += data.length;
-    if (data.length !== attachment.size) throw new Error("image length does not match declared size");
     if (
       type === "image/png" && data.subarray(0, 8).toHex() !== "89504e470d0a1a0a" ||
       type === "image/jpeg" && (data[0] !== 0xff || data[1] !== 0xd8 || data[2] !== 0xff) ||
-      type === "image/webp" && (new TextDecoder().decode(data.slice(0, 4)) !== "RIFF" ||
+      type === "image/webp" &&
+        (new TextDecoder().decode(data.slice(0, 4)) !== "RIFF" ||
           new TextDecoder().decode(data.slice(8, 12)) !== "WEBP")
-    ) throw new Error("image attachment signature is invalid");
+    ) throw new Error(`image attachment signature is invalid: ${diagnostic}`);
     images.push({ type, data: data.toBase64() });
   }
   return images;
 }
-type Work = {
+
+type Prepared = { input: string; override: Record<string, unknown>; context: InvocationContext; grant: DiscordContext };
+type Work = Prepared & {
   id: string;
   receivedAt: number;
   readyAt: number;
-  input: string;
-  override: Readonly<Record<string, unknown>>;
-  context: InvocationContext;
-  grant: DiscordContext;
-  target: RenderTarget;
+  target?: RenderTarget;
   typingChannel?: SendableChannels;
   stage: string;
   branch?: number;
+  run?: number;
+  member?: "resume" | "abort" | "summarize";
 };
 
 async function reportIncident(
@@ -100,34 +111,37 @@ async function reportIncident(
   })
     .catch(() => console.error(`[${id}] Operator log write failed`));
   console.error(`[${id}] ${code}: ${message}\nInspect with: agc incident ${id}`);
-  const summary = code === "LuaFailure"
-    ? "The agent could not complete this request."
-    : code === "TimeoutError"
-    ? "The request timed out."
-    : "Request failed.";
-  await target.send({ content: `${summary} Incident: ${id}`, allowedMentions: { parse: [] } })
+  await target.send({ content: `Request interrupted. Incident: ${id}`, allowedMentions: { parse: [] } })
     .catch(() => console.error(`[${id}] Incident delivery failed`));
 }
 
 export function runConnector(options: { token: string; config: ConnectorConfig }) {
   return Effect.gen(function* () {
+    const config = options.config;
+    const store = yield* Effect.acquireRelease(
+      Effect.sync(() => new Store(config.directory)),
+      (store) => Effect.sync(() => store.close()),
+    );
     const client = yield* Effect.acquireRelease(
       Effect.sync(() =>
         new Client({
-          intents: GatewayIntentBits.Guilds | GatewayIntentBits.GuildMessages |
-            GatewayIntentBits.DirectMessages | GatewayIntentBits.MessageContent,
+          intents: GatewayIntentBits.Guilds | GatewayIntentBits.GuildMessages | GatewayIntentBits.DirectMessages |
+            GatewayIntentBits.MessageContent,
           partials: [Partials.Channel],
         })
       ),
       (client) => Effect.sync(() => client.destroy()),
     );
     const rpc = yield* Effect.acquireRelease(
-      Effect.sync(() => new DiscordRpcServer(client.rest as unknown as DiscordRest, options.config.limits.rpcBytes)),
+      Effect.sync(() => new DiscordRpcServer(client.rest as unknown as DiscordRest, config.limits.rpcBytes, store)),
       (rpc) => Effect.promise(() => rpc.close()),
     );
-    const models = Object.values(options.config.policies).some((policy) => policy.modelAccess.size)
+    const key = Object.values(config.policies).some((policy) => policy.modelAccess.size)
+      ? yield* attempt(loadOpenRouterKey)
+      : undefined;
+    const models = key
       ? yield* Effect.acquireRelease(
-        Effect.sync(() => new ModelProxy()),
+        Effect.sync(() => new ModelProxy(key)),
         (models) => Effect.promise(() => models.close()),
       )
       : undefined;
@@ -135,205 +149,545 @@ export function runConnector(options: { token: string; config: ConnectorConfig }
     yield* Effect.promise(() => log.record("connector", "connector.started"));
     const fibers = yield* FiberMap.make<string>();
     const submit = yield* FiberMap.runtime(fibers)<never>();
-    const semaphore = Semaphore.makeUnsafe(options.config.concurrency);
-    const receive = (source: Message | ChatInputCommandInteraction) => {
-      const receivedAt = performance.now();
-      const command = "commandName" in source;
-      let request: RoutedRequest | null;
-      if (command) {
-        if (source.commandName !== "agent") return;
-        const parent = source.channel?.isThread() ? source.channel.parentId ?? undefined : undefined;
-        const selected = selectPolicy(
-          options.config,
-          source.user.id,
-          source.channelId,
-          parent,
-          source.guildId ?? undefined,
-        );
-        if (!selected.policy || !source.channel || source.options.getSubcommand() !== selected.policy) {
-          void source.reply({ content: "This command is not configured here.", ephemeral: true })
-            .catch(async (error) => {
-              const id = crypto.randomUUID();
-              await log.recordFailure(id, {
-                code: error instanceof Error ? error.name : "UnknownFailure",
-                message: error instanceof Error ? error.message : String(error),
-                stage: "interaction.prepare",
-              }).catch(() => console.error(`[${id}] Operator log write failed`));
-              console.error(`[${id}] Discord command handling failed`);
-            });
-          return;
+    const semaphore = Semaphore.makeUnsafe(config.concurrency);
+    const active = new Set<string>();
+    const attempted = new Set<string>();
+    const buffered = new Map<string, Message>();
+    const blocked = new Set<string>();
+    let catchingUp = true;
+    let scanning = false;
+    let connection = 0;
+
+    const drain = () => {
+      if (catchingUp) return;
+      const seen = new Set<string>();
+      for (const admission of store.open()) {
+        if (
+          store.last(admission.id, "abort_requested") &&
+          (!config.policies[admission.context.policy]?.durable || !store.last(admission.id, "started"))
+        ) {
+          store.event(admission.id, "cancelled");
+          continue;
         }
-        request = {
-          policy: selected.policy,
-          input: source.options.getString("prompt")?.trim() ?? "",
-          createThread: false,
-        };
-      } else request = route(options.config, source);
-      if (!request) return;
-      const id = crypto.randomUUID();
-      const target: RenderTarget = command
-        ? {
-          send: async (message) => {
-            if (!source.deferred && !source.replied) return await source.reply(message);
-            if (!source.replied) return await source.editReply(message);
-            return await source.followUp(message);
+        const lane = JSON.stringify([admission.context.policy, admission.context.member, admission.source.channel]);
+        if (seen.has(lane)) continue;
+        seen.add(lane);
+        if (
+          blocked.has(admission.source.channel) || active.has(lane) || attempted.has(admission.id) ||
+          active.size >= config.concurrency
+        ) continue;
+        active.add(lane);
+        attempted.add(admission.id);
+        let work: Work | undefined;
+        const owned = Effect.tryPromise({
+          try: (signal) => {
+            if (store.last(admission.id, "abort_requested")) {
+              const prepared = store.last<Prepared>(admission.id, "prepared")!;
+              return Promise.resolve({
+                ...prepared,
+                id: admission.id,
+                member: "abort" as const,
+                input: JSON.stringify({ request: admission.id, reason: "requested by the caller" }),
+                receivedAt: performance.now(),
+                readyAt: performance.now(),
+                stage: "request.abort",
+              });
+            }
+            return prepareRequest(admission, config, client, store, signal);
           },
-        }
-        : source.channel as unknown as RenderTarget;
-      const key = JSON.stringify([
-        request.policy,
-        command ? source.user.id : source.author.id,
-        request.createThread ? source.id : source.channelId,
-      ]);
-      if (!FiberMap.hasUnsafe(fibers, key) && [...fibers].length >= options.config.limits.pendingRequests) {
-        void target.send({ content: "Agent queue is full. Try again later.", allowedMentions: { parse: [] } })
-          .catch(() => console.error(`[${id}] Queue notice delivery failed`));
+          catch: (error) => error,
+        }).pipe(
+          Effect.flatMap((prepared) => {
+            work = prepared;
+            return semaphore.withPermits(1)(task(prepared, config, rpc, models, log, store));
+          }),
+          Effect.timeout(config.limits.lifetimeMs),
+          Effect.scoped,
+          Effect.matchCauseEffect({
+            onFailure: (cause) => {
+              if (Cause.hasInterruptsOnly(cause)) return Effect.void;
+              const error = Cause.squash(cause);
+              if (
+                error instanceof Error && "code" in error && error.code === "LuaFailure" && error.message === "RunBusy"
+              ) {
+                return Effect.sleep("2 seconds").pipe(
+                  Effect.andThen(Effect.sync(() => attempted.delete(admission.id))),
+                );
+              }
+              store.event(admission.id, "failure", {
+                stage: work?.stage ?? "message.prepare",
+                message: String(Cause.squash(cause)),
+              });
+              return attempt(async () => {
+                const channel = await client.channels.fetch(work?.context.channel ?? admission.source.channel);
+                if (channel?.isSendable()) {
+                  await reportIncident(work?.target ?? channel, admission.id, Cause.squash(cause), log, work);
+                }
+              }).pipe(Effect.orElseSucceed(() => undefined));
+            },
+            onSuccess: () =>
+              Effect.sync(() => {
+                if (work?.member === "abort") {
+                  store.event(admission.id, "cancelled");
+                  return;
+                }
+                if (
+                  !work || !config.policies[work.context.policy].durable || JSON.parse(work.input).persist === false
+                ) return;
+                const summary = { ...work, input: "", member: "summarize" as const };
+                submit(
+                  `summary:${work.context.policy}:${work.context.member}:${work.context.channel}`,
+                  semaphore.withPermits(1)(task(summary, config, rpc, models, log, store)).pipe(
+                    Effect.scoped,
+                    Effect.catchCause((cause) =>
+                      Effect.sync(() =>
+                        store.event(admission.id, "summary_failure", { message: String(Cause.squash(cause)) })
+                      )
+                    ),
+                  ),
+                );
+              }),
+          }),
+          Effect.ensuring(Effect.sync(() => {
+            active.delete(lane);
+            if (store.last(admission.id, "delivered") || store.last(admission.id, "cancelled")) {
+              attempted.delete(admission.id);
+            }
+            drain();
+          })),
+        );
+        submit(admission.id, owned);
+      }
+    };
+
+    const receive = async (source: Message | ChatInputCommandInteraction, scanned = false) => {
+      const command = "commandName" in source;
+      if (!command && catchingUp && !scanned) {
+        if (route(config, source)) buffered.set(source.id, source);
         return;
       }
-      let work: Work | undefined;
-      const owned = Effect.tryPromise({
-        try: (signal) => prepareRequest(source, request, options.config, target, id, receivedAt, signal),
-        catch: (error) => error,
-      }).pipe(
-        Effect.flatMap((prepared) => {
-          work = prepared;
-          return prepared ? semaphore.withPermits(1)(task(prepared, options.config, rpc, models, log)) : Effect.void;
-        }),
-        Effect.timeout(options.config.limits.lifetimeMs),
-        Effect.scoped,
-        Effect.matchCauseEffect({
-          onFailure: (cause) => {
-            if (Cause.hasInterruptsOnly(cause)) return Effect.void;
-            return attempt(() =>
-              reportIncident(
-                work?.target ?? target,
-                id,
-                Cause.squash(cause),
-                log,
-                work ??
-                  { stage: command ? "interaction.prepare" : "message.prepare", context: { policy: request.policy } },
-              )
-            ).pipe(Effect.orElseSucceed(() => undefined));
-          },
-          onSuccess: () => Effect.void,
-        }),
+      const parent = source.channel?.isThread() ? source.channel.parentId ?? undefined : undefined;
+      const selected = selectPolicy(
+        config,
+        command ? source.user.id : source.author.id,
+        source.channelId,
+        parent,
+        source.guildId ?? undefined,
       );
-      submit(key, owned);
-    };
-    client.on(Events.MessageCreate, receive);
-    client.on(Events.InteractionCreate, (interaction) => {
-      if (interaction.isChatInputCommand()) receive(interaction);
-      else if (interaction.isAutocomplete() && interaction.commandName === "agent") {
-        const key = JSON.stringify(["models", interaction.user.id, interaction.channelId]);
-        if (!FiberMap.hasUnsafe(fibers, key) && [...fibers].length >= options.config.limits.pendingRequests) {
-          void interaction.respond([]).catch(() => console.error("Autocomplete admission reply failed"));
-          return;
+      if (command && source.commandName === "queue" && source.options.getSubcommand() !== "add") {
+        const operation = source.options.getSubcommand();
+        const owned = attempt(async () => {
+          if (!selected.policy) throw new Error("This command is not configured here.");
+          await source.deferReply({ ephemeral: true });
+          const requests = store.open().filter((item) =>
+            item.context.member === source.user.id && item.context.policy === selected.policy &&
+            (item.source.channel === source.channelId ||
+              store.last<{ channel: string }>(item.id, "thread_ready")?.channel === source.channelId)
+          );
+          if (operation === "list") {
+            await source.editReply(
+              requests.length
+                ? requests.slice(0, config.limits.pendingRequests).map((item) => {
+                  const failure = store.last<{ message: string }>(item.id, "failure");
+                  return `${item.id} · ${
+                    failure ? "blocked" : FiberMap.hasUnsafe(fibers, item.id) ? "active" : "queued"
+                  }${failure ? ` · ${failure.message.slice(0, 120)}` : ""}`;
+                }).join("\n").slice(0, 2000)
+                : "Queue is empty.",
+            );
+            return;
+          }
+          const id = source.options.getString("request", true);
+          const request = requests.find((item) => item.id === id);
+          if (!request) throw new Error("Request is not in your queue.");
+          store.event(id, "abort_requested", { member: source.user.id });
+          await Effect.runPromise(FiberMap.remove(fibers, id));
+          if (config.policies[request.context.policy].durable && store.last(id, "started")) {
+            const prepared = store.last<Prepared>(id, "prepared")!;
+            const work: Work = {
+              ...prepared,
+              id,
+              member: "abort",
+              input: JSON.stringify({ request: id, reason: "requested by the caller" }),
+              receivedAt: performance.now(),
+              readyAt: performance.now(),
+              stage: "request.abort",
+            };
+            await Effect.runPromise(Effect.scoped(task(work, config, rpc, models, log, store)));
+          }
+          store.event(id, "cancelled", { member: source.user.id });
+          attempted.delete(id);
+          await source.editReply("Request cancelled. Effects already performed are not rolled back.");
+          drain();
+        }).pipe(Effect.catch((error) =>
+          attempt(async () => {
+            const content = error instanceof Error ? error.message : String(error);
+            if (source.deferred) await source.editReply(content);
+            else await source.reply({ content, ephemeral: true });
+          }).pipe(Effect.orElseSucceed(() => undefined))
+        ));
+        submit(`queue:${source.id}`, owned);
+        return;
+      }
+      if (command && source.commandName !== "agent" && source.commandName !== "queue") return;
+      const request = command
+        ? selected.policy && (source.commandName === "queue" || source.options.getSubcommand() === selected.policy)
+          ? { policy: selected.policy, input: source.options.getString("prompt")?.trim() ?? "", createThread: false }
+          : null
+        : route(config, source);
+      if (!request) {
+        if (command) {
+          void source.reply({ content: "This command is not configured here.", ephemeral: true }).catch(console.error);
         }
+        return;
+      }
+      const policy = config.policies[request.policy];
+      const image = command ? source.options.getAttachment("image") : undefined;
+      const attachments = command
+        ? image ? [image] : []
+        : policy.images
+        ? [...source.attachments.values()].filter((item) => item.contentType?.startsWith("image/"))
+        : [];
+      if (command && (image && !policy.images || !request.input && !image)) {
+        void source.reply({
+          content: image ? "This policy does not accept images." : "Prompt cannot be empty.",
+          ephemeral: true,
+        }).catch(console.error);
+        return;
+      }
+      const values: Record<string, unknown> = {};
+      if (command && source.commandName === "agent") {
+        for (const field of policy.parameters) {
+          const method =
+            ({ string: "getString", boolean: "getBoolean", integer: "getInteger", number: "getNumber" } as const)[
+              field.type
+            ];
+          const value = source.options[method](field.name);
+          if (value !== null) values[field.name] = value;
+        }
+      }
+      if (command) await source.deferReply({ ephemeral: true });
+      const id = crypto.randomUUID();
+      const context = {
+        application: config.identity.application,
+        policy: request.policy,
+        member: command ? source.user.id : source.author.id,
+        channel: source.channelId,
+        guild: source.guildId ?? undefined,
+        message: source.id,
+      };
+      const overrides = optionValues(policy, values);
+      const prompt = request.input || "Describe the attached image.";
+      const input = command
+        ? invocationInput(
+          policy,
+          context,
+          prompt,
+          await loadImages(attachments, AbortSignal.timeout(config.limits.lifetimeMs)),
+          overrides.input,
+        )
+        : prompt;
+      const admission = store.admit({
+        id,
+        context,
+        input,
+        overrides,
+        source: {
+          command,
+          channel: source.channelId,
+          parent,
+          createThread: request.createThread,
+          attachments: attachments.map((item) => ({
+            id: item.id,
+            size: item.size,
+            contentType: item.contentType ?? null,
+          })),
+        },
+      }, `${command ? "interaction" : "message"}:${config.identity.application}:${source.id}`);
+      if (
+        !scanned && !catchingUp && admission.id === id &&
+        store.open().filter((item) => !store.last(item.id, "started")).length > config.limits.pendingRequests
+      ) {
+        store.event(admission.id, "rejected", { reason: "queue capacity exceeded" });
+        if (command) await source.editReply("Queue capacity exceeded; request rejected.");
+        return;
+      }
+      if (command) await source.editReply(`Queued ${admission.id}. Results are posted in this channel.`);
+      drain();
+    };
+
+    const catchUp = async () => {
+      if (scanning) return;
+      scanning = true;
+      const full = catchingUp;
+      const generation = connection;
+      let complete = false;
+      try {
+        const channels = full ? new Set([...store.channels(), ...Object.keys(config.channels)]) : new Set(blocked);
+        if (full) {
+          for (const guild of client.guilds.cache.values()) {
+            if (
+              !config.guilds[guild.id] && !Object.keys(config.members).length && !Object.keys(config.channels).length
+            ) {
+              continue;
+            }
+            const wide = !!config.guilds[guild.id] || Object.keys(config.members).length > 0;
+            const available = await guild.channels.fetch();
+            const activeThreads = await guild.channels.fetchActiveThreads();
+            for (const thread of activeThreads.threads.values()) {
+              if (wide || config.channels[thread.id] || thread.parentId && config.channels[thread.parentId]) {
+                channels.add(thread.id);
+              }
+            }
+            for (const channel of available.values()) {
+              if (!channel || !wide && !config.channels[channel.id]) continue;
+              if (!channel.permissionsFor(client.user!)?.has(["ViewChannel", "ReadMessageHistory"])) continue;
+              if (channel.isTextBased()) channels.add(channel.id);
+              if ("threads" in channel) {
+                for (const type of ["public", "private"] as const) {
+                  try {
+                    const archived = await channel.threads.fetchArchived({ type, fetchAll: true });
+                    for (const thread of archived.threads.values()) channels.add(thread.id);
+                  } catch (error) {
+                    if (
+                      !(error && typeof error === "object" && "code" in error &&
+                        [50001, 50013, 50024].includes(Number(error.code)))
+                    ) throw error;
+                  }
+                }
+              }
+            }
+          }
+        }
+        for (const id of channels) {
+          try {
+            const channel = await client.channels.fetch(id);
+            if (!channel?.isTextBased() || !("messages" in channel)) {
+              blocked.delete(id);
+              continue;
+            }
+            const head = (await channel.messages.fetch({ limit: 1 })).first();
+            if (!head) {
+              blocked.delete(id);
+              continue;
+            }
+            const cursor = store.cursor(id);
+            if (!cursor) {
+              store.advance(id, head.id);
+              blocked.delete(id);
+              continue;
+            }
+            const pending: Message[] = [];
+            if (BigInt(head.id) > BigInt(cursor) && route(config, head)) pending.push(head);
+            let before = head.id;
+            while (BigInt(before) > BigInt(cursor)) {
+              const page = await channel.messages.fetch({ before, limit: 100 });
+              if (!page.size) break;
+              const messages: Message[] = [...page.values()].sort((a, b) => BigInt(a.id) < BigInt(b.id) ? -1 : 1);
+              for (const message of messages) {
+                if (BigInt(message.id) > BigInt(cursor) && route(config, message)) pending.push(message);
+              }
+              before = messages[0].id;
+            }
+            pending.sort((a, b) => BigInt(a.id) < BigInt(b.id) ? -1 : 1);
+            for (const message of pending) await receive(message, true);
+            store.advance(id, head.id);
+            blocked.delete(id);
+          } catch (error) {
+            blocked.add(id);
+            const incident = crypto.randomUUID();
+            await log.recordFailure(incident, {
+              code: "CatchUpFailure",
+              message: String(error),
+              stage: `catchup.${id}`,
+            });
+            console.error(`[${incident}] Catch-up failed for channel ${id}`);
+          }
+        }
+        complete = true;
+      } finally {
+        try {
+          if (complete && client.isReady() && generation === connection) {
+            while (buffered.size) {
+              const pending = [...buffered.values()].sort((a, b) => BigInt(a.id) < BigInt(b.id) ? -1 : 1);
+              for (const message of pending) {
+                await receive(message, true);
+                buffered.delete(message.id);
+              }
+            }
+            for (
+              const admission of store.open().filter((item) => !store.last(item.id, "started")).slice(
+                config.limits.pendingRequests,
+              )
+            ) {
+              store.event(admission.id, "rejected", { reason: "queue capacity exceeded" });
+            }
+            catchingUp = !client.isReady() || generation !== connection;
+            drain();
+          }
+        } finally {
+          scanning = false;
+        }
+      }
+    };
+    client.on(Events.MessageCreate, (message) => {
+      void receive(message).catch(console.error);
+    });
+    client.on(Events.InteractionCreate, (interaction) => {
+      if (interaction.isChatInputCommand()) {
+        void receive(interaction).catch(async (error) => {
+          const content = error instanceof Error ? error.message : String(error);
+          if (interaction.deferred) await interaction.editReply(content.slice(0, 2000));
+          else await interaction.reply({ content: content.slice(0, 2000), ephemeral: true });
+        }).catch(console.error);
+      } else if (interaction.isAutocomplete() && interaction.commandName === "agent") {
         submit(
-          key,
+          `models:${interaction.user.id}:${interaction.channelId}`,
           Effect.tryPromise({
-            try: (signal) => autocomplete(interaction, options.config, models, log, semaphore, signal),
+            try: (signal) => autocomplete(interaction, config, models, log, semaphore, signal),
             catch: (error) => error,
           }).pipe(
             Effect.catchCause((cause) =>
               Cause.hasInterruptsOnly(cause)
                 ? Effect.void
-                : Effect.sync(() => console.error(`Autocomplete failed: ${String(Cause.squash(cause))}`))
+                : Effect.sync(() => console.error(String(Cause.squash(cause))))
             ),
           ),
         );
       }
     });
-    yield* Effect.addFinalizer(() =>
-      Effect.sync(() => {
-        client.removeAllListeners(Events.MessageCreate);
-        client.removeAllListeners(Events.InteractionCreate);
-      })
-    );
+    const reconnect = () => {
+      connection++;
+      catchingUp = true;
+      void catchUp().catch((error) => console.error(`Catch-up failed: ${error}`));
+    };
+    client.on(Events.ClientReady, reconnect);
+    client.on(Events.ShardResume, reconnect);
+    client.on(Events.ShardDisconnect, () => {
+      connection++;
+      catchingUp = true;
+    });
+    yield* Effect.addFinalizer(() => Effect.sync(() => client.removeAllListeners()));
     yield* attempt(() => client.login(options.token));
+    yield* Effect.promise(async () => {
+      if (client.isReady() && (catchingUp || blocked.size)) await catchUp();
+    }).pipe(
+      Effect.catch((error) => Effect.sync(() => console.error(`Catch-up failed: ${error}`))),
+      Effect.repeat(Schedule.spaced("30 seconds")),
+      Effect.forkScoped,
+    );
     console.log(`Connected as ${client.user!.username}`);
     return yield* Effect.never;
   });
 }
 
 async function prepareRequest(
-  source: Message | ChatInputCommandInteraction,
-  request: RoutedRequest,
+  admission: Admission,
   config: ConnectorConfig,
-  reply: RenderTarget,
-  id: string,
-  receivedAt: number,
+  client: Client,
+  store: Store,
   signal: AbortSignal,
-): Promise<Work | undefined> {
+): Promise<Work> {
   signal.throwIfAborted();
-  const command = "commandName" in source;
-  const policy = config.policies[request.policy];
-  let channel: TextBasedChannel | null = source.channel;
-  let attachments: Attachment[];
-  const values: Record<string, unknown> = {};
-  if (command) {
-    const image = source.options.getAttachment("image");
-    if (image && !policy.images || !request.input && !image) {
-      await source.reply({
-        content: image ? "This policy does not accept images." : "Prompt cannot be empty.",
-        ephemeral: true,
-      });
-      return undefined;
-    }
-    attachments = image ? [image] : [];
-    for (const field of policy.parameters) {
-      const method =
-        ({ string: "getString", boolean: "getBoolean", integer: "getInteger", number: "getNumber" } as const)[
-          field.type
-        ];
-      const value = source.options[method](field.name);
-      if (value !== null) values[field.name] = value;
-    }
-    await source.deferReply();
-  } else {
-    if (request.createThread) {
-      if (!source.inGuild() || !source.channel.isSendable()) throw new Error("Discord message cannot start a thread");
-      channel = await source.startThread({
-        name: deriveThreadTitle(request.input),
-        autoArchiveDuration: 60,
-        reason: "Agent Connector request",
-      });
-    }
-    if (!channel?.isSendable()) return undefined;
-    attachments = policy.images
-      ? [...source.attachments.values()].filter((attachment) => attachment.contentType?.startsWith("image/"))
-      : [];
+  const policy = config.policies[admission.context.policy];
+  if (
+    !policy ||
+    selectPolicy(
+        config,
+        admission.context.member,
+        admission.source.channel,
+        admission.source.parent,
+        admission.context.guild,
+      ).policy !== admission.context.policy
+  ) {
+    throw new Error("Saved request is no longer authorized here.");
   }
-  signal.throwIfAborted();
-  const context: InvocationContext = {
-    application: config.identity.application,
-    policy: request.policy,
-    member: command ? source.user.id : source.author.id,
-    channel: channel!.id,
-    guild: source.guildId ?? undefined,
-    message: source.id,
-  };
-  const overrides = optionValues(policy, values);
-  const images = await loadImages(attachments, signal);
+  let prepared = store.last<Prepared>(admission.id, "prepared");
+  if (!prepared) {
+    let channel = admission.source.channel;
+    if (admission.source.createThread) {
+      const saved = store.last<{ channel: string }>(admission.id, "thread_ready");
+      if (saved) channel = saved.channel;
+      else {
+        const origin = await client.channels.fetch(admission.source.channel);
+        if (!origin?.isTextBased() || !("messages" in origin)) throw new Error("Thread source channel is unavailable.");
+        const source = await origin.messages.fetch(admission.context.message);
+        if (source.hasThread) {
+          const thread = await client.channels.fetch(source.id);
+          if (!thread?.isThread() || thread.parentId !== admission.source.channel) {
+            throw new Error("Existing message thread is unavailable.");
+          }
+          channel = thread.id;
+        } else {
+          if (store.last(admission.id, "thread_attempt")) {
+            throw new Error("AMBIGUOUS thread creation: deterministic thread is unavailable; inspect before retrying.");
+          }
+          store.event(admission.id, "thread_attempt");
+          const thread = await source.startThread({
+            name: deriveThreadTitle(admission.input),
+            autoArchiveDuration: 60,
+            reason: "Agent Connector request",
+          });
+          channel = thread.id;
+        }
+        store.event(admission.id, "thread_ready", { channel });
+      }
+    }
+    const attachments: Attachment[] = [];
+    if (!admission.source.command && admission.source.attachments.length) {
+      const origin = await client.channels.fetch(admission.source.channel);
+      if (!origin?.isTextBased() || !("messages" in origin)) throw new Error("Image source is unavailable.");
+      const source = await origin.messages.fetch(admission.context.message);
+      for (const item of admission.source.attachments) {
+        const current = source.attachments.get(item.id);
+        if (!current) throw new Error("The queued image no longer exists.");
+        attachments.push(current);
+      }
+    }
+    const context = { ...admission.context, channel };
+    const overrides = admission.overrides as { input: Record<string, unknown>; config: Record<string, unknown> };
+    let input = admission.source.command
+      ? admission.input
+      : invocationInput(policy, context, admission.input, await loadImages(attachments, signal), overrides.input);
+    if (policy.durable) {
+      const value = JSON.parse(input);
+      value.request = admission.id;
+      input = JSON.stringify(value);
+    }
+    prepared = {
+      context,
+      input,
+      override: overrides.config,
+      grant: {
+        policy: context.policy,
+        memberId: context.member,
+        channelId: channel,
+        guildId: context.guild,
+        parentChannelId: admission.source.createThread ? admission.source.channel : admission.source.parent,
+        messageId: admission.source.command ? undefined : context.message,
+        messageChannelId: admission.source.command ? undefined : admission.source.channel,
+      },
+    };
+    store.event(admission.id, "prepared", prepared);
+  }
+  const channel = await client.channels.fetch(prepared.context.channel);
+  if (!channel?.isSendable()) throw new Error("Saved output channel is unavailable.");
+  const attached = store.last<{ run: number; branch: number }>(admission.id, "attached");
+  const started = store.last(admission.id, "started");
+  if (started && (!policy.durable || JSON.parse(prepared.input).persist === false)) {
+    throw new Error("AMBIGUOUS / UNTRUSTED: interrupted nonpersistent execution cannot be replayed.");
+  }
   return {
-    id,
-    receivedAt,
+    ...prepared,
+    id: admission.id,
+    receivedAt: performance.now(),
     readyAt: performance.now(),
     stage: "request.ready",
-    context,
-    input: invocationInput(policy, context, request.input || "Describe the attached image.", images, overrides.input),
-    override: overrides.config,
-    grant: {
-      policy: context.policy,
-      memberId: context.member,
-      channelId: context.channel,
-      guildId: context.guild,
-      parentChannelId: channel?.isThread() ? channel.parentId ?? undefined : undefined,
-      messageId: command ? undefined : source.id,
-      messageChannelId: command ? undefined : source.channelId,
-    },
-    target: command ? reply : channel as unknown as RenderTarget,
-    typingChannel: channel as SendableChannels,
+    target: channel,
+    typingChannel: channel,
+    branch: attached?.branch,
+    run: attached?.run,
+    member: attached ? "resume" : undefined,
   };
 }
 
@@ -345,8 +699,7 @@ async function autocomplete(
   semaphore: Semaphore.Semaphore,
   signal: AbortSignal,
 ): Promise<void> {
-  const channel = interaction.channel;
-  const parent = channel?.isThread() ? channel.parentId ?? undefined : undefined;
+  const parent = interaction.channel?.isThread() ? interaction.channel.parentId ?? undefined : undefined;
   const selected = selectPolicy(
     config,
     interaction.user.id,
@@ -360,7 +713,7 @@ async function autocomplete(
     return;
   }
   const policy = config.policies[selected.policy];
-  const field = policy.parameters.find((field) => field.name === focused.name);
+  const field = policy.parameters.find((item) => item.name === focused.name);
   if (!field?.autocomplete) throw new Error("autocomplete option is not enabled");
   if (policy.modelAccess.size && !models) throw new Error("model proxy is unavailable");
   const grant = policy.modelAccess.size ? models!.grant(policy.modelAccess) : undefined;
@@ -383,7 +736,7 @@ async function autocomplete(
     const query = String(focused.value).toLowerCase();
     const matches = catalog.filter((model) => `${model.ref} ${model.name}`.toLowerCase().includes(query)).slice(0, 25);
     if (matches.some((model) => model.ref.length > 100)) {
-      throw new Error("model reference exceeds Discord autocomplete's 100-character limit");
+      throw new Error("model reference exceeds Discord autocomplete's limit");
     }
     await interaction.respond(matches.map((model) => ({ name: model.ref, value: model.ref })));
   } catch (error) {
@@ -391,11 +744,10 @@ async function autocomplete(
       const id = crypto.randomUUID();
       await log.recordFailure(id, {
         code: "AutocompleteFailure",
-        message: error instanceof Error ? error.message : String(error),
+        message: String(error),
         policy: selected.policy,
         stage: "models.catalog",
-      }).catch(() => console.error(`[${id}] Operator log write failed`));
-      console.error(`[${id}] Autocomplete failed. Inspect with: agc incident ${id}`);
+      });
     }
     await interaction.respond([]);
   } finally {
@@ -409,33 +761,32 @@ function task(
   rpc: DiscordRpcServer,
   models: ModelProxy | undefined,
   log: OperatorLog,
+  store: Store,
 ) {
   return Effect.gen(function* () {
-    const activeAt = performance.now();
-    const observations: Array<RequestProfile["observations"][number]> = [];
+    const stageTimings: Array<RequestProfile["stageTimings"][number]> = [];
     const profile: { -readonly [K in keyof RequestProfile]: RequestProfile[K] } = {
       readyMs: work.readyAt - work.receivedAt,
-      activeMs: activeAt - work.receivedAt,
+      activeMs: performance.now() - work.receivedAt,
       totalMs: 0,
-      observations,
+      stageTimings,
       droppedStages: 0,
     };
     if (config.profiling) {
       yield* Effect.addFinalizer(() =>
         Effect.promise(() =>
-          log.recordProfile(work.id, { ...profile, totalMs: performance.now() - work.receivedAt })
-            .catch(() => console.error(`[${work.id}] Profile write failed`))
+          log.recordProfile(work.id, { ...profile, totalMs: performance.now() - work.receivedAt }).catch(console.error)
         )
       );
     }
     const policy = config.policies[work.context.policy];
-    const grant = policy.discord
+    const discord = policy.discord
       ? yield* Effect.acquireRelease(
-        Effect.sync(() => rpc.grant(work.grant)),
+        Effect.sync(() => rpc.grant(work.grant, work.id)),
         (grant) => Effect.sync(() => grant.revoke()),
       )
       : undefined;
-    const modelGrants: Record<string, { origin: string; token: string }> = Object.create(null);
+    const modelGateways: Record<string, { origin: string; token: string }> = Object.create(null);
     for (const name of new Set([work.context.policy, ...Object.values(policy.imports).map((item) => item.policy)])) {
       const access = config.policies[name].modelAccess;
       if (!access.size) continue;
@@ -444,98 +795,191 @@ function task(
         Effect.sync(() => models.grant(access)),
         (grant) => Effect.sync(() => grant.revoke()),
       );
-      modelGrants[name] = grant.config;
+      modelGateways[name] = grant.config;
     }
-    const target: RenderTarget = config.profiling
-      ? {
-        send: async (options) => {
-          profile.firstSendStartedMs ??= performance.now() - work.receivedAt;
-          const message = await work.target.send(options);
-          profile.firstSendCompletedMs ??= performance.now() - work.receivedAt;
-          return message;
-        },
-      }
-      : work.target;
-    if (work.typingChannel) {
-      const channel = work.typingChannel;
-      yield* attempt(() => channel.sendTyping()).pipe(
-        Effect.repeat(Schedule.spaced("8 seconds")),
-        Effect.catch(() =>
-          Effect.promise(() =>
-            log.record(work.id, "typing.failed")
-              .catch(() => console.error(`[${work.id}] Typing diagnostic write failed`))
-          )
-        ),
-        Effect.forkScoped,
-      );
-    }
-    const renderer = new DiscordRenderer(target, config.limits.outputMessages, policy.input !== undefined);
-    const decoder = new TextDecoder("utf-8", { fatal: true });
-    const started = performance.now();
-    yield* Effect.promise(() => log.record(work.id, "request.started"));
-    const execution = runAgent({
+    const agent = {
       policy,
       policies: config.policies,
       context: work.context,
       input: work.input,
       override: work.override,
-      discord: grant,
-      modelGateways: modelGrants,
+      discord,
+      modelGateways,
       profile: config.profiling,
-    }).pipe(
-      Stream.runForEach((event) => {
+    };
+    if (work.member === "abort" || work.member === "summarize") {
+      yield* Stream.runForEach(runAgent({ ...agent, member: work.member }), () => Effect.void);
+      if (work.member === "summarize") store.event(work.id, "summarized");
+      return;
+    }
+    const destination = work.target;
+    const typingChannel = work.typingChannel;
+    if (!destination || !typingChannel) return yield* Effect.fail(new Error("Request has no output channel"));
+    yield* attempt(() => typingChannel.sendTyping()).pipe(
+      Effect.repeat(Schedule.spaced("8 seconds")),
+      Effect.catch(() => Effect.void),
+      Effect.forkScoped,
+    );
+    const counts = new Map<string, number>();
+    const target: RenderTarget = {
+      send: async (message, event) => {
+        const anchor = event === undefined ? "plain" : String(event);
+        const count = (counts.get(anchor) ?? 0) + 1;
+        counts.set(anchor, count);
+        const key = `${anchor}:${count}`;
+        const receipt = store.facts<{ key: string; message: string }>(work.id, "delivery_ack").find((item) =>
+          item.key === key
+        );
+        if (receipt) return receipt;
+        if (
+          store.facts<{ key: string }>(work.id, "delivery_attempt").some((item) => item.key === key)
+        ) throw new Error(`AMBIGUOUS delivery ${key}: send may have succeeded; refusing automatic resend.`);
+        store.event(work.id, "delivery_attempt", {
+          key,
+          event,
+          content: message.content,
+          channel: work.context.channel,
+        });
+        profile.firstSendStartedMs ??= performance.now() - work.receivedAt;
+        const sent = await destination.send(message);
+        profile.firstSendCompletedMs ??= performance.now() - work.receivedAt;
+        if (!sent || typeof sent !== "object" || !("id" in sent) || typeof sent.id !== "string") {
+          throw new Error("Discord delivery has no message ID");
+        }
+        store.event(work.id, "delivery_ack", { key, message: sent.id });
+        return sent;
+      },
+    };
+    const renderer = new DiscordRenderer(target, config.limits.outputMessages, policy.durable);
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    let delivery = Promise.resolve();
+    let deliveryError: unknown;
+    let terminal: string | undefined;
+    if (work.member === "resume" && work.run && work.branch) {
+      yield* Stream.runForEach(
+        runAgent({ ...agent, member: "events", input: JSON.stringify({ run: work.run, after: 0 }) }),
+        (event) => {
+          if (event.type !== "result") return Effect.void;
+          return attempt(async () => {
+            const events = JSON.parse(decoder.decode(event.output)) as {
+              id: number;
+              branch?: number;
+              call?: number;
+              kind: string;
+              text: string;
+              created_at: string;
+              data: { message?: { tool_calls?: unknown[] }; reasoning_display?: string; ok?: boolean };
+            }[];
+            await renderer.event(
+              JSON.stringify({ type: "start", run: work.run, branch: work.branch, root: true, persist: true }),
+            );
+            for (const record of events) {
+              if (record.branch !== work.branch) continue;
+              const committed = { branch: work.branch, event: record.id, created_at: record.created_at };
+              if (record.kind === "response" || record.kind === "completed") {
+                await renderer.event(
+                  JSON.stringify({
+                    type: "turn",
+                    final: !record.data.message?.tool_calls?.length,
+                    text: record.text,
+                    reasoning: record.data.reasoning_display,
+                    ...committed,
+                  }),
+                );
+              }
+              if (record.kind === "call") {
+                await renderer.event(
+                  JSON.stringify({ type: "tool", call: record.id, code: record.text, ...committed }),
+                );
+              }
+              if (record.kind === "result") {
+                await renderer.event(
+                  JSON.stringify({
+                    type: "tool_result",
+                    call: record.call,
+                    text: record.text,
+                    ok: record.data.ok,
+                    ...committed,
+                  }),
+                );
+              }
+              if (record.kind === "ambiguity") {
+                await renderer.event(
+                  JSON.stringify({ type: "ambiguity", call: record.call, text: record.text, ...committed }),
+                );
+              }
+            }
+          });
+        },
+      );
+    }
+    store.event(work.id, "started");
+    yield* Effect.promise(() => log.record(work.id, "request.started"));
+    yield* Stream.runForEach(
+      runAgent({
+        ...agent,
+        member: work.member,
+        input: work.member === "resume" ? JSON.stringify({ run: work.run }) : work.input,
+      }),
+      (event) => {
         if (event.type === "log") {
           if (event.stage.endsWith(".begin") || event.stage.endsWith(".end")) {
             work.stage = event.stage.slice(0, event.stage.lastIndexOf("."));
           }
-          if (!config.profiling) return Effect.void;
-          const received = performance.now();
-          if (event.atUs === undefined) return Effect.fail(new Error("profile timestamp is unavailable"));
-          if (observations.length < 256) {
-            observations.push({ stage: event.stage, childUs: event.atUs, receivedMs: received - work.receivedAt });
-          } else profile.droppedStages++;
+          if (config.profiling) {
+            if (event.atUs === undefined) {
+              return Effect.fail(new Error("profile timestamp is unavailable"));
+            }
+            if (stageTimings.length < 256) {
+              stageTimings.push({
+                stage: event.stage,
+                childUs: event.atUs,
+                receivedMs: performance.now() - work.receivedAt,
+              });
+            } else profile.droppedStages++;
+          }
           return Effect.void;
         }
-        if (
-          config.profiling && !policy.input && (event.type === "append" || event.type === "emit") &&
-          event.output.length > 0
-        ) {
-          profile.firstOutputReceivedMs ??= performance.now() - work.receivedAt;
+        let text: string;
+        if (event.type === "append") text = decoder.decode(event.output, { stream: true });
+        else {
+          decoder.decode();
+          text = decoder.decode(event.output);
         }
-        return attempt(async () => {
-          let text: string;
-          if (event.type === "append") text = decoder.decode(event.output, { stream: true });
-          else {
-            decoder.decode();
-            text = decoder.decode(event.output);
+        if (policy.durable && event.type !== "result") {
+          if (event.type !== "emit") return Effect.fail(new Error("JSON agent events must use emit frames"));
+          const frame = decodeEvent(JSON.parse(text));
+          if (frame.type === "start" && frame.root && frame.persist) {
+            work.branch = frame.branch;
+            work.run = frame.run;
+            store.event(work.id, "attached", { run: frame.run, branch: frame.branch });
           }
-          if (policy.input && event.type !== "result") {
-            if (event.type !== "emit") throw new Error("JSON agent events must use emit frames");
-            const frame = await renderer.event(text);
-            if (frame.type === "start" && frame.root) work.branch = frame.branch;
-            if (frame.type === "tool_result" && frame.ok === false) {
-              await log.recordFailure(work.id, {
-                code: "ToolFailure",
-                message: frame.text.split("\n").slice(0, 2).join(" "),
-                detail: frame.text,
-                policy: work.context.policy,
-                stage: `tool.${frame.call}`,
-              });
-            }
-            if (
-              config.profiling && frame.type === "delta" && frame.channel === "content" &&
-              frame.branch === work.branch
-            ) {
+          if (frame.type === "delta") {
+            if (frame.channel === "content" && frame.branch === work.branch) {
               profile.firstOutputReceivedMs ??= performance.now() - work.receivedAt;
             }
-          } else if (event.type === "append") {
-            renderer.append(text);
-          } else if (event.type === "result") await renderer.result(text);
-          else renderer.write(text);
-        });
-      }),
+            return Effect.void;
+          }
+          delivery = delivery.then(async () => {
+            if (deliveryError) return;
+            try {
+              await renderer.event(text);
+            } catch (error) {
+              deliveryError = error;
+            }
+          });
+        } else if (event.type === "append") renderer.append(text);
+        else if (event.type === "result") terminal = text;
+        else renderer.write(text);
+        return Effect.void;
+      },
     );
-    yield* execution;
-    yield* Effect.promise(() => log.record(work.id, "request.completed", performance.now() - started));
+    yield* Effect.promise(() => delivery);
+    if (deliveryError) return yield* Effect.fail(deliveryError);
+    const result = terminal;
+    if (result === undefined) return yield* Effect.fail(new Error("agent has no terminal result"));
+    yield* attempt(() => renderer.result(result));
+    store.event(work.id, "delivered");
+    yield* Effect.promise(() => log.record(work.id, "request.completed"));
   });
 }

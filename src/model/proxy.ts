@@ -1,5 +1,4 @@
 import { ByteSliceStream } from "@std/streams/byte-slice-stream";
-import { loadOpenRouterKey } from "./auth.ts";
 
 const MAXIMUM_BYTES = 8 * 1024 * 1024;
 type Grant = { models: Map<string, number | null>; controller: AbortController };
@@ -9,7 +8,7 @@ export class ModelProxy {
   readonly #server: Deno.HttpServer;
   readonly #origin: string;
 
-  constructor() {
+  constructor(readonly key: string) {
     this.#server = Deno.serve(
       { hostname: "127.0.0.1", port: 0, onListen: () => {} },
       (request) => this.#handle(request),
@@ -62,7 +61,7 @@ export class ModelProxy {
         const response = await fetch(`https://openrouter.ai/api/v1/models?output_modalities=${modality}`, {
           redirect: "error",
           signal: AbortSignal.any([request.signal, grant.controller.signal, controller.signal]),
-          headers: { authorization: `Bearer ${await loadOpenRouterKey()}` },
+          headers: { authorization: `Bearer ${this.key}` },
         });
         if (!response.ok || !response.body) throw new Error(`OpenRouter catalog failed: HTTP ${response.status}`);
         const bytes = new Uint8Array(
@@ -128,7 +127,7 @@ export class ModelProxy {
         redirect: "error",
         signal: AbortSignal.any([request.signal, grant.controller.signal, controller.signal]),
         headers: {
-          authorization: `Bearer ${await loadOpenRouterKey()}`,
+          authorization: `Bearer ${this.key}`,
           "content-type": "application/json",
           accept: path === "/v1/rerank" ? "application/json" : "text/event-stream",
         },

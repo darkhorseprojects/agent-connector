@@ -1,9 +1,9 @@
-type Observation = { stage: string; childUs: number; receivedMs: number };
+type StageTiming = { stage: string; childUs: number; receivedMs: number };
 type Profile = {
   readyMs: number;
   activeMs: number;
   totalMs: number;
-  observations: Observation[];
+  stageTimings: StageTiming[];
   droppedStages: number;
   firstOutputReceivedMs?: number;
   firstSendStartedMs?: number;
@@ -33,7 +33,7 @@ for (const [group, records] of groups) {
       ["first output frame received", (p: Profile) => p.firstOutputReceivedMs],
       [
         "first answer content received",
-        (p: Profile) => p.observations.find((item) => item.stage === "model.chat.first_content")?.receivedMs,
+        (p: Profile) => p.stageTimings.find((item) => item.stage === "model.chat.first_content")?.receivedMs,
       ],
       ["first Discord send", (p: Profile) => p.firstSendStartedMs],
       ["first Discord delivery", (p: Profile) => p.firstSendCompletedMs],
@@ -56,8 +56,8 @@ for (const row of profiles) {
   const active = new Map<string, number[]>();
   const spans: { name: string; begin: number; end: number; overlapping: boolean }[] = [];
   const unmatched: string[] = [];
-  for (const observation of profile.observations) {
-    const { stage, childUs } = observation;
+  for (const timing of profile.stageTimings) {
+    const { stage, childUs } = timing;
     if (stage.endsWith(".begin")) {
       const name = stage.slice(0, -6);
       const starts = active.get(name) ?? [];
@@ -77,7 +77,7 @@ for (const row of profiles) {
   for (const [name, starts] of active) {
     for (const _ of starts) unmatched.push(`${name}: missing end`);
   }
-  const first = (stage: string) => profile.observations.find((item) => item.stage === stage)?.childUs;
+  const first = (stage: string) => profile.stageTimings.find((item) => item.stage === stage)?.childUs;
   const expected = row.profiled === false ? [] : [
     "protocol.decode.end",
     "image.compile.end",

@@ -120,6 +120,32 @@ export async function registerCommand(
     })),
   };
   await rest.post(route, { body: command });
+  await rest.post(route, {
+    body: {
+      name: "queue",
+      description: "Manage your queued agent requests",
+      options: [
+        {
+          type: 1,
+          name: "add",
+          description: "Queue a request using policy defaults",
+          options: [
+            { type: 3, name: "prompt", description: "Prompt for the agent", required: false, max_length: 6000 },
+            { type: 11, name: "image", description: "Image for the agent", required: false },
+          ],
+        },
+        { type: 1, name: "list", description: "List your waiting, active or blocked requests" },
+        {
+          type: 1,
+          name: "abort",
+          description: "Cancel a request without rolling back performed effects",
+          options: [
+            { type: 3, name: "request", description: "Queued request ID", required: true },
+          ],
+        },
+      ],
+    },
+  });
 }
 
 export function botInviteUrl(application: string): string {

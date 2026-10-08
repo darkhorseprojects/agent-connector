@@ -2,93 +2,104 @@ import { Schema } from "effect";
 import { splitDiscordMessages } from "./format.ts";
 
 const options = (content: string) => ({ content, allowedMentions: { parse: [] as never[] } });
-export type RenderTarget = Readonly<{ send(message: ReturnType<typeof options>): Promise<unknown> }>;
+export type RenderTarget = Readonly<{ send(message: ReturnType<typeof options>, event?: number): Promise<unknown> }>;
 const Id = Schema.Number.check(Schema.isInt(), Schema.isBetween({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }));
+const Branch = Schema.Number.check(
+  Schema.isInt(),
+  Schema.isBetween({ minimum: -Number.MAX_SAFE_INTEGER, maximum: Number.MAX_SAFE_INTEGER }),
+);
 const Coordinate = Schema.Number.check(
   Schema.isInt(),
   Schema.isBetween({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER }),
 );
-const decodeEvent = Schema.decodeUnknownSync(
+const committed = { event: Schema.optional(Id), created_at: Schema.optional(Schema.String) };
+export const decodeEvent = Schema.decodeUnknownSync(
   Schema.Union([
-    Schema.Struct({ type: Schema.Literal("start"), branch: Id, root: Schema.Boolean }),
+    Schema.Struct({
+      type: Schema.Literal("start"),
+      branch: Branch,
+      run: Id,
+      root: Schema.Boolean,
+      persist: Schema.Boolean,
+    }),
     Schema.Struct({
       type: Schema.Literal("delta"),
-      branch: Id,
+      branch: Branch,
       channel: Schema.Literals(["content", "reasoning"]),
       text: Schema.String,
     }),
-    Schema.Struct({ type: Schema.Literal("turn"), branch: Id, final: Schema.Boolean }),
-    Schema.Struct({ type: Schema.Literal("tool"), branch: Id, call: Id, code: Schema.String }),
+    Schema.Struct({
+      type: Schema.Literal("turn"),
+      branch: Branch,
+      final: Schema.Boolean,
+      text: Schema.String,
+      reasoning: Schema.optional(Schema.String),
+      ...committed,
+    }),
+    Schema.Struct({ type: Schema.Literal("tool"), branch: Branch, call: Id, code: Schema.String, ...committed }),
     Schema.Struct({
       type: Schema.Literal("tool_result"),
-      branch: Id,
+      branch: Branch,
       call: Id,
       ok: Schema.Boolean,
       text: Schema.String,
+      ...committed,
     }),
+    Schema.Struct({ type: Schema.Literal("ambiguity"), branch: Branch, call: Id, text: Schema.String, ...committed }),
   ]),
   { onExcessProperty: "error" },
 );
 const decodeResult = Schema.decodeUnknownSync(
   Schema.Struct({
     text: Schema.String,
-    run: Id,
-    branch: Id,
-    start: Id,
-    event: Id,
+    run: Schema.optional(Id),
+    branch: Schema.optional(Id),
+    start: Schema.optional(Id),
+    event: Schema.optional(Id),
     parent: Coordinate,
-    through: Coordinate,
-    usage: Schema.Struct({ total_tokens: Coordinate }),
+    memory_range: Schema.Struct({ start: Coordinate, end: Coordinate }),
+    created_at: Schema.optional(Schema.String),
+    tool_usage: Coordinate,
   }),
   { onExcessProperty: "error" },
 );
 
 export class DiscordRenderer {
-  #pending: { channel: "content" | "reasoning"; text: string }[] = [];
+  #pending = "";
   #root?: number;
   #final = false;
   #sent = 0;
+  readonly #events = new Set<number>();
 
   constructor(readonly target: RenderTarget, readonly maximum: number, readonly json: boolean) {}
 
   append(text: string): void {
-    const chunk = this.#pending.at(-1);
-    if (chunk) chunk.text += text;
-    else this.#pending.push({ channel: "content", text });
+    if (this.#pending.length + text.length > this.maximum * 2000) {
+      throw new Error("agent output exceeds configured message limit");
+    }
+    this.#pending += text;
   }
 
   write(text: string): void {
-    if (text.trim()) this.append((this.#pending.at(-1)?.text.trim() ? "\n\n" : "") + text);
+    if (text.trim()) this.append((this.#pending.trim() ? "\n\n" : "") + text);
   }
 
   async event(text: string) {
     const event = decodeEvent(JSON.parse(text));
     if (event.type === "start") {
       if (event.root) {
-        if (this.#root !== undefined) throw new Error("duplicate root branch");
+        if (this.#root !== undefined && this.#root !== event.branch) throw new Error("root branch changed");
         this.#root = event.branch;
       }
       return event;
     }
-    if (event.branch !== this.#root) return event;
-    if (event.type === "delta" && event.text) {
-      if (event.channel !== this.#pending.at(-1)?.channel) {
-        this.#pending.push({ channel: event.channel, text: "" });
-      }
-      this.append(event.text);
-    }
+    if (event.branch !== this.#root || event.type === "delta") return event;
+    if (event.event !== undefined && this.#events.has(event.event)) return event;
     if (event.type === "turn") {
       const parts: string[] = [];
-      for (const chunk of this.#pending) {
-        if (!chunk.text.trim()) continue;
-        parts.push(
-          chunk.channel === "reasoning"
-            ? chunk.text.trimEnd().replace(/\r\n?/g, "\n").replace(/^/gm, "> ")
-            : chunk.text,
-        );
-      }
-      await this.#send(parts.join("\n\n"));
-      this.#pending = [];
+      if (event.reasoning?.trim()) parts.push(event.reasoning.trimEnd().replace(/\r\n?/g, "\n").replace(/^/gm, "> "));
+      if (event.text.trim()) parts.push(event.text);
+      await this.#send(parts.join("\n\n"), event.event);
       this.#final = event.final;
     }
     if (event.type === "tool" || event.type === "tool_result") {
@@ -97,36 +108,46 @@ export class DiscordRenderer {
       let length = 3;
       for (const [ticks] of text.matchAll(/`+/g)) length = Math.max(length, ticks.length + 1);
       const fence = "`".repeat(length);
-      await this.#send(`${fence}${language}\n${text}\n${fence}`);
+      await this.#send(`${fence}${language}\n${text}\n${fence}`, event.event);
     }
+    if (event.type === "ambiguity") await this.#send(event.text, event.event);
+    if (event.event !== undefined) this.#events.add(event.event);
     return event;
   }
 
   async result(text: string): Promise<void> {
     if (this.json) {
       const result = decodeResult(JSON.parse(text));
-      if (this.#root !== undefined && result.branch !== this.#root) {
+      if (result.branch !== undefined && this.#root !== undefined && result.branch !== this.#root) {
         throw new Error("terminal result has the wrong branch");
       }
-      if (!this.#final) await this.#send(result.text);
-      await this.#send(
-        `-# result #${result.event} · start #${result.start} · parent ${
-          result.parent ? `#${result.parent}` : "none"
-        } · memory #${result.through}`,
-      );
+      if (!this.#final) await this.#send(result.text, result.event);
+      if (result.event !== undefined) {
+        if (
+          result.start === undefined || result.created_at === undefined || result.run === undefined ||
+          result.branch === undefined
+        ) throw new Error("durable result lacks coordinates");
+        const range = result.memory_range;
+        await this.#send(
+          `-# result #${result.event} · start #${result.start} · parent ${
+            result.parent ? `#${result.parent}` : "none"
+          } · memory [${range.start},${range.end}] · ${result.created_at}`,
+          result.event,
+        );
+      }
       return;
     }
-    await this.#send(this.#pending.map((chunk) => chunk.text).join("\n\n"));
-    this.#pending = [];
+    await this.#send(this.#pending);
+    this.#pending = "";
     await this.#send(text);
   }
 
-  async #send(text: string): Promise<void> {
+  async #send(text: string, event?: number): Promise<void> {
     if (!text.trim()) return;
     const messages = splitDiscordMessages(text);
     if (this.#sent + messages.length > this.maximum) throw new Error("agent output exceeds configured message limit");
     for (const message of messages) {
-      await this.target.send(options(message));
+      await this.target.send(options(message), event);
       this.#sent++;
     }
   }

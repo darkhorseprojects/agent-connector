@@ -121,6 +121,7 @@ export function runAgent(options: {
   discord?: DiscordGrant;
   modelGateways: Readonly<Record<string, { origin: string; token: string }>>;
   profile: boolean;
+  member?: string;
 }) {
   return Stream.unwrap(Effect.gen(function* () {
     const root = yield* makePolicyAgent(options.policy);
@@ -164,7 +165,7 @@ export function runAgent(options: {
         options.override,
         options.modelGateways[options.context.policy],
       ),
-      { imports, profile: options.profile },
+      { imports, profile: options.profile, member: options.member },
     );
   })).pipe(Stream.provide(processLayer));
 }

@@ -1,0 +1,155 @@
+import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { join } from "@std/path";
+import type { InvocationContext } from "./config.ts";
+
+export type Admission = {
+  id: string;
+  createdAt?: string;
+  context: InvocationContext;
+  input: string;
+  overrides: Record<string, unknown>;
+  source: {
+    command: boolean;
+    channel: string;
+    parent?: string;
+    createThread: boolean;
+    attachments: { id: string; contentType: string | null; size: number }[];
+  };
+};
+
+export class Store {
+  readonly #db: DatabaseSync;
+  readonly #statements = new Map<string, StatementSync>();
+
+  constructor(directory: string) {
+    const state = join(directory, ".agc");
+    Deno.mkdirSync(state, { recursive: true, mode: 0o700 });
+    const path = join(state, "requests.db");
+    this.#db = new DatabaseSync(path);
+    if (Deno.build.os !== "windows") Deno.chmodSync(path, 0o600);
+    this.#db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000");
+    const version = this.#db.prepare("PRAGMA user_version").get()!.user_version;
+    if (version !== 0 && version !== 1) throw new Error("unsupported Connector ledger format");
+    this.#db.exec(`
+      CREATE TABLE IF NOT EXISTS requests (
+        id TEXT PRIMARY KEY, input_key TEXT NOT NULL UNIQUE,
+        context TEXT NOT NULL CHECK(json_valid(context)), input TEXT NOT NULL,
+        overrides TEXT NOT NULL CHECK(json_valid(overrides)), source TEXT NOT NULL CHECK(json_valid(source)),
+        created_at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS request_events (
+        id INTEGER PRIMARY KEY, request TEXT NOT NULL REFERENCES requests(id),
+        kind TEXT NOT NULL CHECK(kind IN ('prepared','started','attached','delivered','cancelled','rejected','failure',
+          'delivery_attempt','delivery_ack','owned','thread_attempt','thread_ready','summarized','summary_failure','abort_requested')),
+        data TEXT NOT NULL CHECK(json_valid(data)),
+        created_at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS events_by_request ON request_events(request,kind,id);
+      CREATE UNIQUE INDEX IF NOT EXISTS delivery_intent ON request_events(request,json_extract(data,'$.key')) WHERE kind='delivery_attempt';
+      CREATE UNIQUE INDEX IF NOT EXISTS delivery_receipt ON request_events(request,json_extract(data,'$.key')) WHERE kind='delivery_ack';
+      CREATE TABLE IF NOT EXISTS cursors(channel TEXT PRIMARY KEY,message TEXT NOT NULL) STRICT;
+      PRAGMA user_version=1;
+    `);
+  }
+
+  #statement(sql: string): StatementSync {
+    let statement = this.#statements.get(sql);
+    if (!statement) {
+      statement = this.#db.prepare(sql);
+      this.#statements.set(sql, statement);
+    }
+    return statement;
+  }
+
+  close(): void {
+    this.#db.close();
+  }
+
+  admit(value: Admission, key: string, cursor?: { channel: string; message: string }): Admission {
+    this.#db.exec("BEGIN IMMEDIATE");
+    try {
+      this.#statement(`INSERT INTO requests(id,input_key,context,input,overrides,source) VALUES(?,?,?,?,?,?)
+      ON CONFLICT(input_key) DO NOTHING`).run(
+        value.id,
+        key,
+        JSON.stringify(value.context),
+        value.input,
+        JSON.stringify(value.overrides),
+        JSON.stringify(value.source),
+      );
+      const row = this.#statement("SELECT * FROM requests WHERE input_key=?").get(key)!;
+      if (cursor) this.advance(cursor.channel, cursor.message);
+      const admitted = {
+        id: row.id as string,
+        createdAt: row.created_at as string,
+        context: JSON.parse(row.context as string),
+        input: row.input as string,
+        overrides: JSON.parse(row.overrides as string),
+        source: JSON.parse(row.source as string),
+      };
+      this.#db.exec("COMMIT");
+      return admitted;
+    } catch (error) {
+      this.#db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  event(request: string, kind: string, data: object = {}): void {
+    this.#statement("INSERT INTO request_events(request,kind,data) VALUES(?,?,?)").run(
+      request,
+      kind,
+      JSON.stringify(data),
+    );
+  }
+
+  last<T>(request: string, kind: string): T | undefined {
+    const row = this.#statement("SELECT data FROM request_events WHERE request=? AND kind=? ORDER BY id DESC LIMIT 1")
+      .get(request, kind);
+    return row && JSON.parse(row.data as string) as T;
+  }
+
+  facts<T>(request: string, kind: string): T[] {
+    return this.#statement("SELECT data FROM request_events WHERE request=? AND kind=? ORDER BY id").all(request, kind)
+      .map((row) => JSON.parse(row.data as string) as T);
+  }
+
+  open(): Admission[] {
+    return this.#statement(`SELECT * FROM requests r WHERE NOT EXISTS(
+      SELECT 1 FROM request_events e WHERE e.request=r.id AND e.kind IN ('delivered','cancelled','rejected'))
+      ORDER BY length(json_extract(r.context,'$.message')),json_extract(r.context,'$.message'),r.rowid`).all().map((
+      row,
+    ) => ({
+      id: row.id as string,
+      createdAt: row.created_at as string,
+      context: JSON.parse(row.context as string),
+      input: row.input as string,
+      overrides: JSON.parse(row.overrides as string),
+      source: JSON.parse(row.source as string),
+    }));
+  }
+
+  cursor(channel: string): string | undefined {
+    const scanned = this.#statement("SELECT message FROM cursors WHERE channel=?").get(channel);
+    if (scanned) return scanned.message as string;
+    return this.#statement(`SELECT json_extract(context,'$.message') message FROM requests
+      WHERE json_extract(source,'$.channel')=? ORDER BY length(message),message LIMIT 1`).get(channel)?.message as
+      | string
+      | undefined;
+  }
+
+  advance(channel: string, message: string): void {
+    this.#statement(
+      `INSERT INTO cursors(channel,message) VALUES(?,?) ON CONFLICT(channel) DO UPDATE SET message=excluded.message
+      WHERE length(excluded.message)>length(cursors.message) OR length(excluded.message)=length(cursors.message) AND excluded.message>cursors.message`,
+    )
+      .run(channel, message);
+  }
+
+  channels(): string[] {
+    return this.#statement(
+      "SELECT channel FROM cursors UNION SELECT json_extract(source,'$.channel') channel FROM requests",
+    )
+      .all().map((row) => row.channel as string);
+  }
+}

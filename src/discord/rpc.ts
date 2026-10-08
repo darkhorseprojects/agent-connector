@@ -1,5 +1,6 @@
 import { ByteSliceStream } from "@std/streams/byte-slice-stream";
 import { Schema } from "effect";
+import type { Store } from "../store.ts";
 
 type ContextField = "policy" | "memberId" | "channelId";
 export type DiscordContext = Readonly<
@@ -11,7 +12,7 @@ type RestFile = Readonly<{ data: Uint8Array; name: string; contentType?: string 
 type RestOptions = Readonly<{ body?: unknown; query?: URLSearchParams; files?: readonly RestFile[] }>;
 type Method = "get" | "post" | "put" | "patch" | "delete";
 export type DiscordRest = Readonly<Record<Method, (route: string, options?: RestOptions) => Promise<unknown>>>;
-type Grant = { context: DiscordContext; owned: Set<string> };
+type Grant = { context: DiscordContext; owned: Set<string>; request: string };
 class RequestError extends Error {}
 
 const Id = Schema.String.check(Schema.isPattern(/^\d{17,20}$/));
@@ -42,7 +43,7 @@ export class DiscordRpcServer {
   readonly #server: Deno.HttpServer;
   readonly #url: string;
 
-  constructor(readonly rest: DiscordRest, readonly maximumBytes: number) {
+  constructor(readonly rest: DiscordRest, readonly maximumBytes: number, readonly store: Store) {
     if (!Number.isSafeInteger(maximumBytes) || maximumBytes <= 0) throw new RangeError("RPC limit must be positive");
     this.#server = Deno.serve(
       { hostname: "127.0.0.1", port: 0, onListen: () => {} },
@@ -51,9 +52,13 @@ export class DiscordRpcServer {
     this.#url = `http://127.0.0.1:${(this.#server.addr as Deno.NetAddr).port}`;
   }
 
-  grant(context: DiscordContext): DiscordGrant {
+  grant(context: DiscordContext, request: string): DiscordGrant {
     const token = crypto.getRandomValues(new Uint8Array(32)).toHex();
-    const grant: Grant = { context: Object.freeze({ ...context }), owned: new Set() };
+    const grant: Grant = {
+      context: Object.freeze({ ...context }),
+      owned: new Set(this.store.facts<{ message: string }>(request, "owned").map((item) => item.message)),
+      request,
+    };
     this.#grants.set(token, grant);
     return Object.freeze({
       config: `${this.#url}\0${token}`,
@@ -141,6 +146,7 @@ export class DiscordRpcServer {
         });
         const id = result && typeof result === "object" && "id" in result ? String(result.id) : "";
         if (!/^\d{17,20}$/.test(id)) throw new Error("Discord create response has no message id");
+        this.store.event(grant.request, "owned", { message: id });
         grant.owned.add(id);
         return { id };
       }

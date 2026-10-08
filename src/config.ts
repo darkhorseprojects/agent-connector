@@ -54,11 +54,13 @@ const ParameterSource = Schema.Struct({
 const DescriptionSource = Schema.Struct({
   input: Schema.Literal("json"),
   output: Schema.Literal("json"),
+  durable: Schema.optional(Schema.Boolean),
   parameters: Schema.Array(ParameterSource),
 });
 const decodeRoot = Schema.decodeUnknownSync(Root, { onExcessProperty: "error" });
 const decodePolicy = Schema.decodeUnknownSync(PolicySource, { onExcessProperty: "error" });
 const decodeDescription = Schema.decodeUnknownSync(DescriptionSource, { onExcessProperty: "error" });
+const decodeObject = Schema.decodeUnknownSync(ObjectSource);
 export type Parameter = Schema.Schema.Type<typeof ParameterSource>;
 export type Policy = ReturnType<typeof parsePolicy>;
 export type Limits = ReturnType<typeof parseConfig>["limits"];
@@ -110,6 +112,7 @@ export function parseConfig(source: string, directory: string, allowEmpty = fals
       }),
     );
   return {
+    directory,
     concurrency: root.concurrency ?? 4,
     profiling: root.profiling ?? false,
     limits: {
@@ -131,6 +134,7 @@ export function emptyConfig(): string {
 
 export function configureParameters(policy: Policy, source: unknown): void {
   const description = decodeDescription(source);
+  policy.durable = description.durable === true;
   const names = new Set<string>();
   const paths = new Set<string>();
   for (const field of description.parameters) {
@@ -289,7 +293,7 @@ function parsePolicy(name: string, value: unknown, directory: string) {
   const source = relativePath(input.source, `policy '${name}' source`);
   const imports: Record<string, { policy: string; config: Record<string, unknown> }> = Object.create(null);
   for (const [importName, imported] of Object.entries(input.imports ?? {})) {
-    imports[importName] = { policy: imported.policy, config: jsonObject(imported.config ?? {}, "import config") };
+    imports[importName] = { policy: imported.policy, config: decodeObject(imported.config ?? {}) };
   }
   const root = input.directory === undefined
     ? directory
@@ -313,8 +317,9 @@ function parsePolicy(name: string, value: unknown, directory: string) {
     imports,
     options,
     parameters: [] as Parameter[],
-    input: input.input === undefined ? undefined : jsonObject(input.input, "input template"),
-    config: jsonObject(input.config ?? {}, "agent config"),
+    durable: false,
+    input: input.input === undefined ? undefined : decodeObject(input.input),
+    config: decodeObject(input.config ?? {}),
   };
 }
 
@@ -328,14 +333,6 @@ function merge(base: unknown, overlay: unknown): unknown {
     return output;
   }
   return overlay;
-}
-
-function jsonObject(value: unknown, name: string): Record<string, unknown> {
-  const decoded: unknown = JSON.parse(JSON.stringify(value));
-  if (!decoded || typeof decoded !== "object" || Array.isArray(decoded)) {
-    throw new TypeError(`${name} must be a JSON object`);
-  }
-  return decoded as Record<string, unknown>;
 }
 
 function relativePath(path: string, name: string): string {
