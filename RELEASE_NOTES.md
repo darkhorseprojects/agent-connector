@@ -1,6 +1,6 @@
 # Agent Connector 0.2.0
 
-## Configuration 4
+## Configuration 1
 
 Named `agents` contain PA Program/Import descriptors, private application configuration and Connector settings.
 `policies` contains only member/channel/guild routing assignments. REPL and Git are inline Imports, not routing targets
@@ -25,5 +25,10 @@ Zinc provides separately supervised resident evaluators and fresh effect relays.
 persist its heap. Committed events and immutable results drive rendering; paginated replay advances Connector-owned
 cursors. Delivery receipts reuse known effects and refuse blind retries of unknown outcomes.
 
-PA protocol 6, Effect/platform-node 4.0.2 and the native Janet Discord service are unchanged. Use `agc check DIRECTORY`
-before `agc run DIRECTORY`. Private incident records can contain sensitive tool and conversation data.
+Zinc format-1 results identify byte-derived estimates with `context_unit: "token-estimate"`. Provider usage remains
+`reported_total` and `unreported`; `tool_usage` remains the shared run estimate. Zinc's task `retry-policy` is distinct
+from Connector routing policies, which are unchanged.
+
+PA protocol, Connector configuration and ledger, and Zinc history/retrieval schemas use version 1 during development.
+Effect/platform-node 4.0.2 and the native Janet Discord service are unchanged. Use `agc check DIRECTORY` before
+`agc run DIRECTORY`. Private incident records can contain sensitive tool and conversation data.

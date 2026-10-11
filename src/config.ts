@@ -43,7 +43,7 @@ const AgentSource = Schema.Struct({
   config: ObjectSource,
 });
 const Root = Schema.Struct({
-  version: Schema.Literal(4),
+  version: Schema.Literal(1),
   concurrency: Schema.optional(Positive),
   profiling: Schema.optional(Schema.Boolean),
   limits: Schema.Struct({
@@ -159,7 +159,7 @@ export function parseConfig(source: string, directory: string, allowEmpty = fals
 }
 
 export function emptyConfig(): string {
-  return stringifyYaml({ version: 4, limits: { grant_lifetime_ms: 86400000 }, agents: {}, policies: {} });
+  return stringifyYaml({ version: 1, limits: { grant_lifetime_ms: 86400000 }, agents: {}, policies: {} });
 }
 
 export function configureParameters(agent: Agent, source: unknown): void {

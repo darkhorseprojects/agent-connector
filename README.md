@@ -27,7 +27,7 @@ Place `ac.yaml` in the deployment directory. `dist/agc connect DIRECTORY` regist
 starts the gateway. OpenRouter credentials use `dist/agc login openrouter` and `dist/agc auth status`. Keep credentials
 outside generated code's filesystem and environment.
 
-## Configuration version 4
+## Configuration version 1
 
 Zinc's [`ac.yaml`](../zinc/ac.yaml) separates `agents` from `policies`. Named agents contain deployment settings, PA
 Imports and private application `config`. Policies contain only `members`, `channels` and `guilds` assignment maps
@@ -76,7 +76,8 @@ loopback namespace; a separate resident evaluator can use its own network namesp
 
 Connector consumes committed Zinc events and immutable terminal results. Reasoning visibility follows Zinc's policy.
 Root start metadata distinguishes recursive branches; final responses and committed results do not duplicate answer
-text.
+text. Zinc's format-1 results use `context_unit: "token-estimate"` for byte-derived estimates; provider-reported usage
+remains separate. Zinc task `retry-policy` metadata is unrelated to Connector's routing policies.
 
 Reconnect replay reads complete paginated events and advances Connector-owned durable cursors. Connector does not ask
 Zinc to summarize delivered output. Parent/event attachment is preserved; Zinc owns inclusive memory ranges.
