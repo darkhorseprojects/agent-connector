@@ -4,7 +4,13 @@ import * as NodePath from "@effect/platform-node/path";
 import { call, type Import, type Program, stream } from "@darkhorseprojects/portable-agents";
 import { dirname, isAbsolute, join } from "@std/path";
 import { Effect, Layer, Stream } from "effect";
-import { configureParameters, invocationConfig, type InvocationContext, type Policy } from "./config.ts";
+import {
+  configureParameters,
+  expandTemplate,
+  invocationConfig,
+  type InvocationContext,
+  type Policy,
+} from "./config.ts";
 import type { DiscordGrant } from "./discord/rpc.ts";
 
 const encoder = new TextEncoder();
@@ -84,7 +90,7 @@ export function modelCatalog(
           sourceDir: policy.sourceDir,
           entryModule: policy.entryModule,
           dependencies: policy.dependencies,
-          command: policy.command,
+          command: expandTemplate(policy.command, { ...context, directory: policy.directory }) as Policy["command"],
         },
         limits: policy.limits,
         cwd: policy.directory,
@@ -124,7 +130,11 @@ export function runAgent(options: {
         sourceDir: target.sourceDir,
         entryModule: target.entryModule,
         dependencies: target.dependencies,
-        command: target.command,
+        command: expandTemplate(target.command, {
+          ...options.context,
+          policy: grant.policy,
+          directory: target.directory,
+        }) as Policy["command"],
       } satisfies Program,
       config: invocationConfig(
         target,
@@ -152,7 +162,10 @@ export function runAgent(options: {
         sourceDir: policy.sourceDir,
         entryModule: policy.entryModule,
         dependencies: policy.dependencies,
-        command: policy.command,
+        command: expandTemplate(policy.command, {
+          ...options.context,
+          directory: policy.directory,
+        }) as Policy["command"],
       },
       limits: policy.limits,
       cwd: policy.directory,

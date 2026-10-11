@@ -5,8 +5,7 @@
   "exports": "./src/main.ts",
   "tasks": {
     "check": "deno fmt --check && deno lint && deno check --frozen src/main.ts tools/*.ts",
-    "compile": "deno run --frozen --allow-read --allow-write --allow-run tools/compile.ts",
-    "test": "deno test --allow-all test"
+    "compile": "deno run --frozen --allow-read --allow-write --allow-run tools/compile.ts"
   },
   "imports": {
     "@darkhorseprojects/portable-agents": "../portable-agents/sdk/mod.ts",

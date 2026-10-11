@@ -1,58 +1,19 @@
-# Unreleased — configuration 3
+# Agent Connector — configuration 3
 
-- Current local PA Program/Import SDK and Effect/platform-node 4.0.2.
-- Native Janet Discord package; no bundled Lua JSON implementation.
-- Explicit boundary/member/delegation limits and independent bounded service-grant lifetimes.
-- Strict committed Zinc rendering, complete paginated replay and no Connector summary stage.
-- End-to-end authenticated RPC/rendering/expiry regression probes.
+Connector uses the current local Portable Agents Program/Import SDK and Effect/platform-node 4.0.2. It packages a native Janet Discord service and does not embed an agent runtime.
 
-The notes below are historical; their Lua/protocol requirements do not apply to this stack.
+## Policies and grants
 
-# Agent Connector v0.2.0
+Policies require explicit PA limits, member/delegation lists and optional Spawn permission. Command arguments can expand authenticated request context for per-principal filesystem scopes; imported commands use their target policy's directory and name. No shell interpolation or generated launcher selection is involved.
 
-## Requirements
+Only whitelisted schema paths become Discord parameters. Zinc's configuration schema/defaults live in `zinc.md`. Input/configuration templates expand authorized identity and private service values; caller overrides do not expand as credential templates.
 
-Install a protocol-2 `agent`, the matching Lua 5.5 shared library, and your agent package separately. For source builds,
-use PA SDK 0.2. Connector configuration uses YAML version 2.
+Bot and provider credentials stay in Connector-owned storage and scoped services. Grants have independently bounded lifetimes covering accepted work, not merely an observing Effect Scope. Shutdown and expiry can still leave effects uncertain.
 
-## Migrate configuration
+## Zinc integration
 
-Stop Connector and back up `ac.yaml`. Preserve member/channel/guild routes and migrate these settings:
+Worlds are separately provisioned resident evaluators. Connector routes requests through an explicitly granted relay; it does not start a REPL, persist its heap, commit world files or activate revisions. Keep private controllers and service implementations outside writable worlds.
 
-| Old setting                      | Current setting                                      |
-| -------------------------------- | ---------------------------------------------------- |
-| PA ceilings directly on a policy | Policy `limits.memory_bytes` / `limits.instructions` |
-| `model_access`                   | Policy `models`                                      |
-| Free-form `overrides`            | Allowed schema paths in `options`                    |
+Committed events and immutable terminal results drive Discord rendering. Replay pages the complete event stream and advances Connector's own cursors. Connector has no response-summary stage. Delivery receipts reuse known effects and do not blindly repeat unknown remote outcomes.
 
-JSON policies need an `input` template and a package providing the named `describe` member. For Zinc, rename
-`config.model` to `config.chat`; use paths such as `config.run.tokens` and `input.parent` instead of option aliases. For
-current Zinc, replace boolean `thinking` with an explicit effort (`medium` or `none`) and use token value `0` for
-automatic budgets. Package-defined string choices now become Discord choices. Hosted chat uses capacity discovered
-through its scoped catalog instead of a fixed 8,192-token maximum; image models may omit tools. Model permissions and
-byte bounds remain unchanged.
-
-`models` authorizes remote references, while `config.chat`/`config.rerank` select them. See
-[Configuration](https://github.com/darkhorseprojects/agent-connector/wiki/Configuration) for a complete policy.
-
-Existing directory-scoped Discord and user-scoped OpenRouter credentials can be reused. Caller override strings are not
-expanded as credential templates.
-
-After migrating:
-
-```sh
-agc check /path/to/agent-directory
-agc run /path/to/agent-directory
-```
-
-`check` validates packages and descriptions without inference or Discord registration. `run` refreshes commands and
-starts the gateway. Verify model providers separately.
-
-## Output and failures
-
-Zinc delivers completed root turns with quoted reasoning, Lua tool calls, and text tool results. JSON packages must emit
-branch-tagged events and return the terminal result contract described in
-[Routing and requests](https://github.com/darkhorseprojects/agent-connector/wiki/Routing-and-Requests).
-
-Public failures carry incident IDs. Use `agc incident ID` to inspect retained private messages and details; logs can
-contain sensitive agent/tool data.
+Configuration version 2 and earlier PA protocols are unsupported. Preserve credentials and routes when replacing configuration, and use `agc check DIRECTORY` before `agc run DIRECTORY`. Private incident records may contain sensitive tool and conversation data.
