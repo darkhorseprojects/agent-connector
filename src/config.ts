@@ -10,33 +10,29 @@ const Positive = Schema.Number.check(
 );
 const Routes = Schema.Record(Schema.String, Text);
 const ObjectSource = Schema.Record(Schema.String, Schema.Unknown);
-const LimitSource = Schema.Struct({
-  pending_requests: Schema.optional(Positive),
-  lifetime_ms: Schema.optional(Positive),
-  rpc_bytes: Schema.optional(Positive),
-  output_messages: Schema.optional(Positive),
-  grant_lifetime_ms: Positive.check(Schema.isLessThanOrEqualTo(2147483647)),
+const ProgramSource = Schema.Struct({
+  sourceDir: Text,
+  entryModule: Text,
+  dependencies: Schema.optional(Schema.Record(Schema.String, Text)),
+  command: Schema.optional(Schema.Array(Text)),
 });
 const ImportSource = Schema.Struct({
-  policy: Text,
+  program: Schema.Union([Schema.Literal("self"), ProgramSource]),
   config: Schema.optional(ObjectSource),
   members: Schema.Array(Text),
   imports: Schema.optional(Schema.Array(Text)),
   spawn: Schema.optional(Schema.Boolean),
 });
-const PolicySource = Schema.Struct({
+const AgentSource = Schema.Struct({
   directory: Schema.optional(Text),
-  source: Text,
-  entry: Text,
+  program: ProgramSource,
   limits: Schema.Struct({
-    frameBytes: Positive,
-    depth: Positive,
-    inFlight: Positive,
-    handles: Positive,
-    admissionSeconds: Positive,
+    frameBytes: Positive.check(Schema.isLessThanOrEqualTo(2147483647)),
+    depth: Positive.check(Schema.isBetween({ minimum: 2, maximum: 2147483647 })),
+    inFlight: Positive.check(Schema.isLessThanOrEqualTo(2147483647)),
+    handles: Positive.check(Schema.isLessThanOrEqualTo(2147483647)),
+    admissionSeconds: Schema.Number.check(Schema.isGreaterThan(0), Schema.isFinite()),
   }),
-  command: Schema.optional(Schema.Array(Text)),
-  dependencies: Schema.optional(Schema.Record(Schema.String, Text)),
   spawn: Schema.optional(Schema.Array(Text)),
   discord: Schema.optional(Schema.Boolean),
   images: Schema.optional(Schema.Boolean),
@@ -44,17 +40,25 @@ const PolicySource = Schema.Struct({
   options: Schema.optional(Schema.Array(Text)),
   models: Schema.optional(Schema.Array(Text)),
   input: Schema.optional(ObjectSource),
-  config: Schema.optional(ObjectSource),
+  config: ObjectSource,
 });
 const Root = Schema.Struct({
-  version: Schema.Literal(3),
+  version: Schema.Literal(4),
   concurrency: Schema.optional(Positive),
   profiling: Schema.optional(Schema.Boolean),
-  limits: LimitSource,
-  policies: Schema.Record(Schema.String, Schema.Unknown),
-  members: Schema.optional(Routes),
-  channels: Schema.optional(Routes),
-  guilds: Schema.optional(Routes),
+  limits: Schema.Struct({
+    pending_requests: Schema.optional(Positive),
+    lifetime_ms: Schema.optional(Positive),
+    rpc_bytes: Schema.optional(Positive),
+    output_messages: Schema.optional(Positive),
+    grant_lifetime_ms: Positive.check(Schema.isLessThanOrEqualTo(2147483647)),
+  }),
+  agents: Schema.Record(Schema.String, Schema.Unknown),
+  policies: Schema.Struct({
+    members: Schema.optional(Routes),
+    channels: Schema.optional(Routes),
+    guilds: Schema.optional(Routes),
+  }),
 });
 const ParameterSource = Schema.Struct({
   name: Text,
@@ -70,14 +74,14 @@ const DescriptionSource = Schema.Struct({
   input: Schema.Literal("json"),
   output: Schema.Literal("json"),
   durable: Schema.optional(Schema.Boolean),
+  schema: Schema.Struct({ config: ObjectSource, input: ObjectSource }),
   parameters: Schema.Array(ParameterSource),
 });
 const decodeRoot = Schema.decodeUnknownSync(Root, { onExcessProperty: "error" });
-const decodePolicy = Schema.decodeUnknownSync(PolicySource, { onExcessProperty: "error" });
+const decodeAgent = Schema.decodeUnknownSync(AgentSource, { onExcessProperty: "error" });
 const decodeDescription = Schema.decodeUnknownSync(DescriptionSource, { onExcessProperty: "error" });
-const decodeObject = Schema.decodeUnknownSync(ObjectSource);
 export type Parameter = Schema.Schema.Type<typeof ParameterSource>;
-export type Policy = ReturnType<typeof parsePolicy>;
+export type Agent = ReturnType<typeof parseAgent>;
 export type Limits = ReturnType<typeof parseConfig>["limits"];
 export type ConnectorConfig =
   & ReturnType<typeof parseConfig>
@@ -93,67 +97,86 @@ export type InvocationContext = Readonly<{
 
 export function parseConfig(source: string, directory: string, allowEmpty = false) {
   const root = decodeRoot(parseYaml(source));
-  const policies: Record<string, Policy> = Object.create(null);
-  for (const [name, value] of Object.entries(root.policies)) {
-    if (!/^[a-z0-9_-]{1,32}$/.test(name)) throw new TypeError("policy name must be a Discord command name");
-    policies[name] = parsePolicy(name, value, directory);
+  const agents: Record<string, Agent> = Object.create(null);
+  for (const [name, value] of Object.entries(root.agents)) {
+    if (!/^[a-z0-9_-]{1,32}$/.test(name)) throw new TypeError("agent name must be a Discord command name");
+    agents[name] = parseAgent(name, value, directory);
   }
-  if (!allowEmpty && !Object.keys(policies).length) throw new TypeError("at least one policy must be defined");
-  if (Object.keys(policies).length > 25) throw new TypeError("Discord permits at most 25 policy subcommands");
-  for (const [name, policy] of Object.entries(policies)) {
-    for (const [importName, imported] of Object.entries(policy.imports)) {
-      if (!importName || importName === "pa" || importName.includes("\0")) {
-        throw new TypeError(`policy '${name}' import name is invalid`);
-      }
-      if (!Object.hasOwn(policies, imported.policy)) {
-        throw new TypeError(`policy '${name}' imports unknown policy: ${imported.policy}`);
+  if (!allowEmpty && !Object.keys(agents).length) throw new TypeError("at least one agent must be defined");
+  if (Object.values(agents).filter((agent) => agent.input).length > 25) {
+    throw new TypeError("Discord permits at most 25 agent subcommands");
+  }
+  for (const [name, agent] of Object.entries(agents)) {
+    for (const [importName, imported] of Object.entries(agent.imports)) {
+      if (
+        !importName || ["self", "pa", "__proto__", "prototype", "constructor"].includes(importName) ||
+        importName.includes("\0")
+      ) {
+        throw new TypeError(`agent '${name}' import name is invalid`);
       }
       if (!imported.members.length || new Set(imported.members).size !== imported.members.length) {
-        throw new TypeError(`policy '${name}' import '${importName}' needs distinct members`);
+        throw new TypeError(`agent '${name}' import '${importName}' needs distinct members`);
+      }
+      if (new Set(imported.imports).size !== imported.imports.length) {
+        throw new TypeError(`agent '${name}' import '${importName}' has duplicate delegation`);
       }
       for (const delegated of imported.imports) {
-        if (!Object.hasOwn(policy.imports, delegated) && !(policy.discord && delegated === "discord")) {
-          throw new TypeError(`policy '${name}' delegates an unknown Import: ${delegated}`);
+        if (!Object.hasOwn(agent.imports, delegated) && !(agent.discord && delegated === "discord")) {
+          throw new TypeError(`agent '${name}' delegates an unknown Import: ${delegated}`);
         }
       }
     }
-    if (policy.discord && Object.hasOwn(policy.imports, "discord")) {
-      throw new TypeError(`policy '${name}' declares the reserved discord import`);
+    if (agent.discord && Object.hasOwn(agent.imports, "discord")) {
+      throw new TypeError(`agent '${name}' declares the reserved discord import`);
     }
   }
-  const route = (input: Record<string, string>, field: string) =>
-    Object.fromEntries(
-      Object.entries(input).map(([id, selected]) => {
-        if (!snowflake.test(id)) throw new TypeError(`${field} key must be a Discord snowflake`);
-        if (!Object.hasOwn(policies, selected)) throw new TypeError(`${field} references unknown policy: ${selected}`);
-        return [id, selected];
-      }),
-    );
+  const policies: Record<"members" | "channels" | "guilds", Record<string, string>> = {
+    members: {},
+    channels: {},
+    guilds: {},
+  };
+  for (const field of ["members", "channels", "guilds"] as const) {
+    for (const [id, selected] of Object.entries(root.policies[field] ?? {})) {
+      if (!snowflake.test(id)) throw new TypeError(`${field} key must be a Discord snowflake`);
+      if (!Object.hasOwn(agents, selected)) throw new TypeError(`${field} references unknown agent: ${selected}`);
+      policies[field][id] = selected;
+    }
+  }
   return {
     directory,
     concurrency: root.concurrency ?? 4,
     profiling: root.profiling ?? false,
     limits: {
-      pendingRequests: root.limits?.pending_requests ?? 32,
-      lifetimeMs: root.limits?.lifetime_ms ?? 600000,
-      rpcBytes: root.limits?.rpc_bytes ?? 8388608,
-      outputMessages: root.limits?.output_messages ?? 32,
-      grantLifetimeMs: root.limits!.grant_lifetime_ms,
+      pendingRequests: root.limits.pending_requests ?? 32,
+      lifetimeMs: root.limits.lifetime_ms ?? 600000,
+      rpcBytes: root.limits.rpc_bytes ?? 8388608,
+      outputMessages: root.limits.output_messages ?? 32,
+      grantLifetimeMs: root.limits.grant_lifetime_ms,
     },
+    agents,
     policies,
-    members: route(root.members ?? {}, "members"),
-    channels: route(root.channels ?? {}, "channels"),
-    guilds: route(root.guilds ?? {}, "guilds"),
   };
 }
 
 export function emptyConfig(): string {
-  return stringifyYaml({ version: 3, limits: { grant_lifetime_ms: 86400000 }, policies: {} });
+  return stringifyYaml({ version: 4, limits: { grant_lifetime_ms: 86400000 }, agents: {}, policies: {} });
 }
 
-export function configureParameters(policy: Policy, source: unknown): void {
+export function configureParameters(agent: Agent, source: unknown): void {
   const description = decodeDescription(source);
-  policy.durable = description.durable === true;
+  agent.durable = description.durable === true;
+  const grantFields = Object.entries(description.schema.config).filter(([, field]) =>
+    field && typeof field === "object" && "grants" in field && field.grants === true
+  );
+  if (grantFields.length > 1) throw new TypeError("only one configuration field may receive Import grants");
+  for (const [name, field] of grantFields) {
+    if (
+      ["__proto__", "prototype", "constructor"].includes(name) || (field as { type: unknown }).type !== "dictionary"
+    ) {
+      throw new TypeError("invalid Import grant configuration field");
+    }
+    agent.grantField = name;
+  }
   const names = new Set<string>();
   const paths = new Set<string>();
   for (const field of description.parameters) {
@@ -192,23 +215,20 @@ export function configureParameters(policy: Policy, source: unknown): void {
       field.minimum !== undefined && field.maximum !== undefined && field.minimum > field.maximum
     ) throw new TypeError(`invalid parameter bounds: ${field.name}`);
   }
-  for (const path of policy.options) if (!paths.has(path)) throw new TypeError(`unknown configured option: ${path}`);
-  policy.parameters = description.parameters.filter((field) => policy.options.has(field.path));
-  if (policy.parameters.length + 1 + Number(policy.images) > 25) {
-    throw new TypeError("Discord permits at most 25 options per policy");
+  for (const path of agent.options) if (!paths.has(path)) throw new TypeError(`unknown configured option: ${path}`);
+  agent.parameters = description.parameters.filter((field) => agent.options.has(field.path));
+  if (agent.parameters.length + 1 + Number(agent.images) > 25) {
+    throw new TypeError("Discord permits at most 25 options per agent");
   }
 }
 
-export function optionValues(
-  policy: Policy,
-  values: Readonly<Record<string, unknown>>,
-) {
+export function optionValues(agent: Agent, values: Readonly<Record<string, unknown>>) {
   const output: Record<"input" | "config", Record<string, unknown>> = {
     input: Object.create(null),
     config: Object.create(null),
   };
   for (const [name, value] of Object.entries(values)) {
-    const field = policy.parameters.find((field) => field.name === name);
+    const field = agent.parameters.find((field) => field.name === name);
     if (!field) throw new TypeError(`option '${name}' is not enabled`);
     if (
       field.type === "integer"
@@ -218,15 +238,11 @@ export function optionValues(
         : field.type === "boolean"
         ? typeof value !== "boolean"
         : typeof value !== "string"
-    ) {
-      throw new TypeError(`option '${name}' has the wrong type`);
-    }
+    ) throw new TypeError(`option '${name}' has the wrong type`);
     if (
       typeof value === "number" &&
       (field.minimum !== undefined && value < field.minimum || field.maximum !== undefined && value > field.maximum)
-    ) {
-      throw new TypeError(`option '${name}' is outside its configured limits`);
-    }
+    ) throw new TypeError(`option '${name}' is outside its configured limits`);
     if (field.choices && !field.choices.includes(value as string)) {
       throw new TypeError(`option '${name}' is outside its configured choices`);
     }
@@ -260,7 +276,7 @@ export function expandTemplate(value: unknown, variables: Readonly<Record<string
 }
 
 export function invocationConfig(
-  policy: Policy,
+  agent: Agent,
   context: InvocationContext,
   override: Readonly<Record<string, unknown>> = {},
   gateway?: { origin: string; token: string },
@@ -268,97 +284,108 @@ export function invocationConfig(
   const variables: Record<string, unknown> = {
     ...context,
     guild: context.guild ?? "",
-    directory: policy.directory,
-    "openrouter.url": gateway?.origin,
-    "openrouter.token": gateway?.token,
+    directory: agent.directory,
     "openrouter.identity": `${context.application}:${context.policy}`,
   };
-  if (!gateway) {
-    delete variables["openrouter.url"];
-    delete variables["openrouter.token"];
+  if (gateway) {
+    variables["openrouter.url"] = gateway.origin;
+    variables["openrouter.token"] = gateway.token;
   }
-  const config = merge(expandTemplate(policy.config, variables), override);
+  const config = merge(expandTemplate(agent.config, variables), override) as Record<string, unknown>;
+  if (agent.grantField) {
+    config[agent.grantField] = Object.fromEntries([
+      ...Object.entries(agent.imports).map(([name, grant]) => [name, grant.members]),
+      ...(agent.discord ? [["discord", ["call", "document"]]] : []),
+    ]);
+  }
   return new TextEncoder().encode(JSON.stringify(config));
 }
 
 export function invocationInput(
-  policy: Policy,
+  agent: Agent,
   context: InvocationContext,
   prompt: string,
   images: readonly { type: string; data: string }[],
   override: Readonly<Record<string, unknown>>,
 ): string {
-  if (!policy.input) return prompt;
-  const input = merge(
-    expandTemplate(policy.input, {
+  if (!agent.input) return prompt;
+  return JSON.stringify(merge(
+    expandTemplate(agent.input, {
       ...context,
       guild: context.guild ?? "",
-      directory: policy.directory,
+      directory: agent.directory,
       prompt,
       images,
     }),
     override,
-  );
-  return JSON.stringify(input);
+  ));
 }
 
-function parsePolicy(name: string, value: unknown, directory: string) {
-  const input = decodePolicy(value);
-  const modelAccess = new Set(input.models ?? []);
-  if (
-    modelAccess.size !== (input.models ?? []).length ||
-    [...modelAccess].some((id) => !/^openrouter:[A-Za-z0-9][A-Za-z0-9._~:/-]{0,199}$/.test(id))
-  ) throw new TypeError(`policy '${name}' has invalid model access`);
-  relativePath(input.entry, `policy '${name}' entry`);
-  const source = relativePath(input.source, `policy '${name}' source`);
-  const imports: Record<
-    string,
-    {
-      policy: string;
-      config: Record<string, unknown>;
-      members: readonly string[];
-      imports: readonly string[];
-      spawn: boolean;
-    }
-  > = Object.create(null);
+function parseAgent(name: string, value: unknown, directory: string) {
+  const input = decodeAgent(value);
+  const root = input.directory === undefined ? directory : resolve(directory, input.directory);
+  const program = parseProgram(input.program, root);
+  const imports: Record<string, {
+    program: "self" | ReturnType<typeof parseProgram>;
+    config: Record<string, unknown>;
+    members: readonly string[];
+    imports: readonly string[];
+    spawn: boolean;
+  }> = Object.create(null);
   for (const [importName, imported] of Object.entries(input.imports ?? {})) {
+    if (imported.program === "self" && imported.config !== undefined) {
+      throw new TypeError(`agent '${name}' self Import must inherit its configuration`);
+    }
     imports[importName] = {
-      policy: imported.policy,
-      config: decodeObject(imported.config ?? {}),
+      program: imported.program === "self" ? "self" : parseProgram(imported.program, root),
+      config: imported.config ?? {},
       members: imported.members,
       imports: imported.imports ?? [],
       spawn: imported.spawn ?? false,
     };
   }
-  const root = input.directory === undefined
-    ? directory
-    : isAbsolute(input.directory)
-    ? input.directory
-    : resolve(directory, input.directory);
+  const modelAccess = new Set(input.models ?? []);
+  if (
+    modelAccess.size !== (input.models ?? []).length ||
+    [...modelAccess].some((id) => !/^openrouter:[A-Za-z0-9][A-Za-z0-9._~:/-]{0,199}$/.test(id))
+  ) throw new TypeError(`agent '${name}' has invalid model access`);
   const options = new Set(input.options ?? []);
-  if (options.size !== (input.options ?? []).length) throw new TypeError(`policy '${name}' has duplicate options`);
+  if (options.size !== (input.options ?? []).length) throw new TypeError(`agent '${name}' has duplicate options`);
   if ((options.size || input.images) && !input.input) {
-    throw new TypeError(`policy '${name}' options and images require a JSON input contract`);
+    throw new TypeError(`agent '${name}' options and images require a JSON input contract`);
   }
+  if (input.spawn && !input.spawn.length) throw new TypeError(`agent '${name}' has an empty Spawn launcher`);
   return {
     directory: root,
-    sourceDir: resolve(root, source),
-    entryModule: input.entry,
+    program,
     limits: input.limits,
-    command: input.command,
     spawn: input.spawn,
-    dependencies: Object.fromEntries(
-      Object.entries(input.dependencies ?? {}).map(([name, path]) => [name, resolve(root, path)]),
-    ),
     discord: input.discord ?? false,
     images: input.images ?? false,
     modelAccess,
     imports,
     options,
     parameters: [] as Parameter[],
+    grantField: undefined as string | undefined,
     durable: false,
-    input: input.input === undefined ? undefined : decodeObject(input.input),
-    config: decodeObject(input.config ?? {}),
+    input: input.input,
+    config: input.config,
+  };
+}
+
+function parseProgram(input: Schema.Schema.Type<typeof ProgramSource>, directory: string) {
+  const entry = input.entryModule;
+  if (
+    isAbsolute(entry) || entry.includes("\\") || entry.split("/").some((part) => !part || part === "." || part === "..")
+  ) throw new TypeError("program entryModule must be a safe relative path");
+  if (input.command && !input.command.length) throw new TypeError("program command must not be empty");
+  return {
+    sourceDir: resolve(directory, input.sourceDir),
+    entryModule: entry,
+    dependencies: Object.fromEntries(
+      Object.entries(input.dependencies ?? {}).map(([name, path]) => [name, resolve(directory, path)]),
+    ),
+    command: input.command,
   };
 }
 
@@ -372,11 +399,4 @@ function merge(base: unknown, overlay: unknown): unknown {
     return output;
   }
   return overlay;
-}
-
-function relativePath(path: string, name: string): string {
-  if (
-    isAbsolute(path) || path.includes("\\") || path.split("/").some((part) => !part || part === "." || part === "..")
-  ) throw new TypeError(`${name} must be a safe relative path`);
-  return path;
 }

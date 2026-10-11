@@ -19,10 +19,10 @@ export function selectPolicy(
   parent: string | undefined,
   guild: string | undefined,
 ): { policy?: string; channel: boolean } {
-  if (!guild) return { policy: config.members[member], channel: false };
-  const channelPolicy = config.channels[channel] ?? (parent ? config.channels[parent] : undefined);
+  if (!guild) return { policy: config.policies.members[member], channel: false };
+  const channelPolicy = config.policies.channels[channel] ?? (parent ? config.policies.channels[parent] : undefined);
   if (channelPolicy) return { policy: channelPolicy, channel: true };
-  return { policy: config.members[member] ?? config.guilds[guild], channel: false };
+  return { policy: config.policies.members[member] ?? config.policies.guilds[guild], channel: false };
 }
 
 export function route(config: ConnectorConfig, message: Message): RoutedRequest | null {
@@ -38,7 +38,7 @@ export function route(config: ConnectorConfig, message: Message): RoutedRequest 
   } else input = stripBotMention(input, config.identity.bot) ?? input;
   input = input.trim();
   return selected.policy &&
-      (input || config.policies[selected.policy].images &&
+      (input || config.agents[selected.policy].images &&
           message.attachments.some((attachment) => attachment.contentType?.startsWith("image/")))
     ? { policy: selected.policy, input, createThread: selected.channel && parent === undefined }
     : null;

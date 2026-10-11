@@ -34,11 +34,11 @@ async function connect(path: string): Promise<void> {
     await Deno.writeTextFile(configPath, source, { createNew: true, mode: 0o644 });
   }
   const config = parseConfig(source, path, true);
-  if (Object.values(config.policies).some((policy) => policy.discord)) await materializeDiscordPackage();
-  for (const policy of Object.values(config.policies)) await Effect.runPromise(checkAgent(policy));
+  if (Object.values(config.agents).some((agent) => agent.discord)) await materializeDiscordPackage();
+  for (const agent of Object.values(config.agents)) await Effect.runPromise(checkAgent(agent));
   const token = await readSecret("Discord bot token");
   const identity = await validateToken(token);
-  await registerCommand(token, identity.application, config.policies);
+  await registerCommand(token, identity.application, config.agents);
   await saveCredential(path, { token, application: identity.application, bot: identity.bot });
   console.log(
     `Connected as ${identity.botName}\nInvite: ${botInviteUrl(identity.application)}\nConfig: ${configPath}`,
@@ -59,18 +59,18 @@ async function settings(path: string) {
 
 async function check(path: string): Promise<void> {
   const config = parseConfig(await Deno.readTextFile(join(path, CONFIG)), path);
-  if (Object.values(config.policies).some((policy) => policy.discord)) await materializeDiscordPackage();
-  for (const [name, policy] of Object.entries(config.policies)) {
-    await Effect.runPromise(checkAgent(policy));
-    console.log(`${name}: ${policy.sourceDir}#${policy.entryModule}`);
+  if (Object.values(config.agents).some((agent) => agent.discord)) await materializeDiscordPackage();
+  for (const [name, agent] of Object.entries(config.agents)) {
+    await Effect.runPromise(checkAgent(agent));
+    console.log(`${name}: ${agent.program.sourceDir}#${agent.program.entryModule}`);
   }
 }
 
 async function run(path: string): Promise<void> {
   const config = await settings(path);
-  if (Object.values(config.policies).some((policy) => policy.discord)) await materializeDiscordPackage();
-  for (const policy of Object.values(config.policies)) await Effect.runPromise(checkAgent(policy));
-  await registerCommand(config.token, config.identity.application, config.policies);
+  if (Object.values(config.agents).some((agent) => agent.discord)) await materializeDiscordPackage();
+  for (const agent of Object.values(config.agents)) await Effect.runPromise(checkAgent(agent));
+  await registerCommand(config.token, config.identity.application, config.agents);
   const controller = new AbortController();
   const stop = () => controller.abort(new Error("Agent Connector interrupted"));
   const signals: Deno.Signal[] = Deno.build.os === "windows" ? ["SIGINT"] : ["SIGINT", "SIGTERM"];

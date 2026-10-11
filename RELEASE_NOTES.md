@@ -1,19 +1,29 @@
-# Agent Connector — configuration 3
+# Agent Connector 0.2.0
 
-Connector uses the current local Portable Agents Program/Import SDK and Effect/platform-node 4.0.2. It packages a native Janet Discord service and does not embed an agent runtime.
+## Configuration 4
 
-## Policies and grants
+Named `agents` contain PA Program/Import descriptors, private application configuration and Connector settings.
+`policies` contains only member/channel/guild routing assignments. REPL and Git are inline Imports, not routing targets
+or slash commands. Earlier configuration shapes are rejected without a compatibility layer.
 
-Policies require explicit PA limits, member/delegation lists and optional Spawn permission. Command arguments can expand authenticated request context for per-principal filesystem scopes; imported commands use their target policy's directory and name. No shell interpolation or generated launcher selection is involved.
+Imports declare explicit members and narrower delegation. `program: self` inherits the root program and exact effective
+configuration, including caller overrides and model gateway grants. Connector resolves the reference before passing
+ordinary descriptors to PA.
 
-Only whitelisted schema paths become Discord parameters. Zinc's configuration schema/defaults live in `zinc.md`. Input/configuration templates expand authorized identity and private service values; caller overrides do not expand as credential templates.
+Programs publish complete configuration/input schemas through `describe`. Only whitelisted paths become Discord
+parameters. A dictionary schema field marked `grants: true` receives a manifest derived from actual Import members.
+Caller overrides do not expand as credential templates. Application configuration is validated by its program, not a
+duplicate Connector schema.
 
-Bot and provider credentials stay in Connector-owned storage and scoped services. Grants have independently bounded lifetimes covering accepted work, not merely an observing Effect Scope. Shutdown and expiry can still leave effects uncertain.
+## Authority and delivery
 
-## Zinc integration
+Bot/provider credentials remain in Connector-owned storage and scoped services. Grants have bounded lifetimes
+independent of observation. Command arguments expand authenticated context without a shell. Keep privileged
+implementations outside writable worlds.
 
-Worlds are separately provisioned resident evaluators. Connector routes requests through an explicitly granted relay; it does not start a REPL, persist its heap, commit world files or activate revisions. Keep private controllers and service implementations outside writable worlds.
+Zinc provides separately supervised resident evaluators and fresh effect relays. Connector does not start a REPL or
+persist its heap. Committed events and immutable results drive rendering; paginated replay advances Connector-owned
+cursors. Delivery receipts reuse known effects and refuse blind retries of unknown outcomes.
 
-Committed events and immutable terminal results drive Discord rendering. Replay pages the complete event stream and advances Connector's own cursors. Connector has no response-summary stage. Delivery receipts reuse known effects and do not blindly repeat unknown remote outcomes.
-
-Configuration version 2 and earlier PA protocols are unsupported. Preserve credentials and routes when replacing configuration, and use `agc check DIRECTORY` before `agc run DIRECTORY`. Private incident records may contain sensitive tool and conversation data.
+PA protocol 6, Effect/platform-node 4.0.2 and the native Janet Discord service are unchanged. Use `agc check DIRECTORY`
+before `agc run DIRECTORY`. Private incident records can contain sensitive tool and conversation data.

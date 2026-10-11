@@ -143,7 +143,7 @@ export function runConnector(options: { token: string; config: ConnectorConfig }
       ),
       (rpc) => Effect.promise(() => rpc.close()),
     );
-    const key = Object.values(config.policies).some((policy) => policy.modelAccess.size)
+    const key = Object.values(config.agents).some((agent) => agent.modelAccess.size)
       ? yield* attempt(loadOpenRouterKey)
       : undefined;
     const models = key
@@ -171,7 +171,7 @@ export function runConnector(options: { token: string; config: ConnectorConfig }
       for (const admission of store.open()) {
         if (
           store.last(admission.id, "abort_requested") &&
-          (!config.policies[admission.context.policy]?.durable || !store.last(admission.id, "started"))
+          (!config.agents[admission.context.policy]?.durable || !store.last(admission.id, "started"))
         ) {
           store.event(admission.id, "cancelled");
           continue;
@@ -294,7 +294,7 @@ export function runConnector(options: { token: string; config: ConnectorConfig }
           if (!request) throw new Error("Request is not in your queue.");
           store.event(id, "abort_requested", { member: source.user.id });
           await Effect.runPromise(FiberMap.remove(fibers, id));
-          if (config.policies[request.context.policy].durable && store.last(id, "started")) {
+          if (config.agents[request.context.policy].durable && store.last(id, "started")) {
             const prepared = store.last<Prepared>(id, "prepared")!;
             const work: Work = {
               ...prepared,
@@ -333,7 +333,7 @@ export function runConnector(options: { token: string; config: ConnectorConfig }
         }
         return;
       }
-      const policy = config.policies[request.policy];
+      const policy = config.agents[request.policy];
       const image = command ? source.options.getAttachment("image") : undefined;
       const attachments = command
         ? image ? [image] : []
@@ -342,7 +342,7 @@ export function runConnector(options: { token: string; config: ConnectorConfig }
         : [];
       if (command && (image && !policy.images || !request.input && !image)) {
         void source.reply({
-          content: image ? "This policy does not accept images." : "Prompt cannot be empty.",
+          content: image ? "This agent does not accept images." : "Prompt cannot be empty.",
           ephemeral: true,
         }).catch(console.error);
         return;
@@ -415,24 +415,30 @@ export function runConnector(options: { token: string; config: ConnectorConfig }
       const generation = connection;
       let complete = false;
       try {
-        const channels = full ? new Set([...store.channels(), ...Object.keys(config.channels)]) : new Set(blocked);
+        const channels = full
+          ? new Set([...store.channels(), ...Object.keys(config.policies.channels)])
+          : new Set(blocked);
         if (full) {
           for (const guild of client.guilds.cache.values()) {
             if (
-              !config.guilds[guild.id] && !Object.keys(config.members).length && !Object.keys(config.channels).length
+              !config.policies.guilds[guild.id] && !Object.keys(config.policies.members).length &&
+              !Object.keys(config.policies.channels).length
             ) {
               continue;
             }
-            const wide = !!config.guilds[guild.id] || Object.keys(config.members).length > 0;
+            const wide = !!config.policies.guilds[guild.id] || Object.keys(config.policies.members).length > 0;
             const available = await guild.channels.fetch();
             const activeThreads = await guild.channels.fetchActiveThreads();
             for (const thread of activeThreads.threads.values()) {
-              if (wide || config.channels[thread.id] || thread.parentId && config.channels[thread.parentId]) {
+              if (
+                wide || config.policies.channels[thread.id] ||
+                thread.parentId && config.policies.channels[thread.parentId]
+              ) {
                 channels.add(thread.id);
               }
             }
             for (const channel of available.values()) {
-              if (!channel || !wide && !config.channels[channel.id]) continue;
+              if (!channel || !wide && !config.policies.channels[channel.id]) continue;
               if (!channel.permissionsFor(client.user!)?.has(["ViewChannel", "ReadMessageHistory"])) continue;
               if (channel.isTextBased()) channels.add(channel.id);
               if ("threads" in channel) {
@@ -581,7 +587,7 @@ async function prepareRequest(
   signal: AbortSignal,
 ): Promise<Work> {
   signal.throwIfAborted();
-  const policy = config.policies[admission.context.policy];
+  const policy = config.agents[admission.context.policy];
   if (
     !policy ||
     selectPolicy(
@@ -704,7 +710,7 @@ async function autocomplete(
     await interaction.respond([]);
     return;
   }
-  const policy = config.policies[selected.policy];
+  const policy = config.agents[selected.policy];
   const field = policy.parameters.find((item) => item.name === focused.name);
   if (!field?.autocomplete) throw new Error("autocomplete option is not enabled");
   if (policy.modelAccess.size && !models) throw new Error("model proxy is unavailable");
@@ -771,25 +777,19 @@ function task(
         )
       );
     }
-    const policy = config.policies[work.context.policy];
+    const policy = config.agents[work.context.policy];
     const discord = policy.discord ? rpc.grant(work.grant, work.id) : undefined;
-    const modelGateways: Record<string, { origin: string; token: string }> = Object.create(null);
-    for (const name of new Set([work.context.policy, ...Object.values(policy.imports).map((item) => item.policy)])) {
-      const access = config.policies[name].modelAccess;
-      if (!access.size) continue;
-      if (!models) return yield* Effect.fail(new Error("model proxy is unavailable"));
-      const grant = models.grant(access, config.limits.grantLifetimeMs);
-      modelGateways[name] = grant.config;
-    }
+    if (policy.modelAccess.size && !models) return yield* Effect.fail(new Error("model proxy is unavailable"));
+    const gateway = policy.modelAccess.size
+      ? models!.grant(policy.modelAccess, config.limits.grantLifetimeMs)
+      : undefined;
     const agent = {
-      policy,
-      policies: config.policies,
+      agent: policy,
       context: work.context,
       input: work.input,
       override: work.override,
       discord,
-      modelGateways,
-      profile: config.profiling,
+      modelGateway: gateway?.config,
     };
     if (work.member === "abort") {
       yield* Stream.runForEach(runAgent({ ...agent, member: work.member }), () => Effect.void);

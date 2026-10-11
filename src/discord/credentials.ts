@@ -1,6 +1,6 @@
 import { AsyncEntry } from "@napi-rs/keyring";
 import { OAuth2Scopes, PermissionFlagsBits, REST } from "discord.js";
-import type { Policy } from "../config.ts";
+import type { Agent } from "../config.ts";
 
 const SERVICE = "io.darkhorseprojects.agent-connector";
 const PERMISSIONS = (
@@ -92,14 +92,14 @@ export async function validateToken(token: string) {
 export async function registerCommand(
   token: string,
   application: string,
-  policies: Readonly<Record<string, Policy>>,
+  agents: Readonly<Record<string, Agent>>,
 ): Promise<void> {
   const rest = new REST({ version: "10" }).setToken(token);
   const route = `/applications/${application}/commands` as const;
   const command = {
     name: "agent",
-    description: "Run the configured agent policy",
-    options: Object.entries(policies).map(([name, policy]) => ({
+    description: "Run a configured agent",
+    options: Object.entries(agents).filter(([, agent]) => agent.input).map(([name, policy]) => ({
       type: 1,
       name,
       description: `Run ${name}`,
@@ -128,7 +128,7 @@ export async function registerCommand(
         {
           type: 1,
           name: "add",
-          description: "Queue a request using policy defaults",
+          description: "Queue a request using agent defaults",
           options: [
             { type: 3, name: "prompt", description: "Prompt for the agent", required: false, max_length: 6000 },
             { type: 11, name: "image", description: "Image for the agent", required: false },
