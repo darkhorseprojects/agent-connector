@@ -1,97 +1,33 @@
 # Discord
 
-```lua
-local encode = require("lunajson.encoder")()
-local decode = require("lunajson.decoder")()
-local pa = require("pa")
+`discord` is an authenticated, scoped Import. Send a JSON request to its `call` member; responses are JSON bytes.
+`document` describes the request types. Message IDs are strings. Files contain canonical Base64 bytes.
 
-local alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-local function base64(bytes)
-    local output = {}
-    for offset = 1, #bytes, 3 do
-        local first, second, third = bytes:byte(offset, offset + 2)
-        local value = first * 65536 + (second or 0) * 256 + (third or 0)
-        output[#output + 1] = alphabet:sub((value >> 18 & 63) + 1, (value >> 18 & 63) + 1)
-        output[#output + 1] = alphabet:sub((value >> 12 & 63) + 1, (value >> 12 & 63) + 1)
-        output[#output + 1] = second and alphabet:sub((value >> 6 & 63) + 1, (value >> 6 & 63) + 1) or "="
-        output[#output + 1] = third and alphabet:sub((value & 63) + 1, (value & 63) + 1) or "="
-    end
-    return table.concat(output)
-end
+```janet
+(assert (dyn :library) "supply the installed Janet library dependency")
+(module/add-syspath (dyn :library))
+(import spork/json :as json)
+(import jurl :as http)
 
-local function request(value, config)
-    assert(type(config) == "string", "invalid Discord config")
-    local separator = assert(config:find("\0", 1, true), "invalid Discord config")
-    local origin, token = config:sub(1, separator - 1), config:sub(separator + 1)
-    assert(origin ~= "" and token ~= "" and not token:find("\0", 1, true), "invalid Discord config")
-    local status, body = pa.http(origin, "POST", "/v1/request", encode(value), {
-        authorization = "Bearer " .. token,
-        ["content-type"] = "application/json",
-        accept = "application/json",
-    })
-    assert(status >= 200 and status < 300, body)
-    return decode(body)
-end
+(defn document [bytes opaque]
+  (assert (= "" bytes) "document takes empty input")
+  `JSON requests: {"type":"context"}; {"type":"listMessages","limit":20,"before":"id"}; {"type":"getMessage","message":"id"}; {"type":"createMessage","content":"text","files":[{"name":"file","data":"BASE64","contentType":"text/plain"}]}; {"type":"editMessage","message":"id","content":"text"}; {"type":"deleteMessage","message":"id"}; {"type":"addReaction","message":"id","emoji":"emoji"}; {"type":"removeReaction","message":"id","emoji":"emoji"}. Listing defaults to 20, maximum 50, with 300-character previews. Get the original with getMessage. Only messages created under this request grant may be edited/deleted. The channel and caller are supplied by Connector, not by the request.`)
 
-local entry = {}
-
-function entry.document()
-    return [[local discord = require("discord")
-discord.context() -> {policy,memberId,channelId,messageId?,messageChannelId?,parentChannelId?,guildId?}
-discord.list_messages(limit?,before?) -> {id,author={id,username},content,truncated}[]; default 20, maximum 50; content at most 300 characters
-discord.get_message(message_id) -> message
-discord.create_message(content?,filename?,bytes?,content_type?) -> message_id
-discord.edit_message(message_id,content) -> true
-discord.delete_message(message_id) -> true
-discord.add_reaction(message_id,emoji) -> true
-discord.remove_reaction(message_id,emoji) -> true
-Messages and context are Lua tables; IDs and emoji are strings. An attachment uses one filename and raw byte string.
-Use get_message(id) to read a full message. Reactions accept an explicit message ID in the granted channel (or the triggering message in its original channel).
-Editing and deleting remain limited to messages created by this invocation.]]
-end
-
-function entry.context(config)
-    return request({ type = "context" }, config)
-end
-
-function entry.list_messages(config, limit, before)
-    return request({ type = "listMessages", limit = limit, before = before }, config)
-end
-
-function entry.get_message(config, message)
-    return request({ type = "getMessage", message = message }, config)
-end
-
-function entry.create_message(config, content, filename, bytes, content_type)
-    local value = { type = "createMessage", content = content }
-    if filename ~= nil or bytes ~= nil or content_type ~= nil then
-        assert(type(filename) == "string" and type(bytes) == "string", "invalid attachment")
-        value.files = { { name = filename, data = base64(bytes), contentType = content_type } }
-    end
-    return request(value, config).id
-end
-
-function entry.edit_message(config, message, content)
-    return request({ type = "editMessage", message = message, content = content }, config)
-end
-
-function entry.delete_message(config, message)
-    return request({ type = "deleteMessage", message = message }, config)
-end
-
-function entry.add_reaction(config, message, emoji)
-    return request({ type = "addReaction", message = message, emoji = emoji }, config)
-end
-
-function entry.remove_reaction(config, message, emoji)
-    return request({ type = "removeReaction", message = message, emoji = emoji }, config)
-end
-
-return setmetatable(entry, {
-    __tostring = entry.document,
-    __call = function()
-        error("use Discord module members", 0)
-    end,
-    __metatable = false,
-})
+(defn call [bytes opaque]
+  (def config (json/decode opaque true true))
+  (assert (<= (length bytes) (config :maximumBytes)) "Discord request byte ceiling")
+  (def value (json/decode bytes true true))
+  (assert (dictionary? value) "Discord request must be an object")
+  (def output @"")
+  (def response (http/request
+    {:url (string (config :origin) "/v1/request") :method :post :body bytes
+     :headers {:authorization (string "Bearer " (config :token)) :content-type "application/json"}
+     :options {:protocols "http,https" :followlocation false :timeout-ms (config :timeoutMs)}
+     :stream (fn [chunk]
+       (assert (<= (+ (length output) (length chunk)) (config :maximumBytes)) "Discord response byte ceiling")
+       (buffer/push-string output chunk))}))
+  (assert (= :ok (response :error)) "Discord transfer failed; the operation may have happened")
+  (assert (= 200 (response :status)) (string output))
+  (json/decode output)
+  (string output))
 ```

@@ -1,7 +1,7 @@
 import { ByteSliceStream } from "@std/streams/byte-slice-stream";
 
 const MAXIMUM_BYTES = 8 * 1024 * 1024;
-type Grant = { models: Map<string, number | null>; controller: AbortController };
+type Grant = { models: Map<string, number | null>; controller: AbortController; timer?: ReturnType<typeof setTimeout> };
 
 export class ModelProxy {
   readonly #grants = new Map<string, Grant>();
@@ -16,16 +16,24 @@ export class ModelProxy {
     this.#origin = `http://127.0.0.1:${(this.#server.addr as Deno.NetAddr).port}`;
   }
 
-  grant(models: ReadonlySet<string>): { config: { origin: string; token: string }; revoke: () => void } {
+  grant(
+    models: ReadonlySet<string>,
+    lifetimeMs: number,
+  ): { config: { origin: string; token: string }; revoke: () => void } {
     const token = crypto.getRandomValues(new Uint8Array(32)).toHex();
     const grant: Grant = {
       models: new Map([...models].map((model) => [model, null])),
       controller: new AbortController(),
     };
     this.#grants.set(token, grant);
+    grant.timer = setTimeout(() => {
+      this.#grants.delete(token);
+      grant.controller.abort();
+    }, lifetimeMs);
     return {
       config: { origin: this.#origin, token },
       revoke: () => {
+        clearTimeout(grant.timer);
         this.#grants.delete(token);
         grant.controller.abort();
       },
@@ -34,6 +42,7 @@ export class ModelProxy {
 
   async close(): Promise<void> {
     for (const grant of this.#grants.values()) {
+      clearTimeout(grant.timer);
       grant.controller.abort();
     }
     this.#grants.clear();

@@ -12,7 +12,7 @@ type RestFile = Readonly<{ data: Uint8Array; name: string; contentType?: string 
 type RestOptions = Readonly<{ body?: unknown; query?: URLSearchParams; files?: readonly RestFile[] }>;
 type Method = "get" | "post" | "put" | "patch" | "delete";
 export type DiscordRest = Readonly<Record<Method, (route: string, options?: RestOptions) => Promise<unknown>>>;
-type Grant = { context: DiscordContext; owned: Set<string>; request: string };
+type Grant = { context: DiscordContext; owned: Set<string>; request: string; timer?: ReturnType<typeof setTimeout> };
 class RequestError extends Error {}
 
 const Id = Schema.String.check(Schema.isPattern(/^\d{17,20}$/));
@@ -43,7 +43,12 @@ export class DiscordRpcServer {
   readonly #server: Deno.HttpServer;
   readonly #url: string;
 
-  constructor(readonly rest: DiscordRest, readonly maximumBytes: number, readonly store: Store) {
+  constructor(
+    readonly rest: DiscordRest,
+    readonly maximumBytes: number,
+    readonly store: Store,
+    readonly lifetimeMs: number,
+  ) {
     if (!Number.isSafeInteger(maximumBytes) || maximumBytes <= 0) throw new RangeError("RPC limit must be positive");
     this.#server = Deno.serve(
       { hostname: "127.0.0.1", port: 0, onListen: () => {} },
@@ -60,15 +65,23 @@ export class DiscordRpcServer {
       request,
     };
     this.#grants.set(token, grant);
+    grant.timer = setTimeout(() => this.#grants.delete(token), this.lifetimeMs);
     return Object.freeze({
-      config: `${this.#url}\0${token}`,
+      config: JSON.stringify({
+        origin: this.#url,
+        token,
+        maximumBytes: this.maximumBytes,
+        timeoutMs: Math.min(this.lifetimeMs, 600000),
+      }),
       revoke: () => {
+        clearTimeout(grant.timer);
         this.#grants.delete(token);
       },
     });
   }
 
   async close(): Promise<void> {
+    for (const grant of this.#grants.values()) clearTimeout(grant.timer);
     this.#grants.clear();
     await this.#server.shutdown();
   }

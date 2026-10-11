@@ -6,7 +6,7 @@ Their own license terms apply.
 ## Portable Agents SDK
 
 - Package: `@darkhorseprojects/portable-agents`
-- Version: 0.2.0
+- Source: sibling checkout selected at build time (package version 0.2.0)
 - License: AGPL-3.0-only
 - Source: https://github.com/darkhorseprojects/portable-agents
 
@@ -54,14 +54,6 @@ Their exact versions and integrity hashes are recorded in `deno.lock`.
 - Packages: `effect`, `@effect/platform-node`, and `@effect/platform-node-shared`
 - License: MIT
 - Source: https://github.com/Effect-TS/effect
-
-## lunajson
-
-- Bundled components: `lunajson/encoder.lua`, `lunajson/decoder.lua`
-- Version: 1.2.3
-- Copyright (C) Shunsuke Shimizu and contributors
-- License: MIT
-- Source: https://github.com/grafi-tt/lunajson/tree/1.2.3
 
 ## keyring
 

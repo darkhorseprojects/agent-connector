@@ -6,7 +6,6 @@ export type RequestProfile = Readonly<{
   totalMs: number;
   stageTimings: readonly {
     stage: string;
-    childUs: number;
     receivedMs: number;
   }[];
   droppedStages: number;

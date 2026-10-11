@@ -82,7 +82,7 @@ type Work = Prepared & {
   stage: string;
   branch?: number;
   run?: number;
-  member?: "resume" | "abort" | "summarize";
+  member?: "resume" | "abort";
 };
 
 async function reportIncident(
@@ -133,7 +133,14 @@ export function runConnector(options: { token: string; config: ConnectorConfig }
       (client) => Effect.sync(() => client.destroy()),
     );
     const rpc = yield* Effect.acquireRelease(
-      Effect.sync(() => new DiscordRpcServer(client.rest as unknown as DiscordRest, config.limits.rpcBytes, store)),
+      Effect.sync(() =>
+        new DiscordRpcServer(
+          client.rest as unknown as DiscordRest,
+          config.limits.rpcBytes,
+          store,
+          config.limits.grantLifetimeMs,
+        )
+      ),
       (rpc) => Effect.promise(() => rpc.close()),
     );
     const key = Object.values(config.policies).some((policy) => policy.modelAccess.size)
@@ -231,21 +238,6 @@ export function runConnector(options: { token: string; config: ConnectorConfig }
                   store.event(admission.id, "cancelled");
                   return;
                 }
-                if (
-                  !work || !config.policies[work.context.policy].durable || JSON.parse(work.input).persist === false
-                ) return;
-                const summary = { ...work, input: "", member: "summarize" as const };
-                submit(
-                  `summary:${work.context.policy}:${work.context.member}:${work.context.channel}`,
-                  semaphore.withPermits(1)(task(summary, config, rpc, models, log, store)).pipe(
-                    Effect.scoped,
-                    Effect.catchCause((cause) =>
-                      Effect.sync(() =>
-                        store.event(admission.id, "summary_failure", { message: String(Cause.squash(cause)) })
-                      )
-                    ),
-                  ),
-                );
               }),
           }),
           Effect.ensuring(Effect.sync(() => {
@@ -716,7 +708,7 @@ async function autocomplete(
   const field = policy.parameters.find((item) => item.name === focused.name);
   if (!field?.autocomplete) throw new Error("autocomplete option is not enabled");
   if (policy.modelAccess.size && !models) throw new Error("model proxy is unavailable");
-  const grant = policy.modelAccess.size ? models!.grant(policy.modelAccess) : undefined;
+  const grant = policy.modelAccess.size ? models!.grant(policy.modelAccess, config.limits.grantLifetimeMs) : undefined;
   try {
     const context: InvocationContext = {
       application: config.identity.application,
@@ -780,21 +772,13 @@ function task(
       );
     }
     const policy = config.policies[work.context.policy];
-    const discord = policy.discord
-      ? yield* Effect.acquireRelease(
-        Effect.sync(() => rpc.grant(work.grant, work.id)),
-        (grant) => Effect.sync(() => grant.revoke()),
-      )
-      : undefined;
+    const discord = policy.discord ? rpc.grant(work.grant, work.id) : undefined;
     const modelGateways: Record<string, { origin: string; token: string }> = Object.create(null);
     for (const name of new Set([work.context.policy, ...Object.values(policy.imports).map((item) => item.policy)])) {
       const access = config.policies[name].modelAccess;
       if (!access.size) continue;
       if (!models) return yield* Effect.fail(new Error("model proxy is unavailable"));
-      const grant = yield* Effect.acquireRelease(
-        Effect.sync(() => models.grant(access)),
-        (grant) => Effect.sync(() => grant.revoke()),
-      );
+      const grant = models.grant(access, config.limits.grantLifetimeMs);
       modelGateways[name] = grant.config;
     }
     const agent = {
@@ -807,9 +791,8 @@ function task(
       modelGateways,
       profile: config.profiling,
     };
-    if (work.member === "abort" || work.member === "summarize") {
+    if (work.member === "abort") {
       yield* Stream.runForEach(runAgent({ ...agent, member: work.member }), () => Effect.void);
-      if (work.member === "summarize") store.event(work.id, "summarized");
       return;
     }
     const destination = work.target;
@@ -856,62 +839,28 @@ function task(
     let deliveryError: unknown;
     let terminal: string | undefined;
     if (work.member === "resume" && work.run && work.branch) {
-      yield* Stream.runForEach(
-        runAgent({ ...agent, member: "events", input: JSON.stringify({ run: work.run, after: 0 }) }),
-        (event) => {
-          if (event.type !== "result") return Effect.void;
-          return attempt(async () => {
-            const events = JSON.parse(decoder.decode(event.output)) as {
-              id: number;
-              branch?: number;
-              call?: number;
-              kind: string;
-              text: string;
-              created_at: string;
-              data: { message?: { tool_calls?: unknown[] }; reasoning_display?: string; ok?: boolean };
-            }[];
-            await renderer.event(
-              JSON.stringify({ type: "start", run: work.run, branch: work.branch, root: true, persist: true }),
-            );
-            for (const record of events) {
-              if (record.branch !== work.branch) continue;
-              const committed = { branch: work.branch, event: record.id, created_at: record.created_at };
-              if (record.kind === "response" || record.kind === "completed") {
-                await renderer.event(
-                  JSON.stringify({
-                    type: "turn",
-                    final: !record.data.message?.tool_calls?.length,
-                    text: record.text,
-                    reasoning: record.data.reasoning_display,
-                    ...committed,
-                  }),
-                );
-              }
-              if (record.kind === "call") {
-                await renderer.event(
-                  JSON.stringify({ type: "tool", call: record.id, code: record.text, ...committed }),
-                );
-              }
-              if (record.kind === "result") {
-                await renderer.event(
-                  JSON.stringify({
-                    type: "tool_result",
-                    call: record.call,
-                    text: record.text,
-                    ok: record.data.ok,
-                    ...committed,
-                  }),
-                );
-              }
-              if (record.kind === "ambiguity") {
-                await renderer.event(
-                  JSON.stringify({ type: "ambiguity", call: record.call, text: record.text, ...committed }),
-                );
-              }
-            }
-          });
-        },
-      );
+      let after = 0;
+      let more = true;
+      while (more) {
+        yield* Stream.runForEach(
+          runAgent({ ...agent, member: "events", input: JSON.stringify({ run: work.run, after }) }),
+          (event) =>
+            event.type !== "result" ? Effect.void : attempt(async () => {
+              const page = JSON.parse(decoder.decode(event.output)) as {
+                events: unknown[];
+                after: number;
+                more: boolean;
+              };
+              if (
+                !Array.isArray(page.events) || !Number.isSafeInteger(page.after) || page.after < after ||
+                typeof page.more !== "boolean" || page.more && page.after === after
+              ) throw new Error("invalid committed event page");
+              for (const record of page.events) await renderer.event(JSON.stringify(record));
+              after = page.after;
+              more = page.more;
+            }),
+        );
+      }
     }
     store.event(work.id, "started");
     yield* Effect.promise(() => log.record(work.id, "request.started"));
@@ -927,19 +876,16 @@ function task(
             work.stage = event.stage.slice(0, event.stage.lastIndexOf("."));
           }
           if (config.profiling) {
-            if (event.atUs === undefined) {
-              return Effect.fail(new Error("profile timestamp is unavailable"));
-            }
             if (stageTimings.length < 256) {
               stageTimings.push({
                 stage: event.stage,
-                childUs: event.atUs,
                 receivedMs: performance.now() - work.receivedAt,
               });
             } else profile.droppedStages++;
           }
           return Effect.void;
         }
+        if (event.type === "traceback") return Effect.fail(new Error(event.message));
         let text: string;
         if (event.type === "append") text = decoder.decode(event.output, { stream: true });
         else {

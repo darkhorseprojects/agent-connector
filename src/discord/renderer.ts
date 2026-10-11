@@ -4,26 +4,24 @@ import { splitDiscordMessages } from "./format.ts";
 const options = (content: string) => ({ content, allowedMentions: { parse: [] as never[] } });
 export type RenderTarget = Readonly<{ send(message: ReturnType<typeof options>, event?: number): Promise<unknown> }>;
 const Id = Schema.Number.check(Schema.isInt(), Schema.isBetween({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }));
-const Branch = Schema.Number.check(
-  Schema.isInt(),
-  Schema.isBetween({ minimum: -Number.MAX_SAFE_INTEGER, maximum: Number.MAX_SAFE_INTEGER }),
-);
+const Branch = Id;
 const Coordinate = Schema.Number.check(
   Schema.isInt(),
   Schema.isBetween({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER }),
 );
-const committed = { event: Schema.optional(Id), created_at: Schema.optional(Schema.String) };
+const committed = { sequence: Id, event: Id, run: Id, created_at: Schema.String };
 export const decodeEvent = Schema.decodeUnknownSync(
   Schema.Union([
     Schema.Struct({
       type: Schema.Literal("start"),
+      ...committed,
       branch: Branch,
-      run: Id,
       root: Schema.Boolean,
       persist: Schema.Boolean,
     }),
     Schema.Struct({
       type: Schema.Literal("delta"),
+      ...committed,
       branch: Branch,
       channel: Schema.Literals(["content", "reasoning"]),
       text: Schema.String,
@@ -33,7 +31,7 @@ export const decodeEvent = Schema.decodeUnknownSync(
       branch: Branch,
       final: Schema.Boolean,
       text: Schema.String,
-      reasoning: Schema.optional(Schema.String),
+      reasoning: Schema.optional(Schema.NullOr(Schema.String)),
       ...committed,
     }),
     Schema.Struct({ type: Schema.Literal("tool"), branch: Branch, call: Id, code: Schema.String, ...committed }),
@@ -46,6 +44,7 @@ export const decodeEvent = Schema.decodeUnknownSync(
       ...committed,
     }),
     Schema.Struct({ type: Schema.Literal("ambiguity"), branch: Branch, call: Id, text: Schema.String, ...committed }),
+    Schema.Struct({ type: Schema.Literal("error"), branch: Branch, text: Schema.String, ...committed }),
   ]),
   { onExcessProperty: "error" },
 );
@@ -60,6 +59,9 @@ const decodeResult = Schema.decodeUnknownSync(
     memory_range: Schema.Struct({ start: Coordinate, end: Coordinate }),
     created_at: Schema.optional(Schema.String),
     tool_usage: Coordinate,
+    revision: Schema.String,
+    context_unit: Schema.Literal("utf8-quarter-byte"),
+    usage: Schema.Struct({ reported_total: Coordinate, budget_accounted: Coordinate, unreported: Coordinate }),
   }),
   { onExcessProperty: "error" },
 );
@@ -104,13 +106,13 @@ export class DiscordRenderer {
     }
     if (event.type === "tool" || event.type === "tool_result") {
       const text = event.type === "tool" ? event.code : event.text;
-      const language = event.type === "tool" ? "lua" : "text";
+      const language = event.type === "tool" ? "janet" : "text";
       let length = 3;
       for (const [ticks] of text.matchAll(/`+/g)) length = Math.max(length, ticks.length + 1);
       const fence = "`".repeat(length);
       await this.#send(`${fence}${language}\n${text}\n${fence}`, event.event);
     }
-    if (event.type === "ambiguity") await this.#send(event.text, event.event);
+    if (event.type === "ambiguity" || event.type === "error") await this.#send(event.text, event.event);
     if (event.event !== undefined) this.#events.add(event.event);
     return event;
   }

@@ -3,7 +3,6 @@ import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
 import { Schema } from "effect";
 
 const snowflake = /^\d{17,20}$/;
-const moduleName = /^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$/;
 const Text = Schema.String.check(Schema.isMinLength(1), Schema.isPattern(/^[^\0]+$/));
 const Positive = Schema.Number.check(
   Schema.isInt(),
@@ -16,13 +15,29 @@ const LimitSource = Schema.Struct({
   lifetime_ms: Schema.optional(Positive),
   rpc_bytes: Schema.optional(Positive),
   output_messages: Schema.optional(Positive),
+  grant_lifetime_ms: Positive.check(Schema.isLessThanOrEqualTo(2147483647)),
 });
-const ImportSource = Schema.Struct({ policy: Text, config: Schema.optional(ObjectSource) });
+const ImportSource = Schema.Struct({
+  policy: Text,
+  config: Schema.optional(ObjectSource),
+  members: Schema.Array(Text),
+  imports: Schema.optional(Schema.Array(Text)),
+  spawn: Schema.optional(Schema.Boolean),
+});
 const PolicySource = Schema.Struct({
   directory: Schema.optional(Text),
   source: Text,
   entry: Text,
-  limits: Schema.Struct({ memory_bytes: Positive, instructions: Schema.optional(Positive) }),
+  limits: Schema.Struct({
+    frameBytes: Positive,
+    depth: Positive,
+    inFlight: Positive,
+    handles: Positive,
+    admissionSeconds: Positive,
+  }),
+  command: Schema.optional(Schema.Array(Text)),
+  dependencies: Schema.optional(Schema.Record(Schema.String, Text)),
+  spawn: Schema.optional(Schema.Array(Text)),
   discord: Schema.optional(Schema.Boolean),
   images: Schema.optional(Schema.Boolean),
   imports: Schema.optional(Schema.Record(Schema.String, ImportSource)),
@@ -32,10 +47,10 @@ const PolicySource = Schema.Struct({
   config: Schema.optional(ObjectSource),
 });
 const Root = Schema.Struct({
-  version: Schema.Literal(2),
+  version: Schema.Literal(3),
   concurrency: Schema.optional(Positive),
   profiling: Schema.optional(Schema.Boolean),
-  limits: Schema.optional(LimitSource),
+  limits: LimitSource,
   policies: Schema.Record(Schema.String, Schema.Unknown),
   members: Schema.optional(Routes),
   channels: Schema.optional(Routes),
@@ -93,10 +108,13 @@ export function parseConfig(source: string, directory: string, allowEmpty = fals
       if (!Object.hasOwn(policies, imported.policy)) {
         throw new TypeError(`policy '${name}' imports unknown policy: ${imported.policy}`);
       }
-      const target = policies[imported.policy];
-      if (target === policy) throw new TypeError(`policy '${name}' cannot import itself`);
-      if (target.discord || Object.keys(target.imports).length) {
-        throw new TypeError(`policy '${name}' import '${importName}' is not a leaf policy`);
+      if (!imported.members.length || new Set(imported.members).size !== imported.members.length) {
+        throw new TypeError(`policy '${name}' import '${importName}' needs distinct members`);
+      }
+      for (const delegated of imported.imports) {
+        if (!Object.hasOwn(policy.imports, delegated) && !(policy.discord && delegated === "discord")) {
+          throw new TypeError(`policy '${name}' delegates an unknown Import: ${delegated}`);
+        }
       }
     }
     if (policy.discord && Object.hasOwn(policy.imports, "discord")) {
@@ -120,6 +138,7 @@ export function parseConfig(source: string, directory: string, allowEmpty = fals
       lifetimeMs: root.limits?.lifetime_ms ?? 600000,
       rpcBytes: root.limits?.rpc_bytes ?? 8388608,
       outputMessages: root.limits?.output_messages ?? 32,
+      grantLifetimeMs: root.limits!.grant_lifetime_ms,
     },
     policies,
     members: route(root.members ?? {}, "members"),
@@ -129,7 +148,7 @@ export function parseConfig(source: string, directory: string, allowEmpty = fals
 }
 
 export function emptyConfig(): string {
-  return stringifyYaml({ version: 2, policies: {} });
+  return stringifyYaml({ version: 3, limits: { grant_lifetime_ms: 86400000 }, policies: {} });
 }
 
 export function configureParameters(policy: Policy, source: unknown): void {
@@ -146,7 +165,7 @@ export function configureParameters(policy: Policy, source: unknown): void {
     }
     names.add(field.name);
     if (
-      !/^(config|input)\.[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/.test(field.path) ||
+      !/^(config|input)\.[A-Za-z_][A-Za-z0-9_-]*(\.[A-Za-z_][A-Za-z0-9_-]*)*$/.test(field.path) ||
       field.path.split(".").some((key) => ["__proto__", "prototype", "constructor"].includes(key)) ||
       paths.has(field.path)
     ) throw new TypeError(`invalid or duplicate parameter path: ${field.path}`);
@@ -252,6 +271,7 @@ export function invocationConfig(
     directory: policy.directory,
     "openrouter.url": gateway?.origin,
     "openrouter.token": gateway?.token,
+    "openrouter.identity": `${context.application}:${context.policy}`,
   };
   if (!gateway) {
     delete variables["openrouter.url"];
@@ -289,11 +309,26 @@ function parsePolicy(name: string, value: unknown, directory: string) {
     modelAccess.size !== (input.models ?? []).length ||
     [...modelAccess].some((id) => !/^openrouter:[A-Za-z0-9][A-Za-z0-9._~:/-]{0,199}$/.test(id))
   ) throw new TypeError(`policy '${name}' has invalid model access`);
-  if (!moduleName.test(input.entry) || input.entry === "pa") throw new TypeError(`policy '${name}' entry is invalid`);
+  relativePath(input.entry, `policy '${name}' entry`);
   const source = relativePath(input.source, `policy '${name}' source`);
-  const imports: Record<string, { policy: string; config: Record<string, unknown> }> = Object.create(null);
+  const imports: Record<
+    string,
+    {
+      policy: string;
+      config: Record<string, unknown>;
+      members: readonly string[];
+      imports: readonly string[];
+      spawn: boolean;
+    }
+  > = Object.create(null);
   for (const [importName, imported] of Object.entries(input.imports ?? {})) {
-    imports[importName] = { policy: imported.policy, config: decodeObject(imported.config ?? {}) };
+    imports[importName] = {
+      policy: imported.policy,
+      config: decodeObject(imported.config ?? {}),
+      members: imported.members,
+      imports: imported.imports ?? [],
+      spawn: imported.spawn ?? false,
+    };
   }
   const root = input.directory === undefined
     ? directory
@@ -309,8 +344,12 @@ function parsePolicy(name: string, value: unknown, directory: string) {
     directory: root,
     sourceDir: resolve(root, source),
     entryModule: input.entry,
-    memoryBytes: input.limits.memory_bytes,
-    instructions: input.limits.instructions === undefined ? undefined : BigInt(input.limits.instructions),
+    limits: input.limits,
+    command: input.command,
+    spawn: input.spawn,
+    dependencies: Object.fromEntries(
+      Object.entries(input.dependencies ?? {}).map(([name, path]) => [name, resolve(root, path)]),
+    ),
     discord: input.discord ?? false,
     images: input.images ?? false,
     modelAccess,

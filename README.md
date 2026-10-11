@@ -1,89 +1,82 @@
 # Agent Connector
 
-Agent Connector (`agc`) sends authorized Discord messages and `/agent` commands to
-[Portable Agents](https://github.com/darkhorseprojects/portable-agents) packages.
+Connector routes authenticated Discord requests to Portable Agents programs. It owns credentials, scoped HTTP grants,
+reply attachment, durable request/delivery records and Discord rendering. Zinc owns inference, worlds, execution and
+summarization.
 
-## Install
+## Install and build
 
-Install the standalone archive for your platform, or the published JSR CLI:
-
-```sh
-deno install --global --name agc \
-  --allow-env --allow-ffi --allow-net --allow-read --allow-run=agent --allow-write --allow-sys=uid,gid \
-  jsr:@darkhorseprojects/agent-connector@^0.2.0
-```
-
-Install a protocol-2 `agent`, its Lua 5.5 shared library, and your agent package separately. For Zinc installation and
-local model startup, see the [Zinc README](https://github.com/darkhorseprojects/zinc).
-
-## Connect a bot
-
-Create a bot in the Discord Developer Portal and enable its Message Content Intent. Invite it with the `bot` and
-`applications.commands` scopes. Grant permission to view/send messages; channel-routed requests also need permission to
-create public threads and send messages in threads.
-
-Edit your package directory's `ac.yaml`. For a shipped Zinc policy, replace the empty member route with your Discord
-user ID. Enable Discord Developer Mode to copy IDs.
-
-```yaml
-members:
-  "123456789012345678": zinc
-channels: {}
-guilds: {}
-```
-
-Then run:
+Use Deno, Janet 1.42+, Jpm and sibling checkouts of `agent-connector`, `portable-agents` and `zinc`. The Deno manifest
+intentionally uses the sibling PA SDK; it does not resolve an older published API.
 
 ```sh
-agc check /path/to/zinc
-agc connect /path/to/zinc
-agc run /path/to/zinc
-```
-
-`check` validates packages and option descriptions without starting the bot or requesting inference. `connect` stores
-the bot credential in your OS keyring and registers commands; skip it for an already connected directory. `run`
-refreshes commands and starts the bot.
-
-A member route works in DMs and requires a bot mention in servers. For example:
-
-```text
-@your-bot draw a heart
-/agent zinc prompt: draw a heart thinking: medium input_parent: 0 input_through: 0
-```
-
-Only options enabled by the policy appear in Discord. For policies, channel routes, imports, and hosted models, see
-[Configuration](https://github.com/darkhorseprojects/agent-connector/wiki/Configuration).
-
-## Output and failures
-
-Active requests use Discord's typing indicator. Zinc delivers completed turns with quoted reasoning, Lua tool calls, and
-text tool results. A newer request cancels work for the same policy/member/channel.
-
-Failures include an incident ID. Inspect it locally:
-
-```sh
-agc incident INCIDENT_ID
-```
-
-Private logs can contain agent and tool data. See
-[Security and operations](https://github.com/darkhorseprojects/agent-connector/wiki/Security-and-Operations) for
-credentials, limits, and log locations. Packages and native modules are trusted code; review their permissions before
-exposing a bot.
-
-## Build from source
-
-```sh
+cd ../portable-agents
+jpm install
+cd ../zinc
+jpm deps
+cd ../agent-connector
 deno task check
+deno task test
 deno task compile
 ```
 
-To build against a local PA SDK checkout:
+Compilation packages the native Janet Discord document. Install the current `agent` CLI on the runtime PATH. PA uses
+ordinary Janet subprocesses; Connector does not embed Lua or Janet.
 
-```sh
-deno task compile ../portable-agents/sdk/mod.ts
-```
+Place `ac.yaml` in the selected deployment directory. Run `dist/agc connect DIRECTORY` to register the bot and store its
+credential, `dist/agc check DIRECTORY` to validate policies, then `dist/agc run DIRECTORY`. OpenRouter credentials use
+`dist/agc login openrouter` and `dist/agc auth status`. Do not expose bot/provider tokens to generated code.
 
-The binary is `dist/agc`. See [Development](https://github.com/darkhorseprojects/agent-connector/wiki/Development) for
-local SDK typechecking.
+## Configuration version 3
 
-License: [AGPL-3.0-only](LICENSE).
+See Zinc's [`ac.yaml`](../zinc/ac.yaml) for a complete three-policy example. Policy directories and source paths
+describe deployed packages, not arbitrary caller-supplied paths.
+
+Every policy requires explicit PA `limits`: `frameBytes`, `depth`, `inFlight`, `handles`, and `admissionSeconds`.
+`dependencies` maps Janet library names to paths. `command` is the program's Janet launcher, including any OS
+confinement prefix; `spawn` independently grants an independent-controller launcher. Neither is inferred from generated
+requests.
+
+An import specifies the target policy, permitted `members`, optional explicit delegated import names, and a boolean
+spawn delegation. The controller retains the full supplied catalog while a child program sees only its authorized
+subset. Delegation cannot manufacture new authority. Auxiliary entries without `input` must name their actual file, for
+example `src/worker.janet`.
+
+Top-level bounds include `pending_requests`, `lifetime_ms`, `grant_lifetime_ms`, `rpc_bytes`, and `output_messages`. The
+grant lifetime must cover accepted independent work; it is bounded and expires by its own timer, not when an observing
+Effect Scope ends. Process shutdown or expiration can still revoke authority and leave an ambiguous operation.
+
+Policies with input templates publish slash commands. `${prompt}`, `${images}` and scoped Discord identity/directory
+placeholders are expanded by Connector. Only explicitly listed configurable paths are exposed as command parameters.
+Zinc reports the schema through `describe`; hyphenated configuration names are supported. Actor templates must isolate
+principals according to the deployment's intended sharing rules.
+
+Member, channel and guild maps select authorized policies. Configuration has no version-2 fallback. Requests, routes,
+reply parents, policy identity and frozen actor configuration are persisted independently of PA's ephemeral process
+handles.
+
+## Delivery and recovery
+
+The current PA SDK exports `Program`, explicit `Import`, `call` and `stream`; no Agent/make wrapper is used. Connector
+reads committed Zinc events and immutable terminal results. Reasoning visibility follows Zinc's event policy. Root start
+metadata distinguishes recursive branches; final turns and committed results do not duplicate answer content.
+
+Reconnect replay pages through the complete event stream and advances durable cursors. Connector does not ask Zinc to
+summarize a delivered response. It preserves the original parent/event attachment and leaves inclusive memory ranges to
+Zinc.
+
+Discord sends use a durable delivery ledger. Known delivered effects can be reused; an unknown remote outcome is not
+blindly repeated. HTTP authentication, granted channel/principal scope and owned-message checks apply to every Discord
+RPC. Model proxy grants similarly narrow authorized providers, model IDs and endpoints. Binding services to loopback is
+not a same-user confidentiality boundary; deploy OS confinement and narrow filesystem/network views.
+
+## Validation
+
+`deno task check` covers lint and types. `deno task test` exercises the actual PA SDK → Janet Discord → authenticated
+RPC path, owned-message rejection, Zinc event/result rendering, independent grant expiry and version-3 parameter
+registration. Tests create dedicated records under `dist/test-*`.
+
+`tools/profile_requests.ts REQUESTS.jsonl` reports persisted Connector latency observations. For isolated Zinc/PA/SQLite
+fixture benchmarks use Zinc's `tools/benchmark.py`; these are not live-provider throughput claims.
+
+Operational contracts: [wiki](https://github.com/darkhorseprojects/agent-connector/wiki).

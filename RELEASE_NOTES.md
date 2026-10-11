@@ -1,3 +1,13 @@
+# Unreleased — configuration 3
+
+- Current local PA Program/Import SDK and Effect/platform-node 4.0.2.
+- Native Janet Discord package; no bundled Lua JSON implementation.
+- Explicit boundary/member/delegation limits and independent bounded service-grant lifetimes.
+- Strict committed Zinc rendering, complete paginated replay and no Connector summary stage.
+- End-to-end authenticated RPC/rendering/expiry regression probes.
+
+The notes below are historical; their Lua/protocol requirements do not apply to this stack.
+
 # Agent Connector v0.2.0
 
 ## Requirements
