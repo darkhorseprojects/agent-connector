@@ -59,9 +59,8 @@ const decodeResult = Schema.decodeUnknownSync(
     memory_range: Schema.Struct({ start: Coordinate, end: Coordinate }),
     created_at: Schema.optional(Schema.String),
     tool_usage: Coordinate,
-    revision: Schema.String,
     context_unit: Schema.Literal("utf8-quarter-byte"),
-    usage: Schema.Struct({ reported_total: Coordinate, budget_accounted: Coordinate, unreported: Coordinate }),
+    usage: Schema.Struct({ reported_total: Coordinate, unreported: Coordinate }),
   }),
   { onExcessProperty: "error" },
 );
