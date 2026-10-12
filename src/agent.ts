@@ -4,7 +4,14 @@ import * as NodePath from "@effect/platform-node/path";
 import { call, type Import, type Program, stream } from "@darkhorseprojects/portable-agents";
 import { dirname, isAbsolute, join } from "@std/path";
 import { Effect, Layer, Stream } from "effect";
-import { type Agent, configureParameters, expandTemplate, invocationConfig, type InvocationContext } from "./config.ts";
+import {
+  type Agent,
+  configureParameters,
+  expandTemplate,
+  invocationConfig,
+  type InvocationContext,
+  type Limits,
+} from "./config.ts";
 import type { DiscordGrant } from "./discord/rpc.ts";
 
 const encoder = new TextEncoder();
@@ -40,11 +47,17 @@ export async function materializeDiscordPackage(): Promise<void> {
   await Deno.writeFile(output, await Deno.readFile(new URL("../packages/discord/discord.md", import.meta.url)));
 }
 
-export function checkAgent(agent: Agent) {
+export function checkAgent(agent: Agent, limits: Limits) {
   return Effect.gen(function* () {
     if (agent.input) {
       const description = yield* call(
-        { program: agent.program, limits: agent.limits, cwd: agent.directory, member: "describe" },
+        {
+          program: agent.program,
+          limits: agent.limits,
+          cwd: agent.directory,
+          member: "describe",
+          forceKillAfter: limits.stopMs,
+        },
         encoder.encode(""),
         encoder.encode(JSON.stringify(agent.config)),
       );
@@ -66,13 +79,14 @@ export function checkAgent(agent: Agent) {
         catch: (error) => error instanceof Error ? error : new Error(String(error)),
       });
     }
-  }).pipe(Effect.provide(processLayer));
+  }).pipe(Effect.timeout(limits.lifetimeMs), Effect.provide(processLayer));
 }
 
 export function modelCatalog(
   agent: Agent,
   context: InvocationContext,
   role: string,
+  stopMs: number,
   gateway?: { origin: string; token: string },
 ) {
   return Effect.gen(function* () {
@@ -88,6 +102,7 @@ export function modelCatalog(
         limits: agent.limits,
         cwd: agent.directory,
         member: "models",
+        forceKillAfter: stopMs,
       },
       encoder.encode(JSON.stringify({ role })),
       invocationConfig(agent, context, {}, gateway),
@@ -109,6 +124,7 @@ export function runAgent(options: {
   discord?: DiscordGrant;
   modelGateway?: { origin: string; token: string };
   member?: string;
+  stopMs: number;
 }) {
   const agent = options.agent;
   const config = invocationConfig(agent, options.context, options.override, options.modelGateway);
@@ -142,6 +158,7 @@ export function runAgent(options: {
       cwd: agent.directory,
       member: options.member,
       spawn: agent.spawn,
+      forceKillAfter: options.stopMs,
     },
     encoder.encode(options.input),
     config,

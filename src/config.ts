@@ -49,6 +49,7 @@ const Root = Schema.Struct({
   limits: Schema.Struct({
     pending_requests: Schema.optional(Positive),
     lifetime_ms: Schema.optional(Positive),
+    stop_ms: Positive,
     rpc_bytes: Schema.optional(Positive),
     output_messages: Schema.optional(Positive),
     grant_lifetime_ms: Positive.check(Schema.isLessThanOrEqualTo(2147483647)),
@@ -149,6 +150,7 @@ export function parseConfig(source: string, directory: string, allowEmpty = fals
     limits: {
       pendingRequests: root.limits.pending_requests ?? 32,
       lifetimeMs: root.limits.lifetime_ms ?? 600000,
+      stopMs: root.limits.stop_ms,
       rpcBytes: root.limits.rpc_bytes ?? 8388608,
       outputMessages: root.limits.output_messages ?? 32,
       grantLifetimeMs: root.limits.grant_lifetime_ms,
@@ -159,7 +161,12 @@ export function parseConfig(source: string, directory: string, allowEmpty = fals
 }
 
 export function emptyConfig(): string {
-  return stringifyYaml({ version: 1, limits: { grant_lifetime_ms: 86400000 }, agents: {}, policies: {} });
+  return stringifyYaml({
+    version: 1,
+    limits: { grant_lifetime_ms: 86400000, stop_ms: 5000 },
+    agents: {},
+    policies: {},
+  });
 }
 
 export function configureParameters(agent: Agent, source: unknown): void {

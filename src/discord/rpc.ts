@@ -47,7 +47,6 @@ export class DiscordRpcServer {
     readonly rest: DiscordRest,
     readonly maximumBytes: number,
     readonly store: Store,
-    readonly lifetimeMs: number,
   ) {
     if (!Number.isSafeInteger(maximumBytes) || maximumBytes <= 0) throw new RangeError("RPC limit must be positive");
     this.#server = Deno.serve(
@@ -57,7 +56,7 @@ export class DiscordRpcServer {
     this.#url = `http://127.0.0.1:${(this.#server.addr as Deno.NetAddr).port}`;
   }
 
-  grant(context: DiscordContext, request: string): DiscordGrant {
+  grant(context: DiscordContext, request: string, lifetimeMs: number): DiscordGrant {
     const token = crypto.getRandomValues(new Uint8Array(32)).toHex();
     const grant: Grant = {
       context: Object.freeze({ ...context }),
@@ -65,13 +64,13 @@ export class DiscordRpcServer {
       request,
     };
     this.#grants.set(token, grant);
-    grant.timer = setTimeout(() => this.#grants.delete(token), this.lifetimeMs);
+    grant.timer = setTimeout(() => this.#grants.delete(token), lifetimeMs);
     return Object.freeze({
       config: JSON.stringify({
         origin: this.#url,
         token,
         maximumBytes: this.maximumBytes,
-        timeoutMs: Math.min(this.lifetimeMs, 600000),
+        timeoutMs: Math.min(lifetimeMs, 600000),
       }),
       revoke: () => {
         clearTimeout(grant.timer);

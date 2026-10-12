@@ -77,12 +77,13 @@ type Work = Prepared & {
   id: string;
   receivedAt: number;
   readyAt: number;
+  grantExpiresAt: number;
   target?: RenderTarget;
   typingChannel?: SendableChannels;
   stage: string;
   branch?: number;
   run?: number;
-  member?: "resume" | "abort";
+  member?: "abort";
 };
 
 async function reportIncident(
@@ -138,7 +139,6 @@ export function runConnector(options: { token: string; config: ConnectorConfig }
           client.rest as unknown as DiscordRest,
           config.limits.rpcBytes,
           store,
-          config.limits.grantLifetimeMs,
         )
       ),
       (rpc) => Effect.promise(() => rpc.close()),
@@ -198,6 +198,7 @@ export function runConnector(options: { token: string; config: ConnectorConfig }
                 receivedAt: performance.now(),
                 readyAt: performance.now(),
                 stage: "request.abort",
+                grantExpiresAt: Date.now() + config.limits.stopMs,
               });
             }
             return prepareRequest(admission, config, client, store, signal);
@@ -215,9 +216,15 @@ export function runConnector(options: { token: string; config: ConnectorConfig }
               if (Cause.hasInterruptsOnly(cause)) return Effect.void;
               const error = Cause.squash(cause);
               if (
-                error instanceof Error && "code" in error && error.code === "LuaFailure" && error.message === "RunBusy"
+                Cause.isTimeoutError(error) && config.agents[admission.context.policy]?.durable &&
+                work?.member !== "abort" && store.last(admission.id, "started") &&
+                JSON.parse(store.last<Prepared>(admission.id, "prepared")!.input).persist !== false &&
+                Date.now() < Date.parse(admission.createdAt) + config.limits.grantLifetimeMs
               ) {
-                return Effect.sleep("2 seconds").pipe(
+                store.event(admission.id, "detached", { stage: work?.stage, reason: "observer deadline" });
+                active.delete(lane);
+                drain();
+                return Effect.sleep("30 seconds").pipe(
                   Effect.andThen(Effect.sync(() => attempted.delete(admission.id))),
                 );
               }
@@ -282,7 +289,13 @@ export function runConnector(options: { token: string; config: ConnectorConfig }
                 ? requests.slice(0, config.limits.pendingRequests).map((item) => {
                   const failure = store.last<{ message: string }>(item.id, "failure");
                   return `${item.id} · ${
-                    failure ? "blocked" : FiberMap.hasUnsafe(fibers, item.id) ? "active" : "queued"
+                    failure
+                      ? "blocked"
+                      : active.has(JSON.stringify([item.context.policy, item.context.member, item.source.channel]))
+                      ? "active"
+                      : store.last(item.id, "detached")
+                      ? "detached"
+                      : "queued"
                   }${failure ? ` · ${failure.message.slice(0, 120)}` : ""}`;
                 }).join("\n").slice(0, 2000)
                 : "Queue is empty.",
@@ -304,8 +317,14 @@ export function runConnector(options: { token: string; config: ConnectorConfig }
               receivedAt: performance.now(),
               readyAt: performance.now(),
               stage: "request.abort",
+              grantExpiresAt: Date.now() + config.limits.stopMs,
             };
-            await Effect.runPromise(Effect.scoped(task(work, config, rpc, models, log, store)));
+            await Effect.runPromise(
+              task(work, config, rpc, models, log, store).pipe(
+                Effect.timeout(config.limits.lifetimeMs),
+                Effect.scoped,
+              ),
+            );
           }
           store.event(id, "cancelled", { member: source.user.id });
           attempted.delete(id);
@@ -685,7 +704,7 @@ async function prepareRequest(
     typingChannel: channel,
     branch: attached?.branch,
     run: attached?.run,
-    member: attached ? "resume" : undefined,
+    grantExpiresAt: Date.parse(admission.createdAt) + config.limits.grantLifetimeMs,
   };
 }
 
@@ -725,7 +744,7 @@ async function autocomplete(
       message: interaction.id,
     };
     const catalog = await Effect.runPromise(
-      modelCatalog(policy, context, field.autocomplete, grant?.config).pipe(
+      modelCatalog(policy, context, field.autocomplete, config.limits.stopMs, grant?.config).pipe(
         semaphore.withPermits(1),
         Effect.timeout("2 seconds"),
       ),
@@ -778,11 +797,11 @@ function task(
       );
     }
     const policy = config.agents[work.context.policy];
-    const discord = policy.discord ? rpc.grant(work.grant, work.id) : undefined;
+    const remainingGrantMs = work.grantExpiresAt - Date.now();
+    if (remainingGrantMs <= 0) return yield* Effect.fail(new Error("Request service lifetime expired"));
+    const discord = policy.discord ? rpc.grant(work.grant, work.id, remainingGrantMs) : undefined;
     if (policy.modelAccess.size && !models) return yield* Effect.fail(new Error("model proxy is unavailable"));
-    const gateway = policy.modelAccess.size
-      ? models!.grant(policy.modelAccess, config.limits.grantLifetimeMs)
-      : undefined;
+    const gateway = policy.modelAccess.size ? models!.grant(policy.modelAccess, remainingGrantMs) : undefined;
     const agent = {
       agent: policy,
       context: work.context,
@@ -790,8 +809,15 @@ function task(
       override: work.override,
       discord,
       modelGateway: gateway?.config,
+      stopMs: config.limits.stopMs,
     };
     if (work.member === "abort") {
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          discord?.revoke();
+          gateway?.revoke();
+        })
+      );
       yield* Stream.runForEach(runAgent({ ...agent, member: work.member }), () => Effect.void);
       return;
     }
@@ -838,7 +864,7 @@ function task(
     let delivery = Promise.resolve();
     let deliveryError: unknown;
     let terminal: string | undefined;
-    if (work.member === "resume" && work.run && work.branch) {
+    if (work.run && work.branch) {
       let after = 0;
       let more = true;
       while (more) {
@@ -862,13 +888,37 @@ function task(
         );
       }
     }
+    if (policy.durable && store.last(work.id, "started")) {
+      yield* Stream.runForEach(
+        runAgent({ ...agent, member: "pending", input: "" }),
+        (event) =>
+          event.type !== "result" ? Effect.void : Effect.try({
+            try: () => {
+              const jobs = JSON.parse(decoder.decode(event.output));
+              if (!Array.isArray(jobs)) throw new Error("invalid pending work");
+              for (const job of jobs) {
+                if (job.request !== work.id) continue;
+                if (
+                  !Number.isSafeInteger(job.job) || !Number.isFinite(job.run_expires) || typeof job.state !== "string"
+                ) {
+                  throw new Error("invalid pending work metadata");
+                }
+                if (["failed", "uncertain", "cancelled"].includes(job.state) || job.run_expires * 1000 <= Date.now()) {
+                  throw new Error(`Job #${job.job} is ${job.state}; inspect receipts before deliberate recovery.`);
+                }
+              }
+            },
+            catch: (error) => error,
+          }),
+      );
+    }
     store.event(work.id, "started");
     yield* Effect.promise(() => log.record(work.id, "request.started"));
     yield* Stream.runForEach(
       runAgent({
         ...agent,
         member: work.member,
-        input: work.member === "resume" ? JSON.stringify({ run: work.run }) : work.input,
+        input: work.input,
       }),
       (event) => {
         if (event.type === "log") {

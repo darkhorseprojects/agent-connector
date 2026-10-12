@@ -4,7 +4,7 @@ import type { InvocationContext } from "./config.ts";
 
 export type Admission = {
   id: string;
-  createdAt?: string;
+  createdAt: string;
   context: InvocationContext;
   input: string;
   overrides: Record<string, unknown>;
@@ -40,7 +40,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS request_events (
         id INTEGER PRIMARY KEY, request TEXT NOT NULL REFERENCES requests(id),
         kind TEXT NOT NULL CHECK(kind IN ('prepared','started','attached','delivered','cancelled','rejected','failure',
-          'delivery_attempt','delivery_ack','owned','thread_attempt','thread_ready','summarized','summary_failure','abort_requested')),
+          'delivery_attempt','delivery_ack','owned','thread_attempt','thread_ready','detached','abort_requested')),
         data TEXT NOT NULL CHECK(json_valid(data)),
         created_at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now'))
       ) STRICT;
@@ -50,6 +50,11 @@ export class Store {
       CREATE TABLE IF NOT EXISTS cursors(channel TEXT PRIMARY KEY,message TEXT NOT NULL) STRICT;
       PRAGMA user_version=1;
     `);
+    const events = this.#db.prepare("SELECT sql FROM sqlite_schema WHERE name='request_events'").get()!;
+    if (!(events.sql as string).includes("'detached'")) {
+      this.#db.close();
+      throw new Error("stale Connector ledger; preserve it and provision a fresh ledger");
+    }
   }
 
   #statement(sql: string): StatementSync {
@@ -65,7 +70,7 @@ export class Store {
     this.#db.close();
   }
 
-  admit(value: Admission, key: string, cursor?: { channel: string; message: string }): Admission {
+  admit(value: Omit<Admission, "createdAt">, key: string, cursor?: { channel: string; message: string }): Admission {
     this.#db.exec("BEGIN IMMEDIATE");
     try {
       this.#statement(`INSERT INTO requests(id,input_key,context,input,overrides,source) VALUES(?,?,?,?,?,?)

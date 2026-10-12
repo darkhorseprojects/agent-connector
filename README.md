@@ -55,8 +55,9 @@ credentials are not included. Caller overrides are not expanded as credential te
 
 Everything inside Zinc configuration is defined by Zinc's schemas. Launch/grant descriptors, Discord
 image/options/model-gateway settings, credentials, delivery and request bounds belong to Connector. Top-level bounds are
-`pending_requests`, `lifetime_ms`, `grant_lifetime_ms`, `rpc_bytes`, `output_messages`; service grants have independent
-bounded lifetimes.
+`pending_requests`, `lifetime_ms`, required `stop_ms`, `grant_lifetime_ms`, `rpc_bytes`, `output_messages`. `stop_ms`
+configures process-layer signal escalation for invocation, discovery and autocomplete. `lifetime_ms` bounds each
+observation; durable service grants expire relative to the original admission, independently of observation Scope.
 
 Provision worlds and start their confined evaluators before enabling routes. Connector does not create worlds, run
 evaluators or commit files. Actor/world/socket templates must reflect intended isolation or deliberate sharing.
@@ -79,13 +80,21 @@ Root start metadata distinguishes recursive branches; final responses and commit
 text. Zinc's format-1 results use `context_unit: "token-estimate"` for byte-derived estimates; provider-reported usage
 remains separate. Zinc task `retry-policy` metadata is unrelated to Connector's routing policies.
 
-Reconnect replay reads complete paginated events and advances Connector-owned durable cursors. Connector does not ask
-Zinc to summarize delivered output. Parent/event attachment is preserved; Zinc owns inclusive memory ranges.
+Durable observer timeouts record detachment, release the active observation lane and reattach after a bounded delay
+using the same frozen request key. Connector does not implicitly invoke `resume`; recovered pending work stops
+reattachment for failed, uncertain, cancelled or expired tasks. Nonpersistent work is not replayed. Reattachment never
+extends the original service-grant deadline. Connector tracks application IDs, while the invoker supervises and reaps
+bounded OS scopes.
 
-Discord effects have a durable delivery ledger. Known delivered results can be reused; unknown outcomes are not blindly
-repeated. HTTP authentication, granted principal/channel scope and owned-message checks apply to every RPC. Model
-proxies narrow providers, exact model IDs and endpoints. No credential-bearing service may load implementation code from
-a directory writable by the world.
+Reconnect replay reads complete paginated events from the beginning and reuses durable delivery acknowledgements.
+Channel scan cursors are separate. Connector does not ask Zinc to summarize delivered output. Parent/event attachment is
+preserved; Zinc owns inclusive memory ranges.
+
+Rendered replies have an intent/ack delivery ledger. Known deliveries can be reused; unknown outcomes are not blindly
+repeated. Arbitrary Discord RPC mutations only record message ownership, not general idempotent effect receipts; inspect
+lost responses before repeating those effects. HTTP authentication, granted principal/channel scope and owned-message
+checks apply to every RPC. Model proxies narrow providers, exact model IDs and endpoints. No credential-bearing service
+may load implementation code from a directory writable by the world.
 
 `tools/profile_requests.ts REQUESTS.jsonl` reports persisted Connector latency observations. `deno task check` performs
 formatting, lint and type checks; `deno task compile` builds the executable.
