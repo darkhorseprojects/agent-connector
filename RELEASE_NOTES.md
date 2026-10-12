@@ -2,6 +2,10 @@
 
 ## Configuration 1
 
+Connector invokes PA packages through PA's TypeScript SDK, which launches the `agent call` CLI and validates protocol-1
+completion. Zinc is an optional package, not a build dependency or separate executable. Its deployment example now lives
+in Connector's `examples/zinc.yaml`; resident startup remains invoker-owned and uses PA's ordinary `serve` member.
+
 Named `agents` contain PA Program/Import descriptors, private application configuration and Connector settings.
 `policies` contains only member/channel/guild routing assignments. REPL and Git are inline Imports, not routing targets
 or slash commands. Earlier configuration shapes are rejected without a compatibility layer.

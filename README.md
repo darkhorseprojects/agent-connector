@@ -6,22 +6,22 @@ and summarization. Connector does not host or initialize a Janet REPL.
 
 ## Install and build
 
-Use Deno, Janet 1.42+, Jpm and sibling checkouts of `agent-connector`, `portable-agents` and `zinc`. The manifest uses
-the sibling PA SDK.
+Use Deno and sibling checkouts of `agent-connector` and `portable-agents`. The manifest uses the sibling PA SDK. Install
+the matching PA controller and Janet 1.42+ separately for runtime invocation. Zinc is an optional agent package, not a
+Connector build dependency.
 
 ```sh
 cd ../portable-agents
 jpm install
-cd ../zinc
-jpm deps
 cd ../agent-connector
 deno task check
 deno task compile
 ```
 
-Compilation packages the native Janet Discord document. Install `agent` from the matching PA checkout on the runtime
-PATH; an older controller executable is not compatible with protocol 1. PA uses ordinary Janet subprocesses; Connector
-embeds neither Lua nor Janet.
+Connector uses PA's SDK, which launches `agent call`, writes protocol-1 requests and validates streamed events, terminal
+framing and process completion. It does not invoke a Zinc CLI. Compilation packages the native Janet Discord document.
+Install `agent` from the matching PA checkout on the runtime PATH; an older controller executable is not compatible with
+protocol 1. PA uses ordinary Janet subprocesses; Connector embeds neither Lua nor Janet.
 
 Place `ac.yaml` in the deployment directory. `dist/agc connect DIRECTORY` registers the bot and stores its credential.
 `dist/agc check DIRECTORY` validates agents and routing assignments; `dist/agc run DIRECTORY` refreshes commands and
@@ -30,10 +30,10 @@ outside generated code's filesystem and environment.
 
 ## Configuration version 1
 
-Zinc's [`ac.yaml`](../zinc/ac.yaml) separates `agents` from `policies`. Named agents contain deployment settings, PA
-Imports and private application `config`. Policies contain only `members`, `channels` and `guilds` assignment maps
-selecting an agent. REPL and Git are inline Imports, never routing policies or slash commands. Earlier configuration
-shapes are rejected.
+The [Zinc deployment example](https://github.com/darkhorseprojects/agent-connector/blob/main/examples/zinc.yaml)
+separates `agents` from `policies`. Named agents contain deployment settings, PA Imports and private application
+`config`. Policies contain only `members`, `channels` and `guilds` assignment maps selecting an agent. REPL and Git are
+inline Imports, never routing policies or slash commands. Earlier configuration shapes are rejected.
 
 An agent has a PA `program` (`sourceDir`, `entryModule`, optional `dependencies`/`command`) and explicit `limits`:
 `frameBytes`, `depth`, `inFlight`, `handles`, `admissionSeconds`. Relative source/dependency paths resolve against its
