@@ -72,7 +72,13 @@ async function loadImages(
   return images;
 }
 
-type Prepared = { input: string; override: Record<string, unknown>; context: InvocationContext; grant: DiscordContext };
+type Prepared = {
+  deployment: string;
+  input: string;
+  override: Record<string, unknown>;
+  context: InvocationContext;
+  grant: DiscordContext;
+};
 type Work = Prepared & {
   id: string;
   receivedAt: number;
@@ -219,7 +225,7 @@ export function runConnector(options: { token: string; config: ConnectorConfig }
                 Cause.isTimeoutError(error) && config.agents[admission.context.policy]?.durable &&
                 work?.member !== "abort" && store.last(admission.id, "started") &&
                 JSON.parse(store.last<Prepared>(admission.id, "prepared")!.input).persist !== false &&
-                Date.now() < Date.parse(admission.createdAt) + config.limits.grantLifetimeMs
+                Date.now() < admission.grantExpiresAt
               ) {
                 store.event(admission.id, "detached", { stage: work?.stage, reason: "observer deadline" });
                 active.delete(lane);
@@ -398,8 +404,29 @@ export function runConnector(options: { token: string; config: ConnectorConfig }
           overrides.input,
         )
         : prompt;
+      const deployment = new Uint8Array(
+        await crypto.subtle.digest(
+          "SHA-256",
+          new TextEncoder().encode(JSON.stringify([
+            policy.directory,
+            policy.program,
+            policy.limits,
+            policy.spawn,
+            policy.discord,
+            policy.images,
+            policy.imports,
+            [...policy.modelAccess],
+            policy.config,
+            policy.input,
+            policy.durable,
+            policy.grantField,
+          ])),
+        ),
+      ).toHex();
       const admission = store.admit({
         id,
+        deployment,
+        grantExpiresAt: Date.now() + config.limits.grantLifetimeMs,
         context,
         input,
         overrides,
@@ -672,6 +699,7 @@ async function prepareRequest(
       input = JSON.stringify(value);
     }
     prepared = {
+      deployment: admission.deployment,
       context,
       input,
       override: overrides.config,
@@ -704,7 +732,7 @@ async function prepareRequest(
     typingChannel: channel,
     branch: attached?.branch,
     run: attached?.run,
-    grantExpiresAt: Date.parse(admission.createdAt) + config.limits.grantLifetimeMs,
+    grantExpiresAt: admission.grantExpiresAt,
   };
 }
 
@@ -797,6 +825,32 @@ function task(
       );
     }
     const policy = config.agents[work.context.policy];
+    const deployment = new Uint8Array(
+      yield* Effect.promise(() =>
+        crypto.subtle.digest(
+          "SHA-256",
+          new TextEncoder().encode(JSON.stringify([
+            policy.directory,
+            policy.program,
+            policy.limits,
+            policy.spawn,
+            policy.discord,
+            policy.images,
+            policy.imports,
+            [...policy.modelAccess],
+            policy.config,
+            policy.input,
+            policy.durable,
+            policy.grantField,
+          ])),
+        )
+      ),
+    ).toHex();
+    if (deployment !== work.deployment) {
+      return yield* Effect.fail(
+        new Error("Saved agent deployment changed; inspect the original request before recovery."),
+      );
+    }
     const remainingGrantMs = work.grantExpiresAt - Date.now();
     if (remainingGrantMs <= 0) return yield* Effect.fail(new Error("Request service lifetime expired"));
     const discord = policy.discord ? rpc.grant(work.grant, work.id, remainingGrantMs) : undefined;
@@ -830,8 +884,15 @@ function task(
       Effect.forkScoped,
     );
     const counts = new Map<string, number>();
+    let observing = true;
+    let delivery: Promise<unknown> = Promise.resolve();
+    yield* Effect.addFinalizer(() => {
+      observing = false;
+      return attempt(() => delivery).pipe(Effect.ignore);
+    });
     const target: RenderTarget = {
       send: async (message, event) => {
+        if (!observing) throw new Error("Observer detached before delivery");
         const anchor = event === undefined ? "plain" : String(event);
         const count = (counts.get(anchor) ?? 0) + 1;
         counts.set(anchor, count);
@@ -861,9 +922,8 @@ function task(
     };
     const renderer = new DiscordRenderer(target, config.limits.outputMessages, policy.durable);
     const decoder = new TextDecoder("utf-8", { fatal: true });
-    let delivery = Promise.resolve();
-    let deliveryError: unknown;
     let terminal: string | undefined;
+    let traceback: string | undefined;
     if (work.run && work.branch) {
       let after = 0;
       let more = true;
@@ -881,7 +941,10 @@ function task(
                 !Array.isArray(page.events) || !Number.isSafeInteger(page.after) || page.after < after ||
                 typeof page.more !== "boolean" || page.more && page.after === after
               ) throw new Error("invalid committed event page");
-              for (const record of page.events) await renderer.event(JSON.stringify(record));
+              for (const record of page.events) {
+                delivery = renderer.event(JSON.stringify(record));
+                await delivery;
+              }
               after = page.after;
               more = page.more;
             }),
@@ -919,7 +982,7 @@ function task(
         ...agent,
         member: work.member,
         input: work.input,
-      }),
+      }).pipe(Stream.mapError((error: Error) => Object.assign(error, { detail: traceback }))),
       (event) => {
         if (event.type === "log") {
           if (event.stage.endsWith(".begin") || event.stage.endsWith(".end")) {
@@ -935,7 +998,10 @@ function task(
           }
           return Effect.void;
         }
-        if (event.type === "traceback") return Effect.fail(new Error(event.message));
+        if (event.type === "traceback") {
+          traceback = event.message;
+          return Effect.void;
+        }
         let text: string;
         if (event.type === "append") text = decoder.decode(event.output, { stream: true });
         else {
@@ -956,25 +1022,18 @@ function task(
             }
             return Effect.void;
           }
-          delivery = delivery.then(async () => {
-            if (deliveryError) return;
-            try {
-              await renderer.event(text);
-            } catch (error) {
-              deliveryError = error;
-            }
-          });
+          delivery = renderer.event(text);
+          return attempt(() => delivery).pipe(Effect.asVoid);
         } else if (event.type === "append") renderer.append(text);
         else if (event.type === "result") terminal = text;
         else renderer.write(text);
         return Effect.void;
       },
     );
-    yield* Effect.promise(() => delivery);
-    if (deliveryError) return yield* Effect.fail(deliveryError);
     const result = terminal;
     if (result === undefined) return yield* Effect.fail(new Error("agent has no terminal result"));
-    yield* attempt(() => renderer.result(result));
+    delivery = renderer.result(result);
+    yield* attempt(() => delivery);
     store.event(work.id, "delivered");
     yield* Effect.promise(() => log.record(work.id, "request.completed"));
   });

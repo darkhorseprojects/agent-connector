@@ -5,6 +5,8 @@ import type { InvocationContext } from "./config.ts";
 export type Admission = {
   id: string;
   createdAt: string;
+  deployment: string;
+  grantExpiresAt: number;
   context: InvocationContext;
   input: string;
   overrides: Record<string, unknown>;
@@ -35,6 +37,7 @@ export class Store {
         id TEXT PRIMARY KEY, input_key TEXT NOT NULL UNIQUE,
         context TEXT NOT NULL CHECK(json_valid(context)), input TEXT NOT NULL,
         overrides TEXT NOT NULL CHECK(json_valid(overrides)), source TEXT NOT NULL CHECK(json_valid(source)),
+        deployment TEXT NOT NULL, grant_expires_at INTEGER NOT NULL,
         created_at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now'))
       ) STRICT;
       CREATE TABLE IF NOT EXISTS request_events (
@@ -51,7 +54,10 @@ export class Store {
       PRAGMA user_version=1;
     `);
     const events = this.#db.prepare("SELECT sql FROM sqlite_schema WHERE name='request_events'").get()!;
-    if (!(events.sql as string).includes("'detached'")) {
+    const columns = this.#db.prepare(
+      "SELECT count(*) n FROM pragma_table_info('requests') WHERE name IN ('deployment','grant_expires_at')",
+    ).get()!;
+    if (!(events.sql as string).includes("'detached'") || columns.n !== 2) {
       this.#db.close();
       throw new Error("stale Connector ledger; preserve it and provision a fresh ledger");
     }
@@ -73,7 +79,8 @@ export class Store {
   admit(value: Omit<Admission, "createdAt">, key: string, cursor?: { channel: string; message: string }): Admission {
     this.#db.exec("BEGIN IMMEDIATE");
     try {
-      this.#statement(`INSERT INTO requests(id,input_key,context,input,overrides,source) VALUES(?,?,?,?,?,?)
+      this.#statement(`INSERT INTO requests(id,input_key,context,input,overrides,source,deployment,grant_expires_at)
+      VALUES(?,?,?,?,?,?,?,?)
       ON CONFLICT(input_key) DO NOTHING`).run(
         value.id,
         key,
@@ -81,12 +88,16 @@ export class Store {
         value.input,
         JSON.stringify(value.overrides),
         JSON.stringify(value.source),
+        value.deployment,
+        value.grantExpiresAt,
       );
       const row = this.#statement("SELECT * FROM requests WHERE input_key=?").get(key)!;
       if (cursor) this.advance(cursor.channel, cursor.message);
       const admitted = {
         id: row.id as string,
         createdAt: row.created_at as string,
+        deployment: row.deployment as string,
+        grantExpiresAt: row.grant_expires_at as number,
         context: JSON.parse(row.context as string),
         input: row.input as string,
         overrides: JSON.parse(row.overrides as string),
@@ -127,6 +138,8 @@ export class Store {
     ) => ({
       id: row.id as string,
       createdAt: row.created_at as string,
+      deployment: row.deployment as string,
+      grantExpiresAt: row.grant_expires_at as number,
       context: JSON.parse(row.context as string),
       input: row.input as string,
       overrides: JSON.parse(row.overrides as string),

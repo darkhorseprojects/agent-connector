@@ -90,22 +90,30 @@ export function modelCatalog(
   gateway?: { origin: string; token: string },
 ) {
   return Effect.gen(function* () {
-    const output = yield* call(
-      {
-        program: {
-          ...agent.program,
-          command: expandTemplate(agent.program.command, {
-            ...context,
-            directory: agent.directory,
-          }) as Program["command"],
-        },
-        limits: agent.limits,
-        cwd: agent.directory,
+    const catalog = {
+      ...agent,
+      discord: false,
+      spawn: undefined,
+      imports: Object.fromEntries(
+        Object.entries(agent.imports).map(([name, grant]) => [name, {
+          ...grant,
+          spawn: false,
+          imports: grant.imports.filter((delegated) => delegated !== "discord"),
+        }]),
+      ),
+    };
+    const output = yield* Stream.runFold(
+      runAgent({
+        agent: catalog,
+        context,
+        input: JSON.stringify({ role }),
+        override: {},
+        modelGateway: gateway,
         member: "models",
-        forceKillAfter: stopMs,
-      },
-      encoder.encode(JSON.stringify({ role })),
-      invocationConfig(agent, context, {}, gateway),
+        stopMs,
+      }),
+      (): Uint8Array => new Uint8Array(),
+      (output, event) => event.type === "result" ? event.output : output,
     );
     const value: unknown = JSON.parse(decoder.decode(output));
     if (
@@ -113,7 +121,7 @@ export function modelCatalog(
       value.some((model) => !model || typeof model.ref !== "string" || typeof model.name !== "string")
     ) return yield* Effect.fail(new Error("invalid agent model catalog"));
     return value as { ref: string; name: string }[];
-  }).pipe(Effect.provide(processLayer));
+  });
 }
 
 export function runAgent(options: {

@@ -13,7 +13,8 @@ ordinary descriptors to PA.
 Programs publish complete configuration/input schemas through `describe`. Only whitelisted paths become Discord
 parameters. A dictionary schema field marked `grants: true` receives a manifest derived from actual Import members.
 Caller overrides do not expand as credential templates. Application configuration is validated by its program, not a
-duplicate Connector schema.
+duplicate Connector schema. Model autocomplete materializes matching Imports while withholding Discord and independent
+Spawn, including narrower delegation and the exact effective self configuration.
 
 ## Authority and delivery
 
@@ -23,12 +24,20 @@ implementations outside writable worlds.
 
 Zinc provides separately supervised resident evaluators and fresh effect relays. Connector does not start a REPL or
 persist its heap. Committed events and immutable results drive rendering; paginated replay advances Connector-owned
-cursors. Delivery receipts reuse known effects and refuse blind retries of unknown outcomes.
+cursors. Delivery receipts reuse known effects and refuse blind retries of unknown outcomes. Rendering is sequential;
+detachment stops new sends and settles the current delivery before releasing its observation lane. PA tracebacks remain
+diagnostics until the SDK validates the terminal, EOF and process status.
+
+Admissions persist a deployment digest and an absolute grant deadline. Configuration changes cannot silently select a
+new actor/store/world or extend accepted authority. Changed deployments block automatic execution and reattachment. The
+digest covers descriptors/settings, not implementation-file contents or ephemeral gateway tokens.
 
 Zinc format-1 results identify byte-derived estimates with `context_unit: "token-estimate"`. Provider usage remains
 `reported_total` and `unreported`; `tool_usage` remains the shared run estimate. Zinc's task `retry-policy` is distinct
 from Connector routing policies, which are unchanged.
 
 PA protocol, Connector configuration and ledger, and Zinc history/retrieval schemas use version 1 during development.
+This Connector ledger schema requires a fresh ledger. Reconcile outstanding work and preserve the old ledger and its
+sidecars after stopping its invoker-owned processes; there is no migration or automatic reissue of unfinished requests.
 Effect/platform-node 4.0.2 and the native Janet Discord service are unchanged. Use `agc check DIRECTORY` before
 `agc run DIRECTORY`. Private incident records can contain sensitive tool and conversation data.

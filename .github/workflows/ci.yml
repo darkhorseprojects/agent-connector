@@ -53,6 +53,198 @@ jobs:
         run: |
           deno task check
           deno publish --dry-run --no-check --frozen-lockfile
+      - name: Probe admission and observation contracts
+        run: |
+          deno eval --frozen '
+          import assert from "node:assert/strict";
+          import { DatabaseSync } from "node:sqlite";
+          import { AgentError } from "@darkhorseprojects/portable-agents";
+          import { Effect, Stream } from "effect";
+          import { configureParameters, parseConfig } from "./src/config.ts";
+          import { Store } from "./src/store.ts";
+          const encoder = new TextEncoder(), decoder = new TextDecoder();
+          const root = new URL("./src/", "file://" + Deno.cwd() + "/");
+          const probe = { calls: [], catalog: undefined, stream: undefined };
+          globalThis.connectorProbe = probe;
+          const sdk = "data:application/typescript;base64," + encoder.encode(`
+            import { Stream } from "effect";
+            export function call() { throw new Error("unexpected metadata call"); }
+            export function stream(options, input, config, imports) {
+              globalThis.connectorProbe.catalog = { options, input, config, imports };
+              return Stream.make({version: 1, type: "result", output: new TextEncoder().encode("[]")});
+            }
+          `).toBase64();
+          const agentSource = Deno.readTextFileSync(new URL("agent.ts", root))
+            .replace("\"@darkhorseprojects/portable-agents\"", JSON.stringify(sdk))
+            .replace(/from "(\.\.?\/[^\"]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, new URL("agent.ts", root)).href));
+          const catalog = await import("data:application/typescript;base64," + encoder.encode(agentSource).toBase64());
+          const agent = "data:application/typescript;base64," + encoder.encode(`
+            export function modelCatalog() { throw new Error("unexpected autocomplete"); }
+            export function runAgent(options) {
+              globalThis.connectorProbe.calls.push(options);
+              return globalThis.connectorProbe.stream(options);
+            }
+          `).toBase64();
+          const connectorSource = Deno.readTextFileSync(new URL("connector.ts", root))
+            .replace("\"./agent.ts\"", JSON.stringify(agent))
+            .replace("function task(", "export function task(")
+            .replace("async function prepareRequest(", "export async function prepareRequest(")
+            .replace(/from "(\.\.?\/[^\"]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, new URL("connector.ts", root)).href));
+          const { task, prepareRequest } = await import("data:application/typescript;base64," + encoder.encode(connectorSource).toBase64());
+          const config = {
+            ...parseConfig(JSON.stringify({
+              version: 1, limits: { stop_ms: 50, grant_lifetime_ms: 10000 },
+              agents: { probe: {
+                program: { sourceDir: ".", entryModule: "probe.janet", command: ["janet", "${member}"] },
+                limits: { frameBytes: 1048576, depth: 32, inFlight: 8, handles: 32, admissionSeconds: 1 },
+                spawn: ["janet"], discord: true, input: { text: "${prompt}" },
+                imports: {
+                  repl: { program: { sourceDir: ".", entryModule: "repl.janet" }, members: ["eval", "document"], imports: ["ledger"], spawn: true },
+                  ledger: { program: "self", members: ["receipt"], imports: ["repl", "ledger", "discord"], spawn: true },
+                },
+                config: { actor: "${member}", providers: { openrouter: { url: "${openrouter.url}", token: "${openrouter.token}" } } },
+              } }, policies: {},
+            }), Deno.cwd()),
+            identity: { application: "111111111111111111", bot: "222222222222222222" },
+          };
+          const policy = config.agents.probe;
+          configureParameters(policy, { input: "json", output: "json", durable: true,
+            schema: { config: { imports: { type: "dictionary", grants: true } }, input: {} }, parameters: [] });
+          const context = { application: config.identity.application, policy: "probe", member: "333333333333333333", channel: "444444444444444444", message: "555555555555555555" };
+          assert.deepEqual(await Effect.runPromise(catalog.modelCatalog(policy, context, "chat", 50, { origin: "http://127.0.0.1:1234", token: "ephemeral" })), []);
+          const captured = probe.catalog;
+          const privateConfig = JSON.parse(decoder.decode(captured.config));
+          assert.deepEqual(captured.options.program.command, ["janet", context.member]);
+          assert.equal(captured.options.spawn, undefined);
+          assert.deepEqual(privateConfig.imports, Object.fromEntries(captured.imports.map(grant => [grant.name, grant.members])));
+          assert.equal(privateConfig.providers.openrouter.token, "ephemeral");
+          assert.equal(captured.imports.some(grant => grant.name === "discord" || grant.spawn || grant.imports.includes("discord")), false);
+          assert.deepEqual(captured.imports.find(grant => grant.name === "ledger").config, captured.config);
+          const deployment = new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(JSON.stringify([
+            policy.directory, policy.program, policy.limits, policy.spawn, policy.discord, policy.images,
+            policy.imports, [...policy.modelAccess], policy.config, policy.input, policy.durable, policy.grantField,
+          ])))).toHex();
+          const scratch = ".connector-probe";
+          Deno.mkdirSync(scratch);
+          let store;
+          try {
+            store = new Store(scratch);
+            config.policies.members[context.member] = context.policy;
+            const originalDeadline = Date.now() + 10000;
+            const preparedAdmission = store.admit({ id: crypto.randomUUID(), deployment,
+              grantExpiresAt: originalDeadline, context, input: JSON.stringify({ text: "prepare", persist: true }),
+              overrides: { input: {}, config: {} },
+              source: { command: true, channel: context.channel, createThread: false, attachments: [] },
+            }, "prepare");
+            config.limits.grantLifetimeMs = 100000;
+            const client = { channels: { fetch: async () => ({ isSendable: () => true }) } };
+            const prepared = await prepareRequest(preparedAdmission, config, client, store, new AbortController().signal);
+            assert.equal(prepared.grantExpiresAt, originalDeadline);
+            assert.equal(JSON.parse(prepared.input).request, preparedAdmission.id);
+            assert.equal(prepared.deployment, deployment);
+            store.event(preparedAdmission.id, "prepared", { ...prepared, input: JSON.stringify({ text: "temporary", persist: false }) });
+            store.event(preparedAdmission.id, "started");
+            await assert.rejects(prepareRequest(preparedAdmission, config, client, store, new AbortController().signal), /nonpersistent execution cannot be replayed/);
+            config.limits.grantLifetimeMs = 10000;
+            const grant = { policy: context.policy, memberId: context.member, channelId: context.channel };
+            const rpc = { grant: () => ({ config: "{}", revoke() {} }) };
+            const log = { record: async () => {} };
+            const start = { type: "start", sequence: 1, event: 1, run: 1, branch: 1, created_at: "2026-01-01T00:00:00Z", root: true, persist: true };
+            for (const mode of ["success", "ambiguous", "timeout", "changed", "expired", "uncertain", "cancelled", "run-expired", "diagnostic-failure", "diagnostic-success"]) {
+              probe.calls.length = 0;
+              const id = crypto.randomUUID(), expires = Date.now() + 10000;
+              const admission = store.admit({ id, deployment, grantExpiresAt: expires, context,
+                input: JSON.stringify({ text: "probe", persist: true }), overrides: {},
+                source: { command: true, channel: context.channel, createThread: false, attachments: [] },
+              }, id);
+              assert.equal(store.admit({ ...admission, grantExpiresAt: expires + 100000 }, id).grantExpiresAt, expires);
+              assert.equal(store.open().find(request => request.id === id).deployment, deployment);
+              const work = { id, deployment, context, grant, input: admission.input, override: {},
+                grantExpiresAt: expires, receivedAt: performance.now(), readyAt: performance.now(), stage: "probe" };
+              const turn = { type: "turn", sequence: 2, event: 2, run: 1, branch: 1, created_at: start.created_at,
+                final: true, text: mode === "timeout" ? "x".repeat(3000) : "answer" };
+              const result = { text: turn.text, run: 1, branch: 1, start: 1, event: 2, parent: 0,
+                memory_range: { start: 0, end: 0 }, created_at: start.created_at, tool_usage: 0,
+                context_unit: "token-estimate", usage: { reported_total: 0, unreported: 0 } };
+              const frames = [start, turn].map(value => ({ version: 1, type: "emit", output: encoder.encode(JSON.stringify(value)) }));
+              frames.push({ version: 1, type: "result", output: encoder.encode(JSON.stringify(result)) });
+              if (mode.startsWith("diagnostic")) frames.unshift({ version: 1, type: "traceback", message: "private traceback" });
+              probe.stream = options => {
+                if (options.member === "events") return Stream.make({ version: 1, type: "result", output: encoder.encode(JSON.stringify({ events: [start, turn], after: 2, more: false })) });
+                if (options.member === "pending") {
+                  const jobs = ["uncertain", "cancelled", "run-expired"].includes(mode)
+                    ? [{ request: id, job: 1, state: mode === "run-expired" ? "running" : mode,
+                        run_expires: mode === "run-expired" ? 0 : (Date.now() + 10000) / 1000 }]
+                    : [];
+                  return Stream.make({ version: 1, type: "result", output: encoder.encode(JSON.stringify(jobs)) });
+                }
+                if (mode === "diagnostic-failure") return Stream.make(frames[0]).pipe(Stream.concat(Stream.fail(new AgentError({ code: "ProgramError", message: "terminal failure" }))));
+                return Stream.fromIterable(frames);
+              };
+              let sends = 0;
+              const begun = Promise.withResolvers(), release = Promise.withResolvers();
+              work.target = { send: async () => {
+                sends++;
+                if (mode === "ambiguous") throw new Error("lost Discord response");
+                if (mode === "timeout") { begun.resolve(); await release.promise; }
+                return { id: String(sends) };
+              } };
+              work.typingChannel = { sendTyping: async () => {} };
+              if (mode === "changed") policy.config.actor = "changed";
+              if (mode === "expired") work.grantExpiresAt = 0;
+              if (["uncertain", "cancelled", "run-expired"].includes(mode)) store.event(id, "started");
+              let settled = false;
+              const execution = Effect.runPromise(task(work, config, rpc, undefined, log, store).pipe(
+                Effect.timeout(mode === "timeout" ? 100 : 2000), Effect.scoped,
+              )).then(() => undefined, error => error).finally(() => { settled = true; });
+              if (mode === "timeout") {
+                await begun.promise;
+                await new Promise(resolve => setTimeout(resolve, 200));
+                assert.equal(settled, false);
+                assert.equal(sends, 1);
+                release.resolve();
+              }
+              const error = await execution;
+              if (mode === "changed") policy.config.actor = "${member}";
+              if (["success", "diagnostic-success"].includes(mode)) {
+                assert.equal(error, undefined);
+                assert.ok(store.last(id, "delivered"));
+                const delivered = sends;
+                work.run = 1; work.branch = 1;
+                await Effect.runPromise(task(work, config, rpc, undefined, log, store).pipe(Effect.scoped));
+                assert.equal(sends, delivered);
+              } else {
+                assert.ok(error);
+                assert.equal(store.last(id, "delivered"), undefined);
+              }
+              if (["changed", "expired"].includes(mode)) assert.equal(probe.calls.length, 0);
+              if (["uncertain", "cancelled", "run-expired"].includes(mode)) assert.equal(probe.calls.some(call => call.member === undefined || call.member === "resume"), false);
+              if (mode === "diagnostic-failure") { assert.equal(error.code, "ProgramError"); assert.equal(error.detail, "private traceback"); }
+              if (mode === "timeout") { assert.equal(sends, 1); assert.equal(store.facts(id, "delivery_ack").length, 1); }
+              if (mode === "ambiguous") {
+                work.run = 1; work.branch = 1;
+                await assert.rejects(Effect.runPromise(task(work, config, rpc, undefined, log, store).pipe(Effect.scoped)), /AMBIGUOUS delivery/);
+                assert.equal(sends, 1);
+                assert.equal(store.facts(id, "delivery_attempt").length, 1);
+                assert.equal(store.facts(id, "delivery_ack").length, 0);
+              }
+              console.log("observation:", mode, "passed");
+            }
+            store.close(); store = undefined;
+            store = new Store(scratch);
+            assert.ok(store.open().every(request => request.deployment === deployment && Number.isSafeInteger(request.grantExpiresAt)));
+            store.close(); store = undefined;
+            const db = new DatabaseSync(scratch + "/.agc/requests.db");
+            db.exec("ALTER TABLE requests DROP COLUMN deployment; ALTER TABLE requests DROP COLUMN grant_expires_at");
+            db.close();
+            assert.throws(() => new Store(scratch), /stale Connector ledger/);
+            console.log("catalog, admission persistence and stale-ledger rejection passed");
+          } finally {
+            store?.close();
+            Deno.removeSync(scratch, { recursive: true });
+            delete globalThis.connectorProbe;
+          }
+          '
       - name: Verify tag
         if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
         env:
