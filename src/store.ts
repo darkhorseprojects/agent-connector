@@ -12,6 +12,8 @@ export type Admission = {
   overrides: Record<string, unknown>;
   source: {
     command: boolean;
+    member: "call" | "invoke" | "commit";
+    preferences: Record<string, unknown>;
     channel: string;
     parent?: string;
     createThread: boolean;
@@ -57,7 +59,10 @@ export class Store {
     const columns = this.#db.prepare(
       "SELECT count(*) n FROM pragma_table_info('requests') WHERE name IN ('deployment','grant_expires_at')",
     ).get()!;
-    if (!(events.sql as string).includes("'detached'") || columns.n !== 2) {
+    const stale = this.#db.prepare(
+      "SELECT id FROM requests WHERE json_extract(source,'$.member') IS NULL LIMIT 1",
+    ).get();
+    if (!(events.sql as string).includes("'detached'") || columns.n !== 2 || stale) {
       this.#db.close();
       throw new Error("stale Connector ledger; preserve it and provision a fresh ledger");
     }

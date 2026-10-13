@@ -25,7 +25,7 @@ defaults:
 
 env:
   DENO_DIR: ${{ github.workspace }}/../deno-cache
-  PA_REVISION: 03cd2dc533c4efe76248bcb430b214dc0bc4f21c
+  PA_REVISION: a2e6e4893104121d6fa9f596c35db332e0f79221
 
 jobs:
   verify:
@@ -122,7 +122,7 @@ jobs:
           assert.deepEqual(captured.imports.find(grant => grant.name === "ledger").config, captured.config);
           const deployment = new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(JSON.stringify([
             policy.directory, policy.program, policy.limits, policy.spawn, policy.discord, policy.images,
-            policy.imports, [...policy.modelAccess], policy.config, policy.input, policy.durable, policy.grantField,
+            policy.imports, [...policy.modelAccess], policy.config, policy.input, policy.durable, policy.grantField, policy.user,
           ])))).toHex();
           const scratch = ".connector-probe";
           Deno.mkdirSync(scratch);
@@ -134,7 +134,7 @@ jobs:
             const preparedAdmission = store.admit({ id: crypto.randomUUID(), deployment,
               grantExpiresAt: originalDeadline, context, input: JSON.stringify({ text: "prepare", persist: true }),
               overrides: { input: {}, config: {} },
-              source: { command: true, channel: context.channel, createThread: false, attachments: [] },
+              source: { command: true, member: "call", preferences: {}, channel: context.channel, createThread: false, attachments: [] },
             }, "prepare");
             config.limits.grantLifetimeMs = 100000;
             const client = { channels: { fetch: async () => ({ isSendable: () => true }) } };
@@ -155,11 +155,11 @@ jobs:
               const id = crypto.randomUUID(), expires = Date.now() + 10000;
               const admission = store.admit({ id, deployment, grantExpiresAt: expires, context,
                 input: JSON.stringify({ text: "probe", persist: true }), overrides: {},
-                source: { command: true, channel: context.channel, createThread: false, attachments: [] },
+                source: { command: true, member: "call", preferences: {}, channel: context.channel, createThread: false, attachments: [] },
               }, id);
               assert.equal(store.admit({ ...admission, grantExpiresAt: expires + 100000 }, id).grantExpiresAt, expires);
               assert.equal(store.open().find(request => request.id === id).deployment, deployment);
-              const work = { id, deployment, context, grant, input: admission.input, override: {},
+              const work = { id, deployment, context, grant, invocation: "call", input: admission.input, override: {},
                 grantExpiresAt: expires, receivedAt: performance.now(), readyAt: performance.now(), stage: "probe" };
               const turn = { type: "turn", sequence: 2, event: 2, run: 1, branch: 1, created_at: start.created_at,
                 final: true, text: mode === "timeout" ? "x".repeat(3000) : "answer" };

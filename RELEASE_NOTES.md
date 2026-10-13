@@ -1,5 +1,20 @@
 # Agent Connector 0.2.0
 
+## Discord interface and execution views
+
+`/agent` no longer requires a deployment subcommand. Options-only calls change private, channel-scoped temporary
+defaults; `/reset` restores YAML settings without resetting history or the world. Prompt-bearing options remain
+one-shot. Queue add is removed. Standalone Janet fences select authorized direct execution; ordinary prompts never
+become code implicitly.
+
+A separately authorized `user` view overrides configuration and Imports. Human `self` calls delegate to the normal agent
+catalog, preventing permission escalation. `/commit` uses the user's Git member independently of the agent's
+permissions. Operation kind, settings and authority remain frozen at admission; interrupted commits are not replayed.
+This ledger revision rejects old admissions lacking operation metadata; preserve them and provision fresh state.
+
+Stable Effect/platform-node 4.0.3 replaces 4.0.2. Compiled binaries enable corrected Deno request cancellation and
+interaction responses use Discord flags. The existing Lua-era visual style remains unchanged.
+
 ## Configuration 1
 
 Connector invokes PA packages through PA's TypeScript SDK, which launches the `agent call` CLI and validates protocol-1

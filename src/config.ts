@@ -41,6 +41,11 @@ const AgentSource = Schema.Struct({
   models: Schema.optional(Schema.Array(Text)),
   input: Schema.optional(ObjectSource),
   config: ObjectSource,
+  user: Schema.optional(Schema.Struct({
+    members: Schema.Array(Text.check(Schema.isPattern(snowflake))),
+    config: ObjectSource,
+    imports: Schema.Record(Schema.String, ImportSource),
+  })),
 });
 const Root = Schema.Struct({
   version: Schema.Literal(1),
@@ -104,31 +109,39 @@ export function parseConfig(source: string, directory: string, allowEmpty = fals
     agents[name] = parseAgent(name, value, directory);
   }
   if (!allowEmpty && !Object.keys(agents).length) throw new TypeError("at least one agent must be defined");
-  if (Object.values(agents).filter((agent) => agent.input).length > 25) {
-    throw new TypeError("Discord permits at most 25 agent subcommands");
-  }
   for (const [name, agent] of Object.entries(agents)) {
-    for (const [importName, imported] of Object.entries(agent.imports)) {
-      if (
-        !importName || ["self", "pa", "__proto__", "prototype", "constructor"].includes(importName) ||
-        importName.includes("\0")
-      ) {
-        throw new TypeError(`agent '${name}' import name is invalid`);
-      }
-      if (!imported.members.length || new Set(imported.members).size !== imported.members.length) {
-        throw new TypeError(`agent '${name}' import '${importName}' needs distinct members`);
-      }
-      if (new Set(imported.imports).size !== imported.imports.length) {
-        throw new TypeError(`agent '${name}' import '${importName}' has duplicate delegation`);
-      }
-      for (const delegated of imported.imports) {
-        if (!Object.hasOwn(agent.imports, delegated) && !(agent.discord && delegated === "discord")) {
-          throw new TypeError(`agent '${name}' delegates an unknown Import: ${delegated}`);
+    if (
+      agent.user && (!agent.input || !agent.user.members.length ||
+        new Set(agent.user.members).size !== agent.user.members.length)
+    ) {
+      throw new TypeError(`agent '${name}' user view requires JSON input and distinct authorized members`);
+    }
+    for (const view of [agent, ...(agent.user ? [agent.user] : [])]) {
+      for (const [importName, imported] of Object.entries(view.imports)) {
+        if (
+          !importName || ["self", "pa", "agent", "__proto__", "prototype", "constructor"].includes(importName) ||
+          importName.includes("\0")
+        ) {
+          throw new TypeError(`agent '${name}' import name is invalid`);
+        }
+        if (!imported.members.length || new Set(imported.members).size !== imported.members.length) {
+          throw new TypeError(`agent '${name}' import '${importName}' needs distinct members`);
+        }
+        if (new Set(imported.imports).size !== imported.imports.length) {
+          throw new TypeError(`agent '${name}' import '${importName}' has duplicate delegation`);
+        }
+        for (const delegated of imported.imports) {
+          if (
+            !Object.hasOwn(view.imports, delegated) && !(agent.discord && delegated === "discord") &&
+            !(view === agent.user && delegated === "agent")
+          ) {
+            throw new TypeError(`agent '${name}' delegates an unknown Import: ${delegated}`);
+          }
         }
       }
-    }
-    if (agent.discord && Object.hasOwn(agent.imports, "discord")) {
-      throw new TypeError(`agent '${name}' declares the reserved discord import`);
+      if (agent.discord && Object.hasOwn(view.imports, "discord")) {
+        throw new TypeError(`agent '${name}' declares the reserved discord import`);
+      }
     }
   }
   const policies: Record<"members" | "channels" | "guilds", Record<string, string>> = {
@@ -172,6 +185,9 @@ export function emptyConfig(): string {
 export function configureParameters(agent: Agent, source: unknown): void {
   const description = decodeDescription(source);
   agent.durable = description.durable === true;
+  if (agent.user && Object.hasOwn(description.schema.config, "inference") && agent.user.config.inference !== false) {
+    throw new TypeError("the user view must disable inference; self delegates through the agent view");
+  }
   const grantFields = Object.entries(description.schema.config).filter(([, field]) =>
     field && typeof field === "object" && "grants" in field && field.grants === true
   );
@@ -223,7 +239,18 @@ export function configureParameters(agent: Agent, source: unknown): void {
     ) throw new TypeError(`invalid parameter bounds: ${field.name}`);
   }
   for (const path of agent.options) if (!paths.has(path)) throw new TypeError(`unknown configured option: ${path}`);
-  agent.parameters = description.parameters.filter((field) => agent.options.has(field.path));
+  agent.parameters = [...agent.options].map((path) => description.parameters.find((field) => field.path === path)!);
+  for (const field of agent.parameters) {
+    const [target, ...path] = field.path.split(".");
+    let value: unknown = target === "config" ? agent.config : undefined;
+    let schema: unknown = description.schema[target as "config" | "input"];
+    for (const [index, key] of path.entries()) {
+      value = value && typeof value === "object" ? (value as Record<string, unknown>)[key] : undefined;
+      schema = schema && typeof schema === "object" ? (schema as Record<string, unknown>)[key] : undefined;
+      if (index < path.length - 1) schema = (schema as { fields?: unknown })?.fields;
+    }
+    agent.defaults[field.name] = value ?? (schema as { default?: unknown })?.default ?? "automatic";
+  }
   if (agent.parameters.length + 1 + Number(agent.images) > 25) {
     throw new TypeError("Discord permits at most 25 options per agent");
   }
@@ -287,6 +314,7 @@ export function invocationConfig(
   context: InvocationContext,
   override: Readonly<Record<string, unknown>> = {},
   gateway?: { origin: string; token: string },
+  view: "agent" | "user" = "agent",
 ): Uint8Array {
   const variables: Record<string, unknown> = {
     ...context,
@@ -298,11 +326,13 @@ export function invocationConfig(
     variables["openrouter.url"] = gateway.origin;
     variables["openrouter.token"] = gateway.token;
   }
-  const config = merge(expandTemplate(agent.config, variables), override) as Record<string, unknown>;
+  const selected = view === "user" ? agent.user! : agent;
+  const config = merge(expandTemplate(selected.config, variables), override) as Record<string, unknown>;
   if (agent.grantField) {
     config[agent.grantField] = Object.fromEntries([
-      ...Object.entries(agent.imports).map(([name, grant]) => [name, grant.members]),
+      ...Object.entries(selected.imports).map(([name, grant]) => [name, grant.members]),
       ...(agent.discord ? [["discord", ["call", "document"]]] : []),
+      ...(view === "user" ? [["agent", ["call"]]] : []),
     ]);
   }
   return new TextEncoder().encode(JSON.stringify(config));
@@ -339,17 +369,25 @@ function parseAgent(name: string, value: unknown, directory: string) {
     imports: readonly string[];
     spawn: boolean;
   }> = Object.create(null);
-  for (const [importName, imported] of Object.entries(input.imports ?? {})) {
-    if (imported.program === "self" && imported.config !== undefined) {
-      throw new TypeError(`agent '${name}' self Import must inherit its configuration`);
+  const userImports: typeof imports = Object.create(null);
+  for (
+    const [catalog, source] of [[imports, input.imports ?? {}], [userImports, {
+      ...input.imports,
+      ...input.user?.imports,
+    }]] as const
+  ) {
+    for (const [importName, imported] of Object.entries(source)) {
+      if (imported.program === "self" && imported.config !== undefined) {
+        throw new TypeError(`agent '${name}' self Import must inherit its configuration`);
+      }
+      catalog[importName] = {
+        program: imported.program === "self" ? "self" : parseProgram(imported.program, root),
+        config: imported.config ?? {},
+        members: imported.members,
+        imports: imported.imports ?? [],
+        spawn: imported.spawn ?? false,
+      };
     }
-    imports[importName] = {
-      program: imported.program === "self" ? "self" : parseProgram(imported.program, root),
-      config: imported.config ?? {},
-      members: imported.members,
-      imports: imported.imports ?? [],
-      spawn: imported.spawn ?? false,
-    };
   }
   const modelAccess = new Set(input.models ?? []);
   if (
@@ -373,10 +411,18 @@ function parseAgent(name: string, value: unknown, directory: string) {
     imports,
     options,
     parameters: [] as Parameter[],
+    defaults: {} as Record<string, unknown>,
     grantField: undefined as string | undefined,
     durable: false,
     input: input.input,
     config: input.config,
+    user: input.user
+      ? {
+        members: input.user.members,
+        config: merge(input.config, input.user.config) as Record<string, unknown>,
+        imports: userImports,
+      }
+      : undefined,
   };
 }
 

@@ -66,6 +66,32 @@ observation; durable service grants expire relative to the original admission, i
 Provision worlds and start their confined evaluators before enabling routes. Connector does not create worlds, run
 evaluators or commit files. Actor/world/socket templates must reflect intended isolation or deliberate sharing.
 
+## Discord interaction
+
+`/agent` is flat: routing selects the deployment, then enabled YAML options appear directly. Options with a prompt apply
+to that request only. Options without a prompt change your next messages' defaults in this channel/thread; `/agent`
+alone shows them and `/reset` restores YAML defaults. These overlays are private, in-memory and clear on restart.
+`parent` is invocation-only; `persist` and configuration selections may be sticky. A new response thread inherits the
+originating preference snapshot. Already admitted work never changes with these settings.
+
+One complete standalone `janet` backtick fence selects direct `invoke`; bare expressions and prose containing code
+remain prompts. Malformed standalone fences fail rather than becoming inference. Direct execution requires an explicit
+`user.members` authorization independently of channel routing.
+
+An optional `user` view inherits the normal deployment and overrides application `config`/Imports. Zinc user
+configuration sets `inference: false` and uses a separate resident socket. Connector supplies a private `agent` Import,
+allowing human `self` calls to invoke the normal deployment without inheriting elevated user grants. User and agent
+residents share files, not heaps. Derived manifests and self-Import configurations always match the selected catalog.
+
+`/commit paths:world.janet message:...` uses the user's Git commit grant even if the agent has no commit permission.
+Multiple paths are one per line. New files must be staged first. Interrupted commits are never automatically replayed.
+The agent's bindings, prompts and autocomplete expose only its own grants. `/queue list` and `/queue abort` remain;
+`/queue add` and named `/agent` subcommands are removed.
+
+Output preserves the final Lua-era interface: quoted reasoning, fenced Janet source/results, plain answers and compact
+result coordinates. Connector and PA use stable Effect 4.0.3 with matching platform-node. Compiled binaries opt into
+corrected Deno request cancellation and use Discord response flags rather than deprecated ephemeral options.
+
 ## Authority and resident worlds
 
 Zinc's relay retains private task tokens and fresh PA grants outside mutable world code. Its resident evaluator receives

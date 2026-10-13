@@ -22,29 +22,57 @@ agents:
     images: true
     options: [config.chat, config.rerank, config.thinking, config.rounds, input.parent, input.persist]
     imports:
-      repl:
+      repl: &repl
         program:
           sourceDir: zinc
           entryModule: src/repl.janet
           command: [timeout, --kill-after=5s, 900s, janet]
           dependencies: *libraries
         config:
-          socket: "${directory}/run/zinc/${application}-${member}-${channel}/world.sock"
+          socket: "${directory}/run/zinc/agent.sock"
         members: [eval, document]
         imports: [ledger]
         spawn: true
       ledger:
         program: self
         members: [receipt]
-        imports: [repl, ledger, discord]
+        imports: [repl, ledger, discord, git]
         spawn: true
+      git: &git
+        program:
+          sourceDir: zinc
+          entryModule: src/git.janet
+          command: [timeout, --kill-after=5s, 30s, janet]
+          dependencies: *libraries
+        config:
+          repo: "${directory}/worlds/local"
+          executable: /usr/bin/git
+          seconds: 30
+        members: [status, diff]
+    user:
+      members: ["000000000000000000"]
+      config:
+        inference: false
+      imports:
+        repl:
+          <<: *repl
+          config:
+            socket: "${directory}/run/zinc/user.sock"
+        ledger:
+          program: self
+          members: [receipt]
+          imports: [repl, ledger, discord, git, agent]
+          spawn: true
+        git:
+          <<: *git
+          members: [status, diff, add, commit]
     input:
       text: "${prompt}"
       images: "${images}"
     config:
       actor: "discord:${application}:${policy}:member:${member}:channel:${channel}"
-      store: "${directory}/private/zinc/application.db"
-      world: "discord:${application}:${member}:${channel}"
+      store: "${directory}/private/zinc/history.db"
+      world: "discord:${application}:${member}:local"
       repl: true
       run-seconds: 900
       cygnet: "${directory}/zinc/data/cygnet.db"
@@ -53,7 +81,7 @@ agents:
         llama: { url: "http://127.0.0.1:8000" }
       chat: llama:chat
       rerank: llama:rerank
-      thinking: none
+      thinking: default
 policies:
   members: {}
   channels: {}

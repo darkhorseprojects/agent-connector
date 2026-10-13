@@ -6,6 +6,7 @@ import {
   Events,
   GatewayIntentBits,
   type Message,
+  MessageFlags,
   Partials,
   type SendableChannels,
 } from "discord.js";
@@ -78,6 +79,7 @@ type Prepared = {
   override: Record<string, unknown>;
   context: InvocationContext;
   grant: DiscordContext;
+  invocation: "call" | "invoke" | "commit";
 };
 type Work = Prepared & {
   id: string;
@@ -167,6 +169,7 @@ export function runConnector(options: { token: string; config: ConnectorConfig }
     const attempted = new Set<string>();
     const buffered = new Map<string, Message>();
     const blocked = new Set<string>();
+    const sessionOptions = new Map<string, Record<string, unknown>>();
     let catchingUp = true;
     let scanning = false;
     let connection = 0;
@@ -177,7 +180,8 @@ export function runConnector(options: { token: string; config: ConnectorConfig }
       for (const admission of store.open()) {
         if (
           store.last(admission.id, "abort_requested") &&
-          (!config.agents[admission.context.policy]?.durable || !store.last(admission.id, "started"))
+          (admission.source.member === "commit" || !config.agents[admission.context.policy]?.durable ||
+            !store.last(admission.id, "started"))
         ) {
           store.event(admission.id, "cancelled");
           continue;
@@ -207,7 +211,20 @@ export function runConnector(options: { token: string; config: ConnectorConfig }
                 grantExpiresAt: Date.now() + config.limits.stopMs,
               });
             }
-            return prepareRequest(admission, config, client, store, signal);
+            return prepareRequest(admission, config, client, store, signal).then((prepared) => {
+              if (admission.source.createThread && prepared.context.channel !== admission.source.channel) {
+                const thread = JSON.stringify([
+                  prepared.context.application,
+                  prepared.context.policy,
+                  prepared.context.member,
+                  prepared.context.channel,
+                ]);
+                if (!sessionOptions.has(thread)) {
+                  sessionOptions.set(thread, { ...admission.source.preferences });
+                }
+              }
+              return prepared;
+            });
           },
           catch: (error) => error,
         }).pipe(
@@ -223,7 +240,8 @@ export function runConnector(options: { token: string; config: ConnectorConfig }
               const error = Cause.squash(cause);
               if (
                 Cause.isTimeoutError(error) && config.agents[admission.context.policy]?.durable &&
-                work?.member !== "abort" && store.last(admission.id, "started") &&
+                work?.member !== "abort" && admission.source.member !== "commit" &&
+                store.last(admission.id, "started") &&
                 JSON.parse(store.last<Prepared>(admission.id, "prepared")!.input).persist !== false &&
                 Date.now() < admission.grantExpiresAt
               ) {
@@ -279,11 +297,11 @@ export function runConnector(options: { token: string; config: ConnectorConfig }
         parent,
         source.guildId ?? undefined,
       );
-      if (command && source.commandName === "queue" && source.options.getSubcommand() !== "add") {
+      if (command && source.commandName === "queue") {
         const operation = source.options.getSubcommand();
         const owned = attempt(async () => {
           if (!selected.policy) throw new Error("This command is not configured here.");
-          await source.deferReply({ ephemeral: true });
+          await source.deferReply({ flags: MessageFlags.Ephemeral });
           const requests = store.open().filter((item) =>
             item.context.member === source.user.id && item.context.policy === selected.policy &&
             (item.source.channel === source.channelId ||
@@ -313,7 +331,10 @@ export function runConnector(options: { token: string; config: ConnectorConfig }
           if (!request) throw new Error("Request is not in your queue.");
           store.event(id, "abort_requested", { member: source.user.id });
           await Effect.runPromise(FiberMap.remove(fibers, id));
-          if (config.agents[request.context.policy].durable && store.last(id, "started")) {
+          if (
+            request.source.member !== "commit" && config.agents[request.context.policy].durable &&
+            store.last(id, "started")
+          ) {
             const prepared = store.last<Prepared>(id, "prepared")!;
             const work: Work = {
               ...prepared,
@@ -340,21 +361,27 @@ export function runConnector(options: { token: string; config: ConnectorConfig }
           attempt(async () => {
             const content = error instanceof Error ? error.message : String(error);
             if (source.deferred) await source.editReply(content);
-            else await source.reply({ content, ephemeral: true });
+            else await source.reply({ content, flags: MessageFlags.Ephemeral });
           }).pipe(Effect.orElseSucceed(() => undefined))
         ));
         submit(`queue:${source.id}`, owned);
         return;
       }
-      if (command && source.commandName !== "agent" && source.commandName !== "queue") return;
+      if (command && !["agent", "reset", "commit"].includes(source.commandName)) return;
       const request = command
-        ? selected.policy && (source.commandName === "queue" || source.options.getSubcommand() === selected.policy)
-          ? { policy: selected.policy, input: source.options.getString("prompt")?.trim() ?? "", createThread: false }
+        ? selected.policy
+          ? {
+            policy: selected.policy,
+            input: source.commandName === "agent" ? source.options.getString("prompt")?.trim() ?? "" : "",
+            createThread: false,
+          }
           : null
         : route(config, source);
       if (!request) {
         if (command) {
-          void source.reply({ content: "This command is not configured here.", ephemeral: true }).catch(console.error);
+          void source.reply({ content: "This command is not configured here.", flags: MessageFlags.Ephemeral }).catch(
+            console.error,
+          );
         }
         return;
       }
@@ -365,25 +392,14 @@ export function runConnector(options: { token: string; config: ConnectorConfig }
         : policy.images
         ? [...source.attachments.values()].filter((item) => item.contentType?.startsWith("image/"))
         : [];
-      if (command && (image && !policy.images || !request.input && !image)) {
-        void source.reply({
-          content: image ? "This agent does not accept images." : "Prompt cannot be empty.",
-          ephemeral: true,
-        }).catch(console.error);
-        return;
-      }
+      if (image && !policy.images) throw new Error("This agent does not accept images.");
       const values: Record<string, unknown> = {};
       if (command && source.commandName === "agent") {
-        for (const field of policy.parameters) {
-          const method =
-            ({ string: "getString", boolean: "getBoolean", integer: "getInteger", number: "getNumber" } as const)[
-              field.type
-            ];
-          const value = source.options[method](field.name);
-          if (value !== null) values[field.name] = value;
+        for (const option of source.options.data) {
+          if (option.name !== "prompt" && option.name !== "image") values[option.name] = option.value;
         }
       }
-      if (command) await source.deferReply({ ephemeral: true });
+      if (command) await source.deferReply({ flags: MessageFlags.Ephemeral });
       const id = crypto.randomUUID();
       const context = {
         application: config.identity.application,
@@ -393,9 +409,63 @@ export function runConnector(options: { token: string; config: ConnectorConfig }
         guild: source.guildId ?? undefined,
         message: source.id,
       };
-      const overrides = optionValues(policy, values);
+      const session = JSON.stringify([context.application, context.policy, context.member, context.channel]);
+      if (command && source.commandName === "reset") {
+        sessionOptions.delete(session);
+        await source.editReply("Restored ac.yaml defaults here. History and the world are unchanged.");
+        return;
+      }
+      optionValues(policy, values);
+      if (command && source.commandName === "agent" && !request.input && !image) {
+        for (const name of Object.keys(values)) {
+          const field = policy.parameters.find((item) => item.name === name)!;
+          if (!field.path.startsWith("config.") && field.path !== "input.persist") {
+            throw new Error(`${name} requires a prompt; it applies to one invocation.`);
+          }
+        }
+        const settings = { ...sessionOptions.get(session), ...values };
+        sessionOptions.set(session, settings);
+        await source.editReply(
+          policy.parameters.map((field) =>
+            `${field.name}: ${
+              Object.hasOwn(settings, field.name) ? String(settings[field.name]) : String(policy.defaults[field.name])
+            }`
+          ).join("\n") + "\nApplies to your next messages here · /reset restores defaults.",
+        );
+        return;
+      }
+      const overrides = optionValues(policy, { ...sessionOptions.get(session), ...values });
+      let member: Admission["source"]["member"] = "call";
+      let code: string | undefined;
+      const opening = /^(`{3,})janet[ \t]*(?:\r?\n|$)/.exec(request.input);
+      const closing = opening && new RegExp("^[ \\t]*`{" + opening[1].length + ",}[ \\t]*$", "m");
+      const fenced = /^(`{3,})janet[ \t]*\r?\n([\s\S]*?)\r?\n\1[ \t]*$/.exec(request.input);
+      if (fenced && !closing!.test(fenced[2])) {
+        if (!fenced[2].trim()) throw new Error("The Janet block is empty.");
+        member = "invoke";
+        code = fenced[2];
+      } else if (opening && !closing!.test(request.input.slice(opening[0].length))) {
+        throw new Error("Close the standalone Janet block before sending it.");
+      }
+      if (command && source.commandName === "commit") member = "commit";
+      if (member !== "call") {
+        if (!policy.user?.members.includes(context.member)) {
+          throw new Error("Direct execution is not granted to you here.");
+        }
+        if (attachments.length) throw new Error("Direct execution does not accept images.");
+        if (member === "commit" && !policy.user.imports.git?.members.includes("commit")) {
+          throw new Error("Git commit is not granted to you here.");
+        }
+      }
       const prompt = request.input || "Describe the attached image.";
-      const input = command
+      const input = member === "commit" && command
+        ? JSON.stringify({
+          paths: source.options.getString("paths", true).split(/\r?\n/),
+          message: source.options.getString("message", true),
+        })
+        : member === "invoke"
+        ? JSON.stringify({ ...overrides.input, code })
+        : command
         ? invocationInput(
           policy,
           context,
@@ -420,6 +490,7 @@ export function runConnector(options: { token: string; config: ConnectorConfig }
             policy.input,
             policy.durable,
             policy.grantField,
+            policy.user,
           ])),
         ),
       ).toHex();
@@ -432,6 +503,8 @@ export function runConnector(options: { token: string; config: ConnectorConfig }
         overrides,
         source: {
           command,
+          member,
+          preferences: { ...sessionOptions.get(session) },
           channel: source.channelId,
           parent,
           createThread: request.createThread,
@@ -450,7 +523,7 @@ export function runConnector(options: { token: string; config: ConnectorConfig }
         if (command) await source.editReply("Queue capacity exceeded; request rejected.");
         return;
       }
-      if (command) await source.editReply(`Queued ${admission.id}. Results are posted in this channel.`);
+      if (command) await source.editReply(`Queued ${admission.id}. Results are posted here.`);
       drain();
     };
 
@@ -582,7 +655,7 @@ export function runConnector(options: { token: string; config: ConnectorConfig }
         void receive(interaction).catch(async (error) => {
           const content = error instanceof Error ? error.message : String(error);
           if (interaction.deferred) await interaction.editReply(content.slice(0, 2000));
-          else await interaction.reply({ content: content.slice(0, 2000), ephemeral: true });
+          else await interaction.reply({ content: content.slice(0, 2000), flags: MessageFlags.Ephemeral });
         }).catch(console.error);
       } else if (interaction.isAutocomplete() && interaction.commandName === "agent") {
         submit(
@@ -646,6 +719,9 @@ async function prepareRequest(
   ) {
     throw new Error("Saved request is no longer authorized here.");
   }
+  if (admission.source.member !== "call" && !policy.user?.members.includes(admission.context.member)) {
+    throw new Error("Saved user authority is no longer granted.");
+  }
   let prepared = store.last<Prepared>(admission.id, "prepared");
   if (!prepared) {
     let channel = admission.source.channel;
@@ -690,16 +766,17 @@ async function prepareRequest(
     }
     const context = { ...admission.context, channel };
     const overrides = admission.overrides as { input: Record<string, unknown>; config: Record<string, unknown> };
-    let input = admission.source.command
+    let input = admission.source.command || admission.source.member !== "call"
       ? admission.input
       : invocationInput(policy, context, admission.input, await loadImages(attachments, signal), overrides.input);
-    if (policy.durable) {
+    if (policy.durable && admission.source.member !== "commit") {
       const value = JSON.parse(input);
       value.request = admission.id;
       input = JSON.stringify(value);
     }
     prepared = {
       deployment: admission.deployment,
+      invocation: admission.source.member,
       context,
       input,
       override: overrides.config,
@@ -719,7 +796,9 @@ async function prepareRequest(
   if (!channel?.isSendable()) throw new Error("Saved output channel is unavailable.");
   const attached = store.last<{ run: number; branch: number }>(admission.id, "attached");
   const started = store.last(admission.id, "started");
-  if (started && (!policy.durable || JSON.parse(prepared.input).persist === false)) {
+  if (
+    started && (admission.source.member === "commit" || !policy.durable || JSON.parse(prepared.input).persist === false)
+  ) {
     throw new Error("AMBIGUOUS / UNTRUSTED: interrupted nonpersistent execution cannot be replayed.");
   }
   return {
@@ -753,7 +832,7 @@ async function autocomplete(
     interaction.guildId ?? undefined,
   );
   const focused = interaction.options.getFocused(true);
-  if (!selected.policy || interaction.options.getSubcommand() !== selected.policy) {
+  if (!selected.policy) {
     await interaction.respond([]);
     return;
   }
@@ -825,6 +904,9 @@ function task(
       );
     }
     const policy = config.agents[work.context.policy];
+    if (work.invocation !== "call" && !policy.user?.members.includes(work.context.member)) {
+      return yield* Effect.fail(new Error("Saved user authority is no longer granted."));
+    }
     const deployment = new Uint8Array(
       yield* Effect.promise(() =>
         crypto.subtle.digest(
@@ -842,6 +924,7 @@ function task(
             policy.input,
             policy.durable,
             policy.grantField,
+            policy.user,
           ])),
         )
       ),
@@ -864,6 +947,7 @@ function task(
       discord,
       modelGateway: gateway?.config,
       stopMs: config.limits.stopMs,
+      view: work.invocation === "call" ? "agent" as const : "user" as const,
     };
     if (work.member === "abort") {
       yield* Effect.addFinalizer(() =>
@@ -920,7 +1004,11 @@ function task(
         return sent;
       },
     };
-    const renderer = new DiscordRenderer(target, config.limits.outputMessages, policy.durable);
+    const renderer = new DiscordRenderer(
+      target,
+      config.limits.outputMessages,
+      policy.durable && work.invocation !== "commit",
+    );
     const decoder = new TextDecoder("utf-8", { fatal: true });
     let terminal: string | undefined;
     let traceback: string | undefined;
@@ -951,7 +1039,7 @@ function task(
         );
       }
     }
-    if (policy.durable && store.last(work.id, "started")) {
+    if (work.invocation !== "commit" && policy.durable && store.last(work.id, "started")) {
       yield* Stream.runForEach(
         runAgent({ ...agent, member: "pending", input: "" }),
         (event) =>
@@ -980,7 +1068,7 @@ function task(
     yield* Stream.runForEach(
       runAgent({
         ...agent,
-        member: work.member,
+        member: work.invocation,
         input: work.input,
       }).pipe(Stream.mapError((error: Error) => Object.assign(error, { detail: traceback }))),
       (event) => {
@@ -1008,7 +1096,7 @@ function task(
           decoder.decode();
           text = decoder.decode(event.output);
         }
-        if (policy.durable && event.type !== "result") {
+        if (policy.durable && work.invocation !== "commit" && event.type !== "result") {
           if (event.type !== "emit") return Effect.fail(new Error("JSON agent events must use emit frames"));
           const frame = decodeEvent(JSON.parse(text));
           if (frame.type === "start" && frame.root && frame.persist) {

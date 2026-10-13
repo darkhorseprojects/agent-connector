@@ -96,55 +96,62 @@ export async function registerCommand(
 ): Promise<void> {
   const rest = new REST({ version: "10" }).setToken(token);
   const route = `/applications/${application}/commands` as const;
-  const command = {
-    name: "agent",
-    description: "Run a configured agent",
-    options: Object.entries(agents).filter(([, agent]) => agent.input).map(([name, policy]) => ({
-      type: 1,
-      name,
-      description: `Run ${name}`,
-      options: [
-        { type: 3, name: "prompt", description: "Prompt for the agent", required: false, max_length: 6000 },
-        ...(policy.images ? [{ type: 11, name: "image", description: "Image for the agent", required: false }] : []),
-        ...policy.parameters.map((field) => ({
-          type: { string: 3, integer: 4, boolean: 5, number: 10 }[field.type],
-          name: field.name,
-          description: field.description,
-          required: false,
-          ...(field.autocomplete ? { autocomplete: true } : {}),
-          ...(field.choices ? { choices: field.choices.map((value) => ({ name: value, value })) } : {}),
-          ...(field.minimum === undefined ? {} : { min_value: field.minimum }),
-          ...(field.maximum === undefined ? {} : { max_value: field.maximum }),
-        })),
-      ],
+  const exposed = Object.values(agents).filter((agent) => agent.input);
+  const parameters = new Map<string, Agent["parameters"][number]>();
+  for (const agent of exposed) {
+    for (const field of agent.parameters) {
+      const previous = parameters.get(field.name);
+      if (previous && JSON.stringify(previous) !== JSON.stringify(field)) {
+        throw new TypeError(`conflicting /agent option: ${field.name}`);
+      }
+      parameters.set(field.name, field);
+    }
+  }
+  const options = [
+    { type: 3, name: "prompt", description: "Prompt or standalone Janet block", required: false, max_length: 6000 },
+    ...(exposed.some((agent) => agent.images)
+      ? [{ type: 11, name: "image", description: "Image for the agent", required: false }]
+      : []),
+    ...[...parameters.values()].map((field) => ({
+      type: { string: 3, integer: 4, boolean: 5, number: 10 }[field.type],
+      name: field.name,
+      description: field.description,
+      required: false,
+      ...(field.autocomplete ? { autocomplete: true } : {}),
+      ...(field.choices ? { choices: field.choices.map((value) => ({ name: value, value })) } : {}),
+      ...(field.minimum === undefined ? {} : { min_value: field.minimum }),
+      ...(field.maximum === undefined ? {} : { max_value: field.maximum }),
     })),
-  };
-  await rest.post(route, { body: command });
-  await rest.post(route, {
-    body: {
-      name: "queue",
-      description: "Manage your queued agent requests",
-      options: [
-        {
-          type: 1,
-          name: "add",
-          description: "Queue a request using agent defaults",
+  ];
+  if (options.length > 25) throw new TypeError("Discord permits at most 25 /agent options");
+  await rest.put(route, {
+    body: [
+      ...(exposed.length ? [{ name: "agent", description: "Run the agent or change your settings", options }] : []),
+      { name: "reset", description: "Restore ac.yaml settings for your messages here" },
+      {
+        name: "queue",
+        description: "Manage your queued requests",
+        options: [
+          { type: 1, name: "list", description: "List your waiting, active or blocked requests" },
+          {
+            type: 1,
+            name: "abort",
+            description: "Cancel without rolling back performed effects",
+            options: [{ type: 3, name: "request", description: "Queued request ID", required: true }],
+          },
+        ],
+      },
+      ...(exposed.some((agent) => agent.user?.imports.git?.members.includes("commit"))
+        ? [{
+          name: "commit",
+          description: "Commit selected world files with your own permission",
           options: [
-            { type: 3, name: "prompt", description: "Prompt for the agent", required: false, max_length: 6000 },
-            { type: 11, name: "image", description: "Image for the agent", required: false },
+            { type: 3, name: "paths", description: "Repository paths, one per line", required: true },
+            { type: 3, name: "message", description: "Commit message", required: true, max_length: 2048 },
           ],
-        },
-        { type: 1, name: "list", description: "List your waiting, active or blocked requests" },
-        {
-          type: 1,
-          name: "abort",
-          description: "Cancel a request without rolling back performed effects",
-          options: [
-            { type: 3, name: "request", description: "Queued request ID", required: true },
-          ],
-        },
-      ],
-    },
+        }]
+        : []),
+    ],
   });
 }
 

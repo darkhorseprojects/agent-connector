@@ -1,7 +1,7 @@
 import manifest from "../deno.json" with { type: "json" };
 import { join, resolve } from "@std/path";
 import { Cause, Effect, Exit } from "effect";
-import { checkAgent, materializeDiscordPackage } from "./agent.ts";
+import { checkAgent, materializePackages } from "./agent.ts";
 import { emptyConfig, parseConfig } from "./config.ts";
 import { runConnector } from "./connector.ts";
 import { OperatorLog } from "./diagnostics.ts";
@@ -34,7 +34,7 @@ async function connect(path: string): Promise<void> {
     await Deno.writeTextFile(configPath, source, { createNew: true, mode: 0o644 });
   }
   const config = parseConfig(source, path, true);
-  if (Object.values(config.agents).some((agent) => agent.discord)) await materializeDiscordPackage();
+  if (Object.values(config.agents).some((agent) => agent.discord || agent.user)) await materializePackages();
   for (const agent of Object.values(config.agents)) await Effect.runPromise(checkAgent(agent, config.limits));
   const token = await readSecret("Discord bot token");
   const identity = await validateToken(token);
@@ -59,7 +59,7 @@ async function settings(path: string) {
 
 async function check(path: string): Promise<void> {
   const config = parseConfig(await Deno.readTextFile(join(path, CONFIG)), path);
-  if (Object.values(config.agents).some((agent) => agent.discord)) await materializeDiscordPackage();
+  if (Object.values(config.agents).some((agent) => agent.discord || agent.user)) await materializePackages();
   for (const [name, agent] of Object.entries(config.agents)) {
     await Effect.runPromise(checkAgent(agent, config.limits));
     console.log(`${name}: ${agent.program.sourceDir}#${agent.program.entryModule}`);
@@ -68,7 +68,7 @@ async function check(path: string): Promise<void> {
 
 async function run(path: string): Promise<void> {
   const config = await settings(path);
-  if (Object.values(config.agents).some((agent) => agent.discord)) await materializeDiscordPackage();
+  if (Object.values(config.agents).some((agent) => agent.discord || agent.user)) await materializePackages();
   for (const agent of Object.values(config.agents)) await Effect.runPromise(checkAgent(agent, config.limits));
   await registerCommand(config.token, config.identity.application, config.agents);
   const controller = new AbortController();
