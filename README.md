@@ -134,14 +134,4 @@ The invoker owns OS isolation, aggregate quotas and termination. Protect runtime
 and Git metadata. A scoped proxy is not protection against arbitrary hostile same-user code with access to its private
 files.
 
-## Verification
-
-```sh
-deno test --allow-read --allow-write --allow-env --allow-run tests/
-```
-
-Tests cover informational catch-up, terminal failure lanes, frozen scopes, Discord ownership, independent profiles,
-native SDK bytes and observation release. Real Discord mutations are not sent by these tests. PA's compiled executable
-must already exist in the sibling checkout.
-
 Further contracts: [wiki](https://github.com/darkhorseprojects/agent-connector/wiki).

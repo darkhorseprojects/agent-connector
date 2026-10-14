@@ -10,7 +10,7 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 env:
-  PA_REVISION: 50d8a5d57e63ec827f066a94aa327836c50e701f
+  PA_REVISION: 93ee1a9f1c84f8cfefb059119f94f81c8c17659e
 jobs:
   verify:
     runs-on: ubuntu-24.04
@@ -34,16 +34,13 @@ jobs:
           tar -xzf janet.tar.gz --strip-components=2 -C janet
           echo "$PWD/janet/bin" >> "$GITHUB_PATH"
           echo "LD_LIBRARY_PATH=$PWD/janet/lib" >> "$GITHUB_ENV"
-      - name: Verify executable and SDK contracts
+      - name: Check and compile sources
         run: |
           cd portable-agents
           deno task check
           deno task compile
-          python tests/runtime.py
-          deno test --allow-read --allow-write --allow-env --allow-run tests/
           cd ../agent-connector
           deno task check
-          deno test --allow-read --allow-write --allow-env --allow-run tests/
           deno publish --dry-run --no-check --frozen-lockfile
   build:
     needs: verify

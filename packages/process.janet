@@ -4,7 +4,7 @@
 (defn spawn [value config &opt send]
   (def child (os/spawn (config :command) :pd {:in :pipe :out :pipe :err stderr}))
   (def exited (ev/chan))
-  (ev/spawn (defer (ev/chan-close exited) (os/proc-wait child)))
+  (ev/go (fn [] (os/proc-wait child)) nil exited)
   (def reader (wire/reader (child :out)))
   (defer (do (ev/close (child :in)) (ev/close (child :out)))
     (with-dyns [:pa/limits (merge (dyn :pa/limits) {"frameBytes" (min ((dyn :pa/limits) "frameBytes") (config :maximumBytes))})]
