@@ -2,7 +2,6 @@
   "name": "@darkhorseprojects/agent-connector",
   "version": "0.2.0",
   "license": "AGPL-3.0-only",
-  "unstable": ["no-legacy-abort"],
   "exports": "./src/main.ts",
   "tasks": {
     "check": "deno fmt --check && deno lint && deno check --frozen src/main.ts tools/*.ts",
@@ -10,16 +9,12 @@
   },
   "imports": {
     "@darkhorseprojects/portable-agents": "../portable-agents/sdk/mod.ts",
-    "@effect/platform-node/child-process": "npm:@effect/platform-node@4.0.3/NodeChildProcessSpawner",
-    "@effect/platform-node/file-system": "npm:@effect/platform-node@4.0.3/NodeFileSystem",
-    "@effect/platform-node/path": "npm:@effect/platform-node@4.0.3/NodePath",
     "@napi-rs/keyring": "npm:@napi-rs/keyring@2.1.0",
     "@std/path": "jsr:@std/path@1.1.6",
     "@std/streams/byte-slice-stream": "jsr:@std/streams@1.2.0/byte-slice-stream",
     "@std/yaml": "jsr:@std/yaml@1.2.0",
     "discord.js": "npm:discord.js@14.27.0",
-    "effect": "npm:effect@4.0.3",
-    "effect/process": "npm:effect@4.0.3/process"
+    "effect": "npm:effect@4.0.3"
   },
   "fmt": {
     "lineWidth": 120,

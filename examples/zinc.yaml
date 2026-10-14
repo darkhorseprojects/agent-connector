@@ -13,73 +13,42 @@ agents:
     program:
       sourceDir: zinc
       entryModule: zinc.md
-      command: [timeout, --kill-after=5s, 900s, janet]
-      dependencies: &libraries
+      entry: self
+      dependencies:
         library: zinc/jpm_tree/lib
-    limits: { frameBytes: 16777216, depth: 64, inFlight: 32, handles: 4096, admissionSeconds: 10 }
-    spawn: [setsid, --, timeout, --kill-after=5s, 900s, janet]
+    limits: { frameBytes: 16777216, depth: 64, admissionSeconds: 10 }
     discord: true
     images: true
     options: [config.chat, config.rerank, config.thinking, config.rounds, input.parent, input.persist]
-    imports:
-      repl: &repl
-        program:
-          sourceDir: zinc
-          entryModule: src/repl.janet
-          command: [timeout, --kill-after=5s, 900s, janet]
-          dependencies: *libraries
-        config:
-          socket: "${directory}/run/zinc/agent.sock"
-        members: [eval, document]
-        imports: [ledger]
-        spawn: true
-      ledger:
-        program: self
-        members: [receipt]
-        imports: [repl, ledger, discord, git]
-        spawn: true
-      git: &git
-        program:
-          sourceDir: zinc
-          entryModule: src/git.janet
-          command: [timeout, --kill-after=5s, 30s, janet]
-          dependencies: *libraries
-        config:
-          repo: "${directory}/worlds/local"
-          executable: /usr/bin/git
-          seconds: 30
-        members: [status, diff]
+    models: [openrouter:YOUR_MODEL]
+    capabilities: {}
     user:
       members: ["000000000000000000"]
       config:
         inference: false
-      imports:
-        repl:
-          <<: *repl
-          config:
-            socket: "${directory}/run/zinc/user.sock"
-        ledger:
-          program: self
-          members: [receipt]
-          imports: [repl, ledger, discord, git, agent]
-          spawn: true
-        git:
-          <<: *git
-          members: [status, diff, add, commit]
+        commit: true
     input:
       text: "${prompt}"
       images: "${images}"
     config:
       actor: "discord:${application}:${policy}:member:${member}:channel:${channel}"
-      store: "${directory}/private/zinc/history.db"
+      store: "${directory}/private/history.db"
       world: "discord:${application}:${member}:local"
+      file: "${directory}/world/world.janet"
+      instructions: "${directory}/world/world.md"
       repl: true
+      seconds: 120
+      commit: false
       run-seconds: 900
       cygnet: "${directory}/zinc/data/cygnet.db"
       stopwords: "${directory}/zinc/data/stopwords-iso.json"
       providers:
         llama: { url: "http://127.0.0.1:8000" }
-      chat: llama:chat
+        openrouter:
+          url: https://openrouter.ai/api
+          identity: "${openrouter.identity}"
+          transport: "${openrouter.transport}"
+      chat: openrouter:YOUR_MODEL
       rerank: llama:rerank
       thinking: default
 policies:

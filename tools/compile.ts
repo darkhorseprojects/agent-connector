@@ -26,7 +26,6 @@ const status = await new Deno.Command(Deno.execPath(), {
     "compile",
     ...imports,
     "--frozen",
-    "--unstable-no-legacy-abort",
     "--allow-read",
     "--allow-write",
     "--allow-net",

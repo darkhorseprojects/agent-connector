@@ -4,6 +4,7 @@ import { Cause, Effect, Exit } from "effect";
 import { checkAgent, materializePackages } from "./agent.ts";
 import { emptyConfig, parseConfig } from "./config.ts";
 import { runConnector } from "./connector.ts";
+import { capability } from "./capability.ts";
 import { OperatorLog } from "./diagnostics.ts";
 import { loginOpenRouter, logoutOpenRouter, openRouterStatus } from "./model/auth.ts";
 import {
@@ -34,7 +35,9 @@ async function connect(path: string): Promise<void> {
     await Deno.writeTextFile(configPath, source, { createNew: true, mode: 0o644 });
   }
   const config = parseConfig(source, path, true);
-  if (Object.values(config.agents).some((agent) => agent.discord || agent.user)) await materializePackages();
+  if (Object.values(config.agents).some((agent) => agent.discord || agent.modelAccess.size)) {
+    await materializePackages();
+  }
   for (const agent of Object.values(config.agents)) await Effect.runPromise(checkAgent(agent, config.limits));
   const token = await readSecret("Discord bot token");
   const identity = await validateToken(token);
@@ -59,7 +62,9 @@ async function settings(path: string) {
 
 async function check(path: string): Promise<void> {
   const config = parseConfig(await Deno.readTextFile(join(path, CONFIG)), path);
-  if (Object.values(config.agents).some((agent) => agent.discord || agent.user)) await materializePackages();
+  if (Object.values(config.agents).some((agent) => agent.discord || agent.modelAccess.size)) {
+    await materializePackages();
+  }
   for (const [name, agent] of Object.entries(config.agents)) {
     await Effect.runPromise(checkAgent(agent, config.limits));
     console.log(`${name}: ${agent.program.sourceDir}#${agent.program.entryModule}`);
@@ -68,7 +73,9 @@ async function check(path: string): Promise<void> {
 
 async function run(path: string): Promise<void> {
   const config = await settings(path);
-  if (Object.values(config.agents).some((agent) => agent.discord || agent.user)) await materializePackages();
+  if (Object.values(config.agents).some((agent) => agent.discord || agent.modelAccess.size)) {
+    await materializePackages();
+  }
   for (const agent of Object.values(config.agents)) await Effect.runPromise(checkAgent(agent, config.limits));
   await registerCommand(config.token, config.identity.application, config.agents);
   const controller = new AbortController();
@@ -99,6 +106,10 @@ async function main(): Promise<void> {
   if (command === "logout" && args.length === 1 && args[0] === "openrouter") return await logoutOpenRouter();
   if (command === "auth" && args.length === 1 && args[0] === "status") return await openRouterStatus();
   if (command === "incident" && args.length === 1) return console.log(await new OperatorLog().incident(args[0]));
+  if (command === "capability" && args.length === 2) {
+    await capability(await directory(args[0], false), args[1]);
+    Deno.exit(Deno.exitCode);
+  }
   if (args.length > 1) throw new Error(`usage: agc ${command} [DIRECTORY]`);
   const execute = command === "connect" ? connect : command === "check" ? check : command === "run" ? run : undefined;
   if (!execute) throw new Error(`unknown command: ${command}`);

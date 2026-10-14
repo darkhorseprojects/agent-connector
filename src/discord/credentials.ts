@@ -132,7 +132,7 @@ export async function registerCommand(
         name: "queue",
         description: "Manage your queued requests",
         options: [
-          { type: 1, name: "list", description: "List your waiting, active or blocked requests" },
+          { type: 1, name: "list", description: "List your waiting, active or detached requests" },
           {
             type: 1,
             name: "abort",
@@ -141,7 +141,7 @@ export async function registerCommand(
           },
         ],
       },
-      ...(exposed.some((agent) => agent.user?.imports.git?.members.includes("commit"))
+      ...(exposed.some((agent) => agent.user?.config.commit === true)
         ? [{
           name: "commit",
           description: "Commit selected world files with your own permission",

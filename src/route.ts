@@ -13,7 +13,7 @@ export function stripBotMention(content: string, botId: string): string | null {
 }
 
 export function selectPolicy(
-  config: ConnectorConfig,
+  config: Pick<ConnectorConfig, "policies">,
   member: string,
   channel: string,
   parent: string | undefined,

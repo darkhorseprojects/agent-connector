@@ -1,9 +1,6 @@
-import * as NodeChildProcessSpawner from "@effect/platform-node/child-process";
-import * as NodeFileSystem from "@effect/platform-node/file-system";
-import * as NodePath from "@effect/platform-node/path";
-import { call, type Import, type Program, stream } from "@darkhorseprojects/portable-agents";
+import { spawn } from "@darkhorseprojects/portable-agents";
 import { dirname, isAbsolute, join } from "@std/path";
-import { Effect, Layer, Stream } from "effect";
+import { Effect, Stream } from "effect";
 import {
   type Agent,
   configureParameters,
@@ -12,56 +9,53 @@ import {
   type InvocationContext,
   type Limits,
 } from "./config.ts";
-import type { DiscordGrant } from "./discord/rpc.ts";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
-const processLayer = Layer.provideMerge(
-  NodeChildProcessSpawner.layer,
-  Layer.merge(NodeFileSystem.layer, NodePath.layer),
-);
 
-function packageDirectory(name: string): string {
+function packageDirectory(): string {
   const home = Deno.env.get("HOME") ?? Deno.env.get("USERPROFILE");
   if (Deno.build.os === "windows") {
     const data = Deno.env.get("LOCALAPPDATA");
     if (!data || !isAbsolute(data)) throw new Error("LOCALAPPDATA is unavailable");
-    return join(data, "Agent Connector", "packages", name);
+    return join(data, "Agent Connector", "capabilities");
   }
   if (!home || !isAbsolute(home)) throw new Error("home directory is unavailable");
   if (Deno.build.os === "darwin") {
-    return join(home, "Library", "Application Support", "Agent Connector", "packages", name);
+    return join(home, "Library", "Application Support", "Agent Connector", "capabilities");
   }
   const data = Deno.env.get("XDG_DATA_HOME");
-  return join(
-    data && isAbsolute(data) ? data : join(home, ".local", "share"),
-    "agent-connector",
-    "packages",
-    name,
-  );
+  return join(data && isAbsolute(data) ? data : join(home, ".local", "share"), "agent-connector", "capabilities");
 }
 
 export async function materializePackages(): Promise<void> {
-  for (const name of ["discord", "agent"]) {
-    const output = join(packageDirectory(name), `${name}.md`);
+  for (const name of ["discord", "model", "process"]) {
+    const output = join(packageDirectory(), `${name}.janet`);
     await Deno.mkdir(dirname(output), { recursive: true });
-    await Deno.writeFile(output, await Deno.readFile(new URL(`../packages/${name}/${name}.md`, import.meta.url)));
+    const staged = `${output}.${crypto.randomUUID()}`;
+    await Deno.writeFile(staged, await Deno.readFile(new URL(`../packages/${name}.janet`, import.meta.url)));
+    await Deno.rename(staged, output);
   }
 }
 
 export function checkAgent(agent: Agent, limits: Limits) {
   return Effect.gen(function* () {
     if (agent.input) {
-      const description = yield* call(
-        {
-          program: agent.program,
-          limits: agent.limits,
-          cwd: agent.directory,
-          member: "describe",
-          forceKillAfter: limits.stopMs,
-        },
-        encoder.encode(""),
-        encoder.encode(JSON.stringify(agent.config)),
+      const description = yield* Stream.runFold(
+        spawn(
+          {
+            program: { ...agent.program, entry: "describe" },
+            limits: agent.limits,
+            cwd: agent.directory,
+            environment: agent.environment,
+          },
+          encoder.encode(""),
+          encoder.encode(JSON.stringify(Object.fromEntries(
+            Object.entries(agent.config).filter(([, value]) => !JSON.stringify(value).includes("${")),
+          ))),
+        ),
+        (): Uint8Array => new Uint8Array(),
+        (output, event) => event.type === "result" ? event.output : output,
       );
       yield* Effect.try({
         try: () => configureParameters(agent, JSON.parse(decoder.decode(description))),
@@ -73,164 +67,97 @@ export function checkAgent(agent: Agent, limits: Limits) {
         catch: (error) => error instanceof Error ? error : new Error(String(error)),
       });
     }
-    for (const grant of [...Object.values(agent.imports), ...Object.values(agent.user?.imports ?? {})]) {
-      if (grant.program === "self") continue;
-      const program = grant.program;
+    if (agent.discord && !agent.capabilityField) throw new Error("agent has no provided-library configuration field");
+    for (const capability of [...Object.values(agent.capabilities), ...Object.values(agent.user?.capabilities ?? {})]) {
       yield* Effect.tryPromise({
-        try: () => Deno.stat(join(program.sourceDir, program.entryModule)),
+        try: () => Deno.stat(capability.module),
         catch: (error) => error instanceof Error ? error : new Error(String(error)),
       });
     }
-  }).pipe(Effect.timeout(limits.lifetimeMs), Effect.provide(processLayer));
+  }).pipe(Effect.timeout(limits.lifetimeMs));
 }
 
 export function modelCatalog(
   agent: Agent,
   context: InvocationContext,
   role: string,
-  stopMs: number,
-  gateway?: { origin: string; token: string },
+  service?: Service,
 ) {
-  return Effect.gen(function* () {
-    const catalog = {
-      ...agent,
-      discord: false,
-      spawn: undefined,
-      imports: Object.fromEntries(
-        Object.entries(agent.imports).map(([name, grant]) => [name, {
-          ...grant,
-          spawn: false,
-          imports: grant.imports.filter((delegated) => delegated !== "discord"),
-        }]),
-      ),
-    };
-    const output = yield* Stream.runFold(
-      runAgent({
-        agent: catalog,
-        context,
-        input: JSON.stringify({ role }),
-        override: {},
-        modelGateway: gateway,
-        member: "models",
-        stopMs,
-      }),
-      (): Uint8Array => new Uint8Array(),
-      (output, event) => event.type === "result" ? event.output : output,
-    );
-    const value: unknown = JSON.parse(decoder.decode(output));
-    if (
-      !Array.isArray(value) ||
-      value.some((model) => !model || typeof model.ref !== "string" || typeof model.name !== "string")
-    ) return yield* Effect.fail(new Error("invalid agent model catalog"));
-    return value as { ref: string; name: string }[];
-  });
+  return Stream.runFold(
+    runAgent({ agent, context, input: JSON.stringify({ role }), override: {}, service, entry: "models" }),
+    (): Uint8Array => new Uint8Array(),
+    (output, event) => event.type === "result" ? event.output : output,
+  ).pipe(
+    Effect.flatMap((output) =>
+      Effect.try({
+        try: () => {
+          const value = JSON.parse(decoder.decode(output));
+          if (
+            !Array.isArray(value) ||
+            value.some((model) => typeof model?.ref !== "string" || typeof model?.name !== "string")
+          ) {
+            throw new Error("invalid agent model catalog");
+          }
+          return value as { ref: string; name: string }[];
+        },
+        catch: (error) => error instanceof Error ? error : new Error(String(error)),
+      })
+    ),
+  );
 }
+
+export type Service = { directory: string; scope: string; maximumBytes: number; timeoutMs: number };
 
 export function runAgent(options: {
   agent: Agent;
   context: InvocationContext;
   input: string;
   override: Readonly<Record<string, unknown>>;
-  discord?: DiscordGrant;
-  modelGateway?: { origin: string; token: string };
-  member?: string;
+  service?: Service;
+  entry?: string;
   view?: "agent" | "user";
-  stopMs: number;
 }) {
-  const agent = options.agent;
-  const view = options.view ?? "agent";
-  const selected = view === "user" ? agent.user! : agent;
-  const config = invocationConfig(agent, options.context, options.override, options.modelGateway, view);
-  const variables = { ...options.context, guild: options.context.guild ?? "", directory: agent.directory };
-  const imports: Import[] = Object.entries(selected.imports).map(([name, grant]) => {
-    const program = grant.program === "self" ? agent.program : grant.program;
-    return {
-      name,
-      program: { ...program, command: expandTemplate(program.command, variables) as Program["command"] },
-      config: grant.program === "self"
-        ? config
-        : encoder.encode(JSON.stringify(expandTemplate(grant.config, variables))),
-      members: grant.members,
-      imports: grant.imports,
-      spawn: grant.spawn,
-    };
-  });
-  if (agent.discord) {
-    if (!options.discord) return Stream.fail(new Error("Discord grant is unavailable"));
-    imports.push({
-      name: "discord",
-      program: {
-        sourceDir: packageDirectory("discord"),
-        entryModule: "discord.md",
-        dependencies: agent.program.dependencies,
-      },
-      config: encoder.encode(options.discord.config),
-      members: ["call", "document"],
-    });
-  }
-  if (view === "user") {
-    const normal = invocationConfig(agent, options.context, options.override, options.modelGateway);
-    const catalog: Import[] = Object.entries(agent.imports).map(([name, grant]) => {
-      const program = grant.program === "self" ? agent.program : grant.program;
-      return {
-        name,
-        program: { ...program, command: expandTemplate(program.command, variables) as Program["command"] },
-        config: grant.program === "self"
-          ? normal
-          : encoder.encode(JSON.stringify(expandTemplate(grant.config, variables))),
-        members: grant.members,
-        imports: grant.imports,
-        spawn: grant.spawn,
-      };
-    });
-    if (agent.discord) catalog.push(imports.find((grant) => grant.name === "discord")!);
-    imports.push({
-      name: "agent",
-      program: {
-        sourceDir: packageDirectory("agent"),
-        entryModule: "agent.md",
-        dependencies: agent.program.dependencies,
-      },
-      config: encoder.encode(JSON.stringify({
-        limits: agent.limits,
-        request: {
-          version: 1,
-          program: { ...agent.program, command: expandTemplate(agent.program.command, variables) },
-          input: "",
-          config: normal.toBase64(),
-          imports: catalog.map((grant) => ({ ...grant, config: grant.config.toBase64() })),
-          spawn: agent.spawn,
+  const { agent, service } = options;
+  const config = service
+    ? {
+      scope: service.scope,
+      maximumBytes: service.maximumBytes,
+      timeoutMs: service.timeoutMs,
+      command: [Deno.execPath(), "capability", service.directory],
+    }
+    : undefined;
+  const services = {
+    capabilities: agent.discord && config && options.entry !== "models"
+      ? {
+        discord: {
+          module: join(packageDirectory(), "discord.janet"),
+          config: { ...config, command: [...config.command, "discord"] },
         },
-      })),
-      members: ["call"],
-    });
-  }
-  if (options.member === "commit") {
-    const git = imports.find((grant) => grant.name === "git");
-    if (!git || !git.members.includes("commit")) return Stream.fail(new Error("Git commit is not granted to you here"));
-    return stream(
-      {
-        program: git.program,
-        limits: agent.limits,
-        cwd: agent.directory,
-        member: "commit",
-        forceKillAfter: options.stopMs,
-      },
-      encoder.encode(options.input),
-      git.config,
-    ).pipe(Stream.provide(processLayer));
-  }
-  return stream(
+      }
+      : {},
+    modelTransport: agent.modelAccess.size && config
+      ? {
+        module: join(packageDirectory(), "model.janet"),
+        config: { ...config, command: [...config.command, "model"] },
+      }
+      : undefined,
+  };
+  return spawn(
     {
-      program: { ...agent.program, command: expandTemplate(agent.program.command, variables) as Program["command"] },
+      program: {
+        ...agent.program,
+        entry: options.entry ?? agent.program.entry,
+        command: expandTemplate(agent.program.command, {
+          ...options.context,
+          guild: options.context.guild ?? "",
+          directory: agent.directory,
+        }) as string[] | undefined,
+      },
       limits: agent.limits,
       cwd: agent.directory,
-      member: options.member,
-      spawn: agent.spawn,
-      forceKillAfter: options.stopMs,
+      environment: agent.environment,
     },
     encoder.encode(options.input),
-    config,
-    imports,
-  ).pipe(Stream.provide(processLayer));
+    invocationConfig(agent, options.context, options.override, services, options.view),
+  );
 }

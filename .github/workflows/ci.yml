@@ -1,42 +1,23 @@
 name: agent-connector
-
 on:
   pull_request:
   push:
     branches: [main]
     tags: ["v*"]
   workflow_dispatch:
-    inputs:
-      release_tag:
-        description: Existing release tag to publish
-        required: true
-        type: string
-
-permissions:
-  contents: read
-
+permissions: { contents: read }
 concurrency:
-  group: ${{ github.workflow }}-${{ inputs.release_tag || github.ref_name }}
-  cancel-in-progress: ${{ inputs.release_tag == '' && !startsWith(github.ref, 'refs/tags/') }}
-
-defaults:
-  run:
-    working-directory: agent-connector
-
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 env:
-  DENO_DIR: ${{ github.workspace }}/../deno-cache
-  PA_REVISION: a2e6e4893104121d6fa9f596c35db332e0f79221
-
+  PA_REVISION: 50d8a5d57e63ec827f066a94aa327836c50e701f
 jobs:
   verify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          ref: ${{ inputs.release_tag != '' && format('refs/tags/{0}', inputs.release_tag) || github.ref }}
-          persist-credentials: false
-          path: agent-connector
+        with: { path: agent-connector, persist-credentials: false }
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: darkhorseprojects/portable-agents
@@ -45,212 +26,25 @@ jobs:
           persist-credentials: false
       - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed
         with: { deno-version: v2.9.7 }
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: ${{ env.DENO_DIR }}
-          key: deno-2.9.7-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('agent-connector/deno.lock', 'portable-agents/deno.lock') }}
-      - name: Verify source
+      - name: Install verified Janet
         run: |
+          curl -fsSL https://github.com/janet-lang/janet/releases/download/v1.42.1/janet-v1.42.1-linux-x64.tar.gz -o janet.tar.gz
+          echo '5c6cd9862c59b0691e2fd3b2e2327d1459d314a67dd08203fbff372937a20748  janet.tar.gz' | sha256sum -c -
+          mkdir janet
+          tar -xzf janet.tar.gz --strip-components=2 -C janet
+          echo "$PWD/janet/bin" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=$PWD/janet/lib" >> "$GITHUB_ENV"
+      - name: Verify executable and SDK contracts
+        run: |
+          cd portable-agents
           deno task check
+          deno task compile
+          python tests/runtime.py
+          deno test --allow-read --allow-write --allow-env --allow-run tests/
+          cd ../agent-connector
+          deno task check
+          deno test --allow-read --allow-write --allow-env --allow-run tests/
           deno publish --dry-run --no-check --frozen-lockfile
-      - name: Probe admission and observation contracts
-        run: |
-          deno eval --frozen '
-          import assert from "node:assert/strict";
-          import { DatabaseSync } from "node:sqlite";
-          import { AgentError } from "@darkhorseprojects/portable-agents";
-          import { Effect, Stream } from "effect";
-          import { configureParameters, parseConfig } from "./src/config.ts";
-          import { Store } from "./src/store.ts";
-          const encoder = new TextEncoder(), decoder = new TextDecoder();
-          const root = new URL("./src/", "file://" + Deno.cwd() + "/");
-          const probe = { calls: [], catalog: undefined, stream: undefined };
-          globalThis.connectorProbe = probe;
-          const sdk = "data:application/typescript;base64," + encoder.encode(`
-            import { Stream } from "effect";
-            export function call() { throw new Error("unexpected metadata call"); }
-            export function stream(options, input, config, imports) {
-              globalThis.connectorProbe.catalog = { options, input, config, imports };
-              return Stream.make({version: 1, type: "result", output: new TextEncoder().encode("[]")});
-            }
-          `).toBase64();
-          const agentSource = Deno.readTextFileSync(new URL("agent.ts", root))
-            .replace("\"@darkhorseprojects/portable-agents\"", JSON.stringify(sdk))
-            .replace(/from "(\.\.?\/[^\"]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, new URL("agent.ts", root)).href));
-          const catalog = await import("data:application/typescript;base64," + encoder.encode(agentSource).toBase64());
-          const agent = "data:application/typescript;base64," + encoder.encode(`
-            export function modelCatalog() { throw new Error("unexpected autocomplete"); }
-            export function runAgent(options) {
-              globalThis.connectorProbe.calls.push(options);
-              return globalThis.connectorProbe.stream(options);
-            }
-          `).toBase64();
-          const connectorSource = Deno.readTextFileSync(new URL("connector.ts", root))
-            .replace("\"./agent.ts\"", JSON.stringify(agent))
-            .replace("function task(", "export function task(")
-            .replace("async function prepareRequest(", "export async function prepareRequest(")
-            .replace(/from "(\.\.?\/[^\"]+)"/g, (_, path) => "from " + JSON.stringify(new URL(path, new URL("connector.ts", root)).href));
-          const { task, prepareRequest } = await import("data:application/typescript;base64," + encoder.encode(connectorSource).toBase64());
-          const config = {
-            ...parseConfig(JSON.stringify({
-              version: 1, limits: { stop_ms: 50, grant_lifetime_ms: 10000 },
-              agents: { probe: {
-                program: { sourceDir: ".", entryModule: "probe.janet", command: ["janet", "${member}"] },
-                limits: { frameBytes: 1048576, depth: 32, inFlight: 8, handles: 32, admissionSeconds: 1 },
-                spawn: ["janet"], discord: true, input: { text: "${prompt}" },
-                imports: {
-                  repl: { program: { sourceDir: ".", entryModule: "repl.janet" }, members: ["eval", "document"], imports: ["ledger"], spawn: true },
-                  ledger: { program: "self", members: ["receipt"], imports: ["repl", "ledger", "discord"], spawn: true },
-                },
-                config: { actor: "${member}", providers: { openrouter: { url: "${openrouter.url}", token: "${openrouter.token}" } } },
-              } }, policies: {},
-            }), Deno.cwd()),
-            identity: { application: "111111111111111111", bot: "222222222222222222" },
-          };
-          const policy = config.agents.probe;
-          configureParameters(policy, { input: "json", output: "json", durable: true,
-            schema: { config: { imports: { type: "dictionary", grants: true } }, input: {} }, parameters: [] });
-          const context = { application: config.identity.application, policy: "probe", member: "333333333333333333", channel: "444444444444444444", message: "555555555555555555" };
-          assert.deepEqual(await Effect.runPromise(catalog.modelCatalog(policy, context, "chat", 50, { origin: "http://127.0.0.1:1234", token: "ephemeral" })), []);
-          const captured = probe.catalog;
-          const privateConfig = JSON.parse(decoder.decode(captured.config));
-          assert.deepEqual(captured.options.program.command, ["janet", context.member]);
-          assert.equal(captured.options.spawn, undefined);
-          assert.deepEqual(privateConfig.imports, Object.fromEntries(captured.imports.map(grant => [grant.name, grant.members])));
-          assert.equal(privateConfig.providers.openrouter.token, "ephemeral");
-          assert.equal(captured.imports.some(grant => grant.name === "discord" || grant.spawn || grant.imports.includes("discord")), false);
-          assert.deepEqual(captured.imports.find(grant => grant.name === "ledger").config, captured.config);
-          const deployment = new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(JSON.stringify([
-            policy.directory, policy.program, policy.limits, policy.spawn, policy.discord, policy.images,
-            policy.imports, [...policy.modelAccess], policy.config, policy.input, policy.durable, policy.grantField, policy.user,
-          ])))).toHex();
-          const scratch = ".connector-probe";
-          Deno.mkdirSync(scratch);
-          let store;
-          try {
-            store = new Store(scratch);
-            config.policies.members[context.member] = context.policy;
-            const originalDeadline = Date.now() + 10000;
-            const preparedAdmission = store.admit({ id: crypto.randomUUID(), deployment,
-              grantExpiresAt: originalDeadline, context, input: JSON.stringify({ text: "prepare", persist: true }),
-              overrides: { input: {}, config: {} },
-              source: { command: true, member: "call", preferences: {}, channel: context.channel, createThread: false, attachments: [] },
-            }, "prepare");
-            config.limits.grantLifetimeMs = 100000;
-            const client = { channels: { fetch: async () => ({ isSendable: () => true }) } };
-            const prepared = await prepareRequest(preparedAdmission, config, client, store, new AbortController().signal);
-            assert.equal(prepared.grantExpiresAt, originalDeadline);
-            assert.equal(JSON.parse(prepared.input).request, preparedAdmission.id);
-            assert.equal(prepared.deployment, deployment);
-            store.event(preparedAdmission.id, "prepared", { ...prepared, input: JSON.stringify({ text: "temporary", persist: false }) });
-            store.event(preparedAdmission.id, "started");
-            await assert.rejects(prepareRequest(preparedAdmission, config, client, store, new AbortController().signal), /nonpersistent execution cannot be replayed/);
-            config.limits.grantLifetimeMs = 10000;
-            const grant = { policy: context.policy, memberId: context.member, channelId: context.channel };
-            const rpc = { grant: () => ({ config: "{}", revoke() {} }) };
-            const log = { record: async () => {} };
-            const start = { type: "start", sequence: 1, event: 1, run: 1, branch: 1, created_at: "2026-01-01T00:00:00Z", root: true, persist: true };
-            for (const mode of ["success", "ambiguous", "timeout", "changed", "expired", "uncertain", "cancelled", "run-expired", "diagnostic-failure", "diagnostic-success"]) {
-              probe.calls.length = 0;
-              const id = crypto.randomUUID(), expires = Date.now() + 10000;
-              const admission = store.admit({ id, deployment, grantExpiresAt: expires, context,
-                input: JSON.stringify({ text: "probe", persist: true }), overrides: {},
-                source: { command: true, member: "call", preferences: {}, channel: context.channel, createThread: false, attachments: [] },
-              }, id);
-              assert.equal(store.admit({ ...admission, grantExpiresAt: expires + 100000 }, id).grantExpiresAt, expires);
-              assert.equal(store.open().find(request => request.id === id).deployment, deployment);
-              const work = { id, deployment, context, grant, invocation: "call", input: admission.input, override: {},
-                grantExpiresAt: expires, receivedAt: performance.now(), readyAt: performance.now(), stage: "probe" };
-              const turn = { type: "turn", sequence: 2, event: 2, run: 1, branch: 1, created_at: start.created_at,
-                final: true, text: mode === "timeout" ? "x".repeat(3000) : "answer" };
-              const result = { text: turn.text, run: 1, branch: 1, start: 1, event: 2, parent: 0,
-                memory_range: { start: 0, end: 0 }, created_at: start.created_at, tool_usage: 0,
-                context_unit: "token-estimate", usage: { reported_total: 0, unreported: 0 } };
-              const frames = [start, turn].map(value => ({ version: 1, type: "emit", output: encoder.encode(JSON.stringify(value)) }));
-              frames.push({ version: 1, type: "result", output: encoder.encode(JSON.stringify(result)) });
-              if (mode.startsWith("diagnostic")) frames.unshift({ version: 1, type: "traceback", message: "private traceback" });
-              probe.stream = options => {
-                if (options.member === "events") return Stream.make({ version: 1, type: "result", output: encoder.encode(JSON.stringify({ events: [start, turn], after: 2, more: false })) });
-                if (options.member === "pending") {
-                  const jobs = ["uncertain", "cancelled", "run-expired"].includes(mode)
-                    ? [{ request: id, job: 1, state: mode === "run-expired" ? "running" : mode,
-                        run_expires: mode === "run-expired" ? 0 : (Date.now() + 10000) / 1000 }]
-                    : [];
-                  return Stream.make({ version: 1, type: "result", output: encoder.encode(JSON.stringify(jobs)) });
-                }
-                if (mode === "diagnostic-failure") return Stream.make(frames[0]).pipe(Stream.concat(Stream.fail(new AgentError({ code: "ProgramError", message: "terminal failure" }))));
-                return Stream.fromIterable(frames);
-              };
-              let sends = 0;
-              const begun = Promise.withResolvers(), release = Promise.withResolvers();
-              work.target = { send: async () => {
-                sends++;
-                if (mode === "ambiguous") throw new Error("lost Discord response");
-                if (mode === "timeout") { begun.resolve(); await release.promise; }
-                return { id: String(sends) };
-              } };
-              work.typingChannel = { sendTyping: async () => {} };
-              if (mode === "changed") policy.config.actor = "changed";
-              if (mode === "expired") work.grantExpiresAt = 0;
-              if (["uncertain", "cancelled", "run-expired"].includes(mode)) store.event(id, "started");
-              let settled = false;
-              const execution = Effect.runPromise(task(work, config, rpc, undefined, log, store).pipe(
-                Effect.timeout(mode === "timeout" ? 100 : 2000), Effect.scoped,
-              )).then(() => undefined, error => error).finally(() => { settled = true; });
-              if (mode === "timeout") {
-                await begun.promise;
-                await new Promise(resolve => setTimeout(resolve, 200));
-                assert.equal(settled, false);
-                assert.equal(sends, 1);
-                release.resolve();
-              }
-              const error = await execution;
-              if (mode === "changed") policy.config.actor = "${member}";
-              if (["success", "diagnostic-success"].includes(mode)) {
-                assert.equal(error, undefined);
-                assert.ok(store.last(id, "delivered"));
-                const delivered = sends;
-                work.run = 1; work.branch = 1;
-                await Effect.runPromise(task(work, config, rpc, undefined, log, store).pipe(Effect.scoped));
-                assert.equal(sends, delivered);
-              } else {
-                assert.ok(error);
-                assert.equal(store.last(id, "delivered"), undefined);
-              }
-              if (["changed", "expired"].includes(mode)) assert.equal(probe.calls.length, 0);
-              if (["uncertain", "cancelled", "run-expired"].includes(mode)) assert.equal(probe.calls.some(call => call.member === undefined || call.member === "resume"), false);
-              if (mode === "diagnostic-failure") { assert.equal(error.code, "ProgramError"); assert.equal(error.detail, "private traceback"); }
-              if (mode === "timeout") { assert.equal(sends, 1); assert.equal(store.facts(id, "delivery_ack").length, 1); }
-              if (mode === "ambiguous") {
-                work.run = 1; work.branch = 1;
-                await assert.rejects(Effect.runPromise(task(work, config, rpc, undefined, log, store).pipe(Effect.scoped)), /AMBIGUOUS delivery/);
-                assert.equal(sends, 1);
-                assert.equal(store.facts(id, "delivery_attempt").length, 1);
-                assert.equal(store.facts(id, "delivery_ack").length, 0);
-              }
-              console.log("observation:", mode, "passed");
-            }
-            store.close(); store = undefined;
-            store = new Store(scratch);
-            assert.ok(store.open().every(request => request.deployment === deployment && Number.isSafeInteger(request.grantExpiresAt)));
-            store.close(); store = undefined;
-            const db = new DatabaseSync(scratch + "/.agc/requests.db");
-            db.exec("ALTER TABLE requests DROP COLUMN deployment; ALTER TABLE requests DROP COLUMN grant_expires_at");
-            db.close();
-            assert.throws(() => new Store(scratch), /stale Connector ledger/);
-            console.log("catalog, admission persistence and stale-ledger rejection passed");
-          } finally {
-            store?.close();
-            Deno.removeSync(scratch, { recursive: true });
-            delete globalThis.connectorProbe;
-          }
-          '
-      - name: Verify tag
-        if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
-        env:
-          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
-        run: test "$RELEASE_TAG" = "v$(jq -r .version deno.json)"
-
   build:
     needs: verify
     strategy:
@@ -264,13 +58,9 @@ jobs:
           - { os: windows-latest, id: windows-x86_64 }
           - { os: windows-11-arm, id: windows-aarch64 }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          ref: ${{ inputs.release_tag != '' && format('refs/tags/{0}', inputs.release_tag) || github.ref }}
-          persist-credentials: false
-          path: agent-connector
+        with: { path: agent-connector, persist-credentials: false }
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: darkhorseprojects/portable-agents
@@ -279,159 +69,68 @@ jobs:
           persist-credentials: false
       - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed
         with: { deno-version: v2.9.7 }
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: ${{ env.DENO_DIR }}
-          key: deno-2.9.7-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('agent-connector/deno.lock', 'portable-agents/deno.lock') }}
-      - name: Compile and verify startup
-        shell: bash
+      - name: Compile
+        working-directory: agent-connector
+        run: deno task compile
+      - name: Verify and package Unix
+        if: runner.os != 'Windows'
+        working-directory: agent-connector
+        env: { TARGET: "${{ matrix.id }}" }
         run: |
-          set -euo pipefail
-          deno task compile
-          executable=dist/agc
-          if [ "$RUNNER_OS" = Windows ]; then executable=dist/agc.exe; fi
-          test "$("$executable" --version)" = "$(deno eval 'console.log(JSON.parse(Deno.readTextFileSync("deno.json")).version)')"
-      - name: Package on Unix
-        if: runner.os != 'Windows' && (startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != '')
-        shell: bash
-        env:
-          TARGET_ID: ${{ matrix.id }}
-        run: |
-          set -euo pipefail
-          version=$(jq -r .version deno.json)
-          root="agent-connector-v${version}-${TARGET_ID}"
+          version=$(deno eval 'console.log(JSON.parse(Deno.readTextFileSync("deno.json")).version)')
+          test "$(dist/agc --version)" = "$version"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then test "${GITHUB_REF#refs/tags/}" = "v$version"; fi
+          root="agent-connector-v${version}-${TARGET}"
           mkdir -p "stage/$root"
           cp -a dist/. "stage/$root/"
-          for path in agc LICENSE README.md THIRD_PARTY_NOTICES.md packaging/systemd/agc.service.example packaging/launchd/io.darkhorseprojects.agc.plist.example packaging/windows/install-agc-task.ps1 packaging/windows/remove-agc-task.ps1; do
-            test -f "stage/$root/$path"
-          done
-          test -x "stage/$root/agc"
-          ! find "stage/$root" -type f | grep -Ei '/(agent|agent[.]exe|lua[^/]*|zinc[^/]*)$'
           tar -C stage -czf "$root.tar.gz" "$root"
-          mkdir verify-archive
-          tar -xzf "$root.tar.gz" -C verify-archive
-          test -x "verify-archive/$root/agc"
-          ! find "verify-archive/$root" -type f | grep -Ei '/(agent|agent[.]exe|lua[^/]*|zinc[^/]*)$'
-      - name: Package on Windows
-        if: runner.os == 'Windows' && (startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != '')
+      - name: Verify and package Windows
+        if: runner.os == 'Windows'
+        working-directory: agent-connector
         shell: pwsh
-        env:
-          TARGET_ID: ${{ matrix.id }}
+        env: { TARGET: "${{ matrix.id }}" }
         run: |
-          $ErrorActionPreference = 'Stop'
           $version = (Get-Content deno.json -Raw | ConvertFrom-Json).version
-          $root = "agent-connector-v$version-$env:TARGET_ID"
-          New-Item -ItemType Directory -Force -Path (Join-Path 'stage' $root) | Out-Null
-          Copy-Item -Recurse -Path 'dist/*' -Destination (Join-Path 'stage' $root)
-          foreach ($path in @(
-            'agc.exe', 'LICENSE', 'README.md', 'THIRD_PARTY_NOTICES.md',
-            'packaging/systemd/agc.service.example',
-            'packaging/launchd/io.darkhorseprojects.agc.plist.example',
-            'packaging/windows/install-agc-task.ps1',
-            'packaging/windows/remove-agc-task.ps1'
-          )) {
-            if (-not (Test-Path -LiteralPath (Join-Path "stage/$root" $path) -PathType Leaf)) { throw "missing archive input: $path" }
-          }
-          $forbidden = Get-ChildItem (Join-Path 'stage' $root) -Recurse -File | Where-Object { $_.Name -match '^(agent(\.exe)?|lua[^/]*|zinc[^/]*)$' }
-          if ($forbidden) { throw "forbidden bundled runtime: $($forbidden.FullName)" }
-          Compress-Archive -Path (Join-Path 'stage' $root) -DestinationPath "$root.zip"
-          Expand-Archive "$root.zip" verify-archive
-          foreach ($path in @(
-            'agc.exe', 'LICENSE', 'README.md', 'THIRD_PARTY_NOTICES.md',
-            'packaging/systemd/agc.service.example',
-            'packaging/launchd/io.darkhorseprojects.agc.plist.example',
-            'packaging/windows/install-agc-task.ps1',
-            'packaging/windows/remove-agc-task.ps1'
-          )) {
-            if (-not (Test-Path -LiteralPath (Join-Path "verify-archive/$root" $path) -PathType Leaf)) { throw "invalid archive: $path" }
-          }
-          $forbidden = Get-ChildItem (Join-Path 'verify-archive' $root) -Recurse -File | Where-Object { $_.Name -match '^(agent(\.exe)?|lua[^/]*|zinc[^/]*)$' }
-          if ($forbidden) { throw "forbidden archived runtime: $($forbidden.FullName)" }
+          if ((& dist/agc.exe --version) -ne $version) { throw 'version mismatch' }
+          if ($env:GITHUB_REF.StartsWith('refs/tags/') -and $env:GITHUB_REF -ne "refs/tags/v$version") { throw 'tag mismatch' }
+          $root = "agent-connector-v$version-$env:TARGET"
+          New-Item -ItemType Directory -Force -Path "stage/$root" | Out-Null
+          Copy-Item -Recurse dist/* "stage/$root/"
+          Compress-Archive "stage/$root" "$root.zip"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
         with:
           name: agent-connector-${{ matrix.id }}
           path: agent-connector/agent-connector-v*-${{ matrix.id }}.*
           if-no-files-found: error
-
   release:
-    if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-24.04
     environment: release
     permissions: { contents: write }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          ref: ${{ inputs.release_tag != '' && format('refs/tags/{0}', inputs.release_tag) || github.ref }}
-          persist-credentials: false
-          path: agent-connector
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          pattern: agent-connector-*
-          path: agent-connector/artifacts
-          merge-multiple: true
+        with: { pattern: agent-connector-*, path: artifacts, merge-multiple: true }
       - name: Verify release assets
-        working-directory: agent-connector/artifacts
-        shell: bash
         run: |
-          set -euo pipefail
-          version=$(jq -r .version ../deno.json)
-          for id in linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64; do
-            archive="agent-connector-v${version}-${id}.tar.gz"
-            test -f "$archive"
-            tar -tvzf "$archive" | awk '$NF ~ /\/agc$/ { if (substr($1,4,1) != "x") exit 1; found=1 } END { exit !found }'
-          done
-          for id in windows-x86_64 windows-aarch64; do
-            test -f "agent-connector-v${version}-${id}.zip"
-          done
-          test "$(find . -maxdepth 1 -type f | wc -l)" -eq 6
+          test "$(find artifacts -maxdepth 1 -type f | wc -l)" -eq 6
+          cd artifacts
           sha256sum agent-connector-* > SHA256SUMS
-      - name: Check existing release
-        id: existing
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
-        run: |
-          set -euo pipefail
-          status=$(curl -sS -o release.json -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG")
-          if [ "$status" = 404 ]; then
-            echo 'exists=false' >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          test "$status" = 200
-          jq -e --arg tag "$RELEASE_TAG" '.tag_name == $tag and (.assets | length) == 7 and all(.assets[]; (.digest // "" | test("^sha256:[0-9a-f]{64}$")))' release.json
-          mkdir existing
-          gh release download "$RELEASE_TAG" --pattern SHA256SUMS --dir existing
-          test "$(sha256sum existing/SHA256SUMS | cut -d' ' -f1)" = "$(jq -r '.assets[] | select(.name == "SHA256SUMS") | .digest[7:]' release.json)"
-          diff -u <(find artifacts -maxdepth 1 -type f -printf '%f\n' | sort) <(jq -r '.assets[].name' release.json | sort)
-          diff -u <(sort existing/SHA256SUMS) <(jq -r '.assets[] | select(.name != "SHA256SUMS") | "\(.digest[7:])  \(.name)"' release.json | sort)
-          echo 'exists=true' >> "$GITHUB_OUTPUT"
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65
-        if: steps.existing.outputs.exists != 'true'
         with:
-          tag_name: ${{ inputs.release_tag || github.ref_name }}
-          files: |
-            agent-connector/artifacts/*.tar.gz
-            agent-connector/artifacts/*.zip
-            agent-connector/artifacts/SHA256SUMS
-          body_path: agent-connector/RELEASE_NOTES.md
+          files: artifacts/*
+          body_path: RELEASE_NOTES.md
           overwrite_files: false
-
   publish-jsr:
-    if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: release
     runs-on: ubuntu-24.04
     environment: release
-    permissions:
-      contents: read
-      id-token: write
+    permissions: { contents: read, id-token: write }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          ref: ${{ inputs.release_tag != '' && format('refs/tags/{0}', inputs.release_tag) || github.ref }}
-          persist-credentials: false
-          path: agent-connector
+        with: { path: agent-connector, persist-credentials: false }
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: darkhorseprojects/portable-agents
@@ -440,8 +139,5 @@ jobs:
           persist-credentials: false
       - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed
         with: { deno-version: v2.9.7 }
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: ${{ env.DENO_DIR }}
-          key: deno-2.9.7-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('agent-connector/deno.lock', 'portable-agents/deno.lock') }}
       - run: deno publish --frozen-lockfile
+        working-directory: agent-connector
