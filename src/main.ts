@@ -71,15 +71,7 @@ async function run(path: string): Promise<void> {
   }
   for (const agent of Object.values(config.agents)) await checkAgent(agent, config.limits);
   await registerCommand(config.token, config.identity.application, config.agents);
-  const controller = new AbortController();
-  const stop = () => controller.abort(new Error("Agent Connector interrupted"));
-  const signals: Deno.Signal[] = Deno.build.os === "windows" ? ["SIGINT"] : ["SIGINT", "SIGTERM"];
-  for (const signal of signals) Deno.addSignalListener(signal, stop);
-  try {
-    await runConnector({ token: config.token, config }, controller.signal);
-  } finally {
-    for (const signal of signals) Deno.removeSignalListener(signal, stop);
-  }
+  await runConnector({ token: config.token, config }, new AbortController().signal);
 }
 
 async function main(): Promise<void> {

@@ -1,3 +1,15 @@
+# Unblock cancellation and restore CLI termination
+
+Durable abort controls no longer wait for retiring observers to finish cleanup. They retain the existing persisted
+acknowledgement barrier, while cancelled observers and abort controls do not consume inquiry observation slots.
+
+CLI SIGINT/SIGTERM interception is removed. Ctrl+C terminates Connector immediately without killing independent accepted
+execution or pretending to cancel it. In-flight delivery may remain ambiguous. Controlled shutdown closes Discord and
+observations concurrently; cancelled autocomplete no longer starts a response.
+
+The matching PA SDK cancels silent stdout reads without waiting for another frame. No database reset, inquiry replay or
+model-server change is involved. Loaded-model shutdown remains separate from the verified idle-router signal path.
+
 # Interrupt by default
 
 Normal messages and `/agent` inquiries interrupt current work. `/queue add` explicitly queues; `/queue list`,

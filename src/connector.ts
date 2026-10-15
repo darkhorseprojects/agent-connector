@@ -89,17 +89,17 @@ export async function runConnector(options: { token: string; config: ConnectorCo
     for (const admission of admissions) {
       const lane = JSON.stringify([admission.context.policy, admission.context.member, admission.source.channel]);
       const abort = !!store.last(admission.id, "abort_requested");
-      const running = active.get(admission.id);
-      if (running) {
-        if (abort && !running.abort) running.controller.abort();
-        continue;
-      }
+      const key = abort ? `${admission.id}:abort` : admission.id;
+      if (abort) active.get(admission.id)?.controller.abort();
+      if (active.has(key)) continue;
       if (!abort) {
         if (seen.has(lane)) continue;
         seen.add(lane);
         if (
-          blocked.has(lane) || active.size + models.size >= config.concurrency ||
-          [...active.values()].some((item) => item.lane === lane) ||
+          blocked.has(lane) ||
+          [...active.values()].filter((item) => !item.abort && !item.controller.signal.aborted).length + models.size >=
+            config.concurrency ||
+          [...active.values()].some((item) => item.lane === lane && !item.controller.signal.aborted) ||
           admission.source.interrupts?.some((id) => !store.last(id, "cancelled"))
         ) continue;
       }
@@ -110,10 +110,10 @@ export async function runConnector(options: { token: string; config: ConnectorCo
       const observing = AbortSignal.any([signal, controller.signal, lifetime]);
       const done = execute(admission, config, client, store, log, sessions, observing, abort)
         .catch(console.error).finally(() => {
-          active.delete(admission.id);
+          active.delete(key);
           drain();
         });
-      active.set(admission.id, { lane, abort, controller, done });
+      active.set(key, { lane, abort, controller, done });
     }
   };
 
@@ -313,7 +313,7 @@ export async function runConnector(options: { token: string; config: ConnectorCo
         },
       },
       `${command ? "interaction" : "message"}:${config.identity.application}:${source.id}`,
-      [...active].find(([, item]) => item.lane === lane)?.[0],
+      [...active].find(([, item]) => item.lane === lane && !item.abort && !item.controller.signal.aborted)?.[0],
     );
     drain();
     if (command) {
@@ -404,7 +404,11 @@ export async function runConnector(options: { token: string; config: ConnectorCo
     } else if (interaction.isAutocomplete() && ["agent", "queue"].includes(interaction.commandName)) {
       const key = `${interaction.user.id}:${interaction.channelId}`;
       models.get(key)?.controller.abort();
-      if (!models.has(key) && active.size + models.size >= config.concurrency) {
+      if (
+        !models.has(key) &&
+        [...active.values()].filter((item) => !item.abort && !item.controller.signal.aborted).length + models.size >=
+          config.concurrency
+      ) {
         void interaction.respond([]).catch(console.error);
         return;
       }
@@ -445,9 +449,7 @@ export async function runConnector(options: { token: string; config: ConnectorCo
     stop.abort();
     clearInterval(tick);
     client.removeAllListeners();
-    await client.destroy();
-    for (const item of [...active.values(), ...models.values()]) item.controller.abort();
-    await Promise.allSettled([...active.values(), ...models.values()].map((item) => item.done));
+    await Promise.allSettled([client.destroy(), ...[...active.values(), ...models.values()].map((item) => item.done)]);
     store.close();
   }
 }
@@ -507,14 +509,13 @@ async function autocomplete(
     if (matches.some((model) => model.ref.length > 100)) throw new Error("model reference exceeds Discord limit");
     await interaction.respond(matches.map((model) => ({ name: model.ref, value: model.ref })));
   } catch (error) {
-    if (!signal.aborted) {
-      await log.recordFailure(crypto.randomUUID(), {
-        code: "AutocompleteFailure",
-        message: String(error),
-        policy: selected.policy,
-        stage: "models.catalog",
-      });
-    }
+    if (signal.aborted) return;
+    await log.recordFailure(crypto.randomUUID(), {
+      code: "AutocompleteFailure",
+      message: String(error),
+      policy: selected.policy,
+      stage: "models.catalog",
+    });
     await interaction.respond([]);
   } finally {
     store.revoke(scope);

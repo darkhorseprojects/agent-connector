@@ -71,8 +71,9 @@ without poisoning the execution queue.
 
 Interrupting admissions atomically record which requests they replace. Application abort acknowledgement is required
 before the replacement starts; closing an observer is not that acknowledgement. Abort controls bypass occupied
-observation slots. Unconfirmed interruption blocks replacement rather than claiming the old work stopped. Superseded
-inputs not confirmed in application history become context for a replacement text inquiry, not executable turns.
+observation slots and run independently of a retiring observer's cleanup. Unconfirmed interruption blocks replacement
+rather than claiming the old work stopped. Superseded inputs not confirmed in application history become context for a
+replacement text inquiry, not executable turns.
 
 Known request failures are terminal queue facts. They release their lane; new requests can proceed. An explicitly
 requested cancellation still finishes if failure races with it. History and incidents are retained. Observer deadlines
@@ -126,6 +127,10 @@ limits are frame bytes, JSON depth and admission time.
 the configured grant lifetime extends existing authority. `stop_ms` bounds cooperative abort observation. SDK cleanup
 closes observation pipes rather than killing accepted process trees.
 
+The CLI retains default SIGINT/SIGTERM termination: Ctrl+C stops Connector immediately, not accepted application work or
+the independently launched model server. It is not `/abort` and does not acknowledge application cancellation. Protect
+independent executors from process-tree/cgroup termination when configuring a supervisor.
+
 Deployment identity freezes static program/settings/profile/capability definitions. Runtime files still require an
 invoker-protected immutable view. Changed deployment definitions stop automatic execution/reattachment.
 
@@ -136,8 +141,9 @@ Terminal output does not repeat an already delivered answer. Reattachment replay
 delivery acknowledgments.
 
 A send intent without acknowledgment is ambiguous and is not blindly resent. Arbitrary capability mutations have no
-general exactly-once guarantee; inspect receipts before deliberate repetition. Closing an observer stops new sends and
-settles any in-flight delivery.
+general exactly-once guarantee; inspect receipts before deliberate repetition. Controlled observer cleanup stops new
+sends and waits for in-flight delivery to settle. Process termination, including CLI Ctrl+C, can leave a send intent
+without acknowledgement; it must remain ambiguous rather than being automatically resent.
 
 Private `.agc/requests.db` holds admissions, context, scopes and receipts. Zinc's history database, world files and
 retrieval index remain separate. Preserve stale development ledgers/databases; no adapters or migrations are provided.
