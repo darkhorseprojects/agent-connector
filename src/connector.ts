@@ -537,7 +537,8 @@ async function execute(
         .sort((a, b) => BigInt(a.id) < BigInt(b.id) ? -1 : 1);
       const known = store.known(page.map((message) => message.id), context);
       const records = page.filter((message) =>
-        message.id !== context.message && (!cursor || BigInt(message.id) > BigInt(cursor)) && !known.has(message.id) &&
+        message.id !== context.message && cursor !== undefined && BigInt(message.id) > BigInt(cursor) &&
+        !known.has(message.id) &&
         message.content
       )
         .map((message) => ({
@@ -569,7 +570,8 @@ async function execute(
           receipt.events.some((id: unknown) => !Number.isSafeInteger(id) || Number(id) < 1)
         ) throw new Error("Invalid context receipt");
       }
-      if (page.length) store.advance(lane, page.at(-1)!.id);
+      const head = page.at(-1)?.id ?? context.message;
+      store.advance(lane, BigInt(head) > BigInt(context.message) ? head : context.message);
     }
     const destination = await client.channels.fetch(context.channel);
     if (!destination?.isSendable()) throw new Error("Saved output channel is unavailable.");

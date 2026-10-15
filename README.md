@@ -65,8 +65,9 @@ missed text  -> bounded context   -> next live inquiry only
 Before a new turn, Connector reads a bounded recent window of its authorized source channel and records context through
 the application’s non-triggering `record` export. Observing history is independent of mention/response routing;
 historical Janet fences never enter the live classifier. Known application records and owned deliveries are not copied
-again. The source cursor advances only after storage acknowledgement. There is no separate conversational catch-up
-queue, prompt-prefix builder or in-memory live-message buffer.
+again. The source cursor advances only after storage acknowledgement. A fresh source baselines at the current channel
+head rather than backfilling pre-reset messages. There is no separate conversational catch-up queue, prompt-prefix
+builder or in-memory live-message buffer.
 
 A restart reattaches accepted work by its existing request key. It does not turn missed messages into new inquiries.
 Reattachment skips new history intake and retains the original application snapshot.
