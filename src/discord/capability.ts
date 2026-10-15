@@ -5,7 +5,6 @@ import type { Authority, Store } from "../store.ts";
 const Id = Schema.String.check(Schema.isPattern(/^\d{17,20}$/));
 const Text = Schema.String.check(Schema.isMinLength(1), Schema.isPattern(/^[^\0]+$/));
 const Content = Text.check(Schema.isMaxLength(2000));
-const File = Schema.Struct({ name: Text, data: Text, contentType: Schema.optional(Text) });
 const Request = Schema.Union([
   Schema.Struct({ type: Schema.Literal("context") }),
   Schema.Struct({
@@ -16,8 +15,7 @@ const Request = Schema.Union([
   Schema.Struct({ type: Schema.Literal("getMessage"), message: Id }),
   Schema.Struct({
     type: Schema.Literal("createMessage"),
-    content: Schema.optional(Content),
-    files: Schema.optional(Schema.Array(File)),
+    content: Content,
   }),
   Schema.Struct({ type: Schema.Literal("editMessage"), message: Id, content: Content }),
   Schema.Struct({ type: Schema.Literal("deleteMessage"), message: Id }),
@@ -67,21 +65,10 @@ export async function discord(
       return await rest.get(`${channel}/messages/${request.message}`, { signal });
     case "createMessage": {
       if (!authority.request) throw new Error("message creation requires an admitted request");
-      if ((request.files?.length ?? 0) > 1) throw new Error("too many attachments");
-      const files = (request.files ?? []).map((file) => {
-        const data = Uint8Array.fromBase64(file.data);
-        if (data.length > authority.maximumBytes || /[/\\\0\r\n]/.test(file.name)) {
-          throw new Error("invalid attachment");
-        }
-        return { data, name: file.name, contentType: file.contentType };
-      });
-      if (!request.content && !files.length) throw new Error("message content or files are required");
       const result = await rest.post(`${channel}/messages`, {
         signal,
-        files,
         body: {
           content: request.content,
-          attachments: files.map((file, id) => ({ id, filename: file.name })),
           allowed_mentions: { parse: [] },
         },
       });

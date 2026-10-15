@@ -1,3 +1,4 @@
+import { Schema } from "effect";
 import { AsyncEntry } from "@napi-rs/keyring";
 import { OAuth2Scopes, PermissionFlagsBits, REST } from "discord.js";
 import type { Agent } from "../config.ts";
@@ -11,6 +12,11 @@ const PERMISSIONS = (
 ).toString();
 const encoder = new TextEncoder();
 const snowflake = /^\d{17,20}$/;
+const credential = Schema.decodeUnknownSync(Schema.Struct({
+  token: Schema.String.check(Schema.isMaxLength(8192), Schema.isPattern(/^[^\s\0]+$/)),
+  application: Schema.String.check(Schema.isPattern(snowflake)),
+  bot: Schema.String.check(Schema.isPattern(snowflake)),
+}));
 
 export type DiscordCredential = Readonly<{ token: string; application: string; bot: string }>;
 
@@ -27,20 +33,7 @@ async function keyring(directory: string): Promise<AsyncEntry> {
 export async function loadCredential(directory: string): Promise<DiscordCredential> {
   const source = await (await keyring(directory)).getPassword();
   if (source === undefined) throw new Error("no Discord credential; run 'agc connect' first");
-  let value: unknown;
-  try {
-    value = JSON.parse(source);
-  } catch {
-    throw new Error("Discord credential is invalid");
-  }
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Discord credential is invalid");
-  const credential = value as Record<string, unknown>;
-  if (
-    typeof credential.token !== "string" || !credential.token || credential.token.length > 8192 ||
-    /\s/.test(credential.token) || typeof credential.application !== "string" ||
-    !snowflake.test(credential.application) || typeof credential.bot !== "string" || !snowflake.test(credential.bot)
-  ) throw new Error("Discord credential is invalid");
-  return { token: credential.token, application: credential.application, bot: credential.bot };
+  return credential(JSON.parse(source));
 }
 
 export async function saveCredential(directory: string, credential: DiscordCredential): Promise<void> {
@@ -96,7 +89,7 @@ export async function registerCommand(
 ): Promise<void> {
   const rest = new REST({ version: "10" }).setToken(token);
   const route = `/applications/${application}/commands` as const;
-  const exposed = Object.values(agents).filter((agent) => agent.input);
+  const exposed = Object.values(agents);
   const parameters = new Map<string, Agent["parameters"][number]>();
   for (const agent of exposed) {
     for (const field of agent.parameters) {

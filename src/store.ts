@@ -1,4 +1,4 @@
-import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { DatabaseSync } from "node:sqlite";
 import { join } from "@std/path";
 import type { InvocationContext } from "./config.ts";
 
@@ -28,23 +28,19 @@ export type Admission = {
   grantExpiresAt: number;
   context: InvocationContext;
   input: string;
-  overrides: Record<"input" | "config", Record<string, unknown>>;
+  overrides: Record<string, unknown>;
   source: {
     command: boolean;
     kind: "text" | "code" | "commit";
     preferences: Record<string, unknown>;
-    history?: string[];
     interrupts?: string[];
-    channel: string;
     parent?: string;
     createThread: boolean;
-    attachments: { id: string; contentType: string | null; size: number }[];
   };
 };
 
 export class Store {
   readonly #db: DatabaseSync;
-  readonly #statements = new Map<string, StatementSync>();
 
   constructor(directory: string) {
     const state = join(directory, ".agc");
@@ -54,11 +50,11 @@ export class Store {
     if (Deno.build.os !== "windows") Deno.chmodSync(path, 0o600);
     this.#db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000");
     const version = this.#db.prepare("PRAGMA user_version").get()!.user_version;
-    if (version !== 0 && version !== 1) throw new Error("unsupported Connector ledger format");
+    if (![0, 1].includes(Number(version))) throw new Error("unsupported Connector ledger format");
     this.#db.exec(`
       CREATE TABLE IF NOT EXISTS requests (
         id TEXT PRIMARY KEY, input_key TEXT NOT NULL UNIQUE,
-        context TEXT NOT NULL CHECK(json_valid(context)), input TEXT NOT NULL,
+        context TEXT NOT NULL CHECK(json_valid(context)), input TEXT NOT NULL CHECK(json_valid(input)),
         overrides TEXT NOT NULL CHECK(json_valid(overrides)), source TEXT NOT NULL CHECK(json_valid(source)),
         deployment TEXT NOT NULL, grant_expires_at INTEGER NOT NULL,
         created_at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now'))
@@ -76,14 +72,11 @@ export class Store {
       CREATE VIEW IF NOT EXISTS admissions AS SELECT r.*,r.rowid sequence,
         json_object('id',id,'createdAt',created_at,'deployment',deployment,'grantExpiresAt',grant_expires_at,
           'context',json(context),'input',input,'overrides',json(overrides),'source',json(source)) record FROM requests r;
-      CREATE TABLE IF NOT EXISTS cursors(channel TEXT PRIMARY KEY,message TEXT NOT NULL) STRICT;
-      CREATE TABLE IF NOT EXISTS catchup(message TEXT PRIMARY KEY,lane TEXT NOT NULL,text TEXT NOT NULL) STRICT;
-      CREATE INDEX IF NOT EXISTS catchup_lane ON catchup(lane,message);
+      CREATE TABLE IF NOT EXISTS cursors(source TEXT PRIMARY KEY,message TEXT NOT NULL) STRICT;
       CREATE TABLE IF NOT EXISTS capabilities (
         scope TEXT PRIMARY KEY,request TEXT UNIQUE REFERENCES requests(id),
         authority TEXT NOT NULL CHECK(json_valid(authority)),capacity TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(capacity))
       ) STRICT;
-      PRAGMA user_version=1;
     `);
     const events = this.#db.prepare("SELECT sql FROM sqlite_schema WHERE name='request_events'").get()!;
     const columns = this.#db.prepare(
@@ -96,10 +89,10 @@ export class Store {
       this.#db.close();
       throw new Error("stale Connector ledger; preserve it and provision a fresh ledger");
     }
-  }
-
-  #statement(sql: string): StatementSync {
-    return this.#statements.getOrInsertComputed(sql, () => this.#db.prepare(sql));
+    if (!this.#db.prepare("SELECT name FROM pragma_table_info('cursors') WHERE name='source'").get()) {
+      throw new Error("stale Connector ledger; provision a fresh deployment");
+    }
+    this.#db.exec("PRAGMA user_version=1");
   }
 
   close(): void {
@@ -109,14 +102,13 @@ export class Store {
   admit(value: Omit<Admission, "createdAt">, key: string, active?: string): Admission {
     this.#db.exec("BEGIN IMMEDIATE");
     try {
-      const lane = JSON.stringify([value.context.policy, value.context.member, value.source.channel]);
       const candidates = value.source.interrupts === undefined
         ? []
         : this.open().filter((item) =>
           item.context.policy === value.context.policy && item.context.member === value.context.member &&
-          (item.source.channel === value.source.channel ||
-            this.last<{ channel: string }>(item.id, "thread_ready")?.channel === value.source.channel) &&
-          (item.source.interrupts !== undefined || item.id === active || this.last(item.id, "prepared") ||
+          (item.context.channel === value.context.channel ||
+            this.last<{ channel: string }>(item.id, "thread_ready")?.channel === value.context.channel) &&
+          (item.source.interrupts !== undefined || item.id === active || this.last(item.id, "thread_attempt") ||
             this.last(item.id, "started"))
         );
       const newer = candidates.find((item) =>
@@ -126,19 +118,7 @@ export class Store {
       const interrupts = value.source.interrupts === undefined
         ? undefined
         : [...new Set(interrupted.flatMap((item) => [item.id, ...item.source.interrupts ?? []]))];
-      const history = value.source.kind === "text"
-        ? [
-          ...new Set([
-            ...this.#statement("SELECT text FROM catchup WHERE lane=? ORDER BY length(message),message").all(lane)
-              .map((row) => row.text as string),
-            ...interrupted.filter((item) => !this.last(item.id, "attached")).flatMap((item) => [
-              ...item.source.history ?? [],
-              `[Interrupted request ${item.id}; admission is not proof of execution]\n${item.input}`,
-            ]),
-          ]),
-        ]
-        : [];
-      this.#statement(`INSERT INTO requests(id,input_key,context,input,overrides,source,deployment,grant_expires_at)
+      this.#db.prepare(`INSERT INTO requests(id,input_key,context,input,overrides,source,deployment,grant_expires_at)
       VALUES(?,?,?,?,?,?,?,?)
       ON CONFLICT(input_key) DO NOTHING`).run(
         value.id,
@@ -146,20 +126,18 @@ export class Store {
         JSON.stringify(value.context),
         value.input,
         JSON.stringify(value.overrides),
-        JSON.stringify({ ...value.source, interrupts, ...(history.length ? { history } : {}) }),
+        JSON.stringify({ ...value.source, interrupts }),
         value.deployment,
         value.grantExpiresAt,
       );
-      const row = this.#statement("SELECT id,record FROM admissions WHERE input_key=?").get(key)!;
+      const row = this.#db.prepare("SELECT id,record FROM admissions WHERE input_key=?").get(key)!;
       if (row.id === value.id) {
         for (const item of newer ? [value] : interrupted) {
           if (!this.last(item.id, "abort_requested")) {
             this.event(item.id, "abort_requested", { replacement: newer?.id ?? value.id });
           }
         }
-        if (!newer && history.length) this.#statement("DELETE FROM catchup WHERE lane=?").run(lane);
       }
-      this.advance(value.source.channel, value.context.message);
       this.#db.exec("COMMIT");
       return JSON.parse(row.record as string);
     } catch (error) {
@@ -170,19 +148,19 @@ export class Store {
 
   grant(authority: Authority): string {
     const scope = crypto.getRandomValues(new Uint8Array(32)).toHex();
-    this.#statement("INSERT INTO capabilities(scope,request,authority) VALUES(?,?,?) ON CONFLICT(request) DO NOTHING")
+    this.#db.prepare("INSERT INTO capabilities(scope,request,authority) VALUES(?,?,?) ON CONFLICT(request) DO NOTHING")
       .run(scope, authority.request ?? null, JSON.stringify(authority));
     return authority.request
-      ? this.#statement("SELECT scope FROM capabilities WHERE request=?").get(authority.request)!.scope as string
+      ? this.#db.prepare("SELECT scope FROM capabilities WHERE request=?").get(authority.request)!.scope as string
       : scope;
   }
 
   authority(scope: string): Authority {
-    const row = this.#statement("SELECT request,authority FROM capabilities WHERE scope=?").get(scope);
+    const row = this.#db.prepare("SELECT request,authority FROM capabilities WHERE scope=?").get(scope);
     if (!row) throw new Error("Unknown capability scope");
     const authority: Authority = JSON.parse(row.authority as string);
     if (
-      authority.expires <= Date.now() || row.request && this.#statement(
+      authority.expires <= Date.now() || row.request && this.#db.prepare(
           "SELECT id FROM request_events WHERE request=? AND kind IN ('abort_requested','cancelled','rejected') LIMIT 1",
         ).get(row.request as string)
     ) throw new Error("Capability scope expired or revoked");
@@ -190,18 +168,18 @@ export class Store {
   }
 
   capacity(scope: string, values?: Record<string, number>): Record<string, number> {
-    if (values) this.#statement("UPDATE capabilities SET capacity=? WHERE scope=?").run(JSON.stringify(values), scope);
+    if (values) this.#db.prepare("UPDATE capabilities SET capacity=? WHERE scope=?").run(JSON.stringify(values), scope);
     return JSON.parse(
-      this.#statement("SELECT capacity FROM capabilities WHERE scope=?").get(scope)!.capacity as string,
+      this.#db.prepare("SELECT capacity FROM capabilities WHERE scope=?").get(scope)!.capacity as string,
     );
   }
 
   revoke(scope: string): void {
-    this.#statement("DELETE FROM capabilities WHERE scope=?").run(scope);
+    this.#db.prepare("DELETE FROM capabilities WHERE scope=?").run(scope);
   }
 
   event(request: string, kind: string, data: object = {}): void {
-    this.#statement("INSERT INTO request_events(request,kind,data) VALUES(?,?,?)").run(
+    this.#db.prepare("INSERT INTO request_events(request,kind,data) VALUES(?,?,?)").run(
       request,
       kind,
       JSON.stringify(data),
@@ -209,18 +187,18 @@ export class Store {
   }
 
   last<T>(request: string, kind: string): T | undefined {
-    const row = this.#statement("SELECT data FROM request_events WHERE request=? AND kind=? ORDER BY id DESC LIMIT 1")
+    const row = this.#db.prepare("SELECT data FROM request_events WHERE request=? AND kind=? ORDER BY id DESC LIMIT 1")
       .get(request, kind);
     return row && JSON.parse(row.data as string) as T;
   }
 
   facts<T>(request: string, kind: string): T[] {
-    return this.#statement("SELECT data FROM request_events WHERE request=? AND kind=? ORDER BY id").all(request, kind)
+    return this.#db.prepare("SELECT data FROM request_events WHERE request=? AND kind=? ORDER BY id").all(request, kind)
       .map((row) => JSON.parse(row.data as string) as T);
   }
 
   open(): Admission[] {
-    return this.#statement(`SELECT record FROM admissions r WHERE NOT EXISTS(
+    return this.#db.prepare(`SELECT record FROM admissions r WHERE NOT EXISTS(
       SELECT 1 FROM request_events e WHERE e.request=r.id AND e.kind IN ('cancelled','rejected'))
       AND (EXISTS(SELECT 1 FROM request_events e WHERE e.request=r.id AND e.kind='abort_requested')
         OR NOT EXISTS(SELECT 1 FROM request_events e WHERE e.request=r.id AND e.kind IN ('delivered','failure')))
@@ -229,41 +207,38 @@ export class Store {
       .all().map((row) => JSON.parse(row.record as string));
   }
 
-  catchUp(context: InvocationContext, text: string, key: string, limit: number): void {
-    const lane = JSON.stringify([context.policy, context.member, context.channel]);
-    this.#db.exec("BEGIN IMMEDIATE");
-    try {
-      this.#statement(`INSERT INTO catchup(message,lane,text) SELECT ?,?,?
-        WHERE NOT EXISTS(SELECT 1 FROM requests WHERE input_key=?) ON CONFLICT(message) DO NOTHING`)
-        .run(context.message, lane, text, key);
-      this.#statement(`DELETE FROM catchup WHERE lane=? AND message NOT IN
-        (SELECT message FROM catchup WHERE lane=? ORDER BY length(message) DESC,message DESC LIMIT ?)`)
-        .run(lane, lane, limit);
-      this.advance(context.channel, context.message);
-      this.#db.exec("COMMIT");
-    } catch (error) {
-      this.#db.exec("ROLLBACK");
-      throw error;
-    }
+  known(messages: string[], context: InvocationContext): Set<string> {
+    return new Set(
+      this.#db.prepare(
+        `WITH owned AS (SELECT r.id,json_extract(r.context,'$.message') message FROM requests r
+          WHERE json_extract(r.context,'$.policy')=? AND json_extract(r.context,'$.member')=?
+          AND coalesce((SELECT json_extract(e.data,'$.channel') FROM request_events e WHERE e.request=r.id AND e.kind='thread_ready' ORDER BY e.id DESC LIMIT 1),json_extract(r.context,'$.channel'))=?)
+        SELECT o.message FROM owned o WHERE o.message IN (SELECT value FROM json_each(?)) AND (EXISTS(SELECT 1 FROM request_events e WHERE e.request=o.id AND e.kind='attached') OR EXISTS(SELECT 1 FROM requests r WHERE r.id=o.id AND json_extract(r.input,'$.persist')=0))
+        UNION SELECT json_extract(e.data,'$.message') FROM request_events e JOIN owned o ON o.id=e.request WHERE e.kind IN ('owned','delivery_ack') AND json_extract(e.data,'$.message') IN (SELECT value FROM json_each(?))`,
+      )
+        .all(context.policy, context.member, context.channel, JSON.stringify(messages), JSON.stringify(messages)).map((
+          row,
+        ) => row.message as string),
+    );
   }
 
-  cursor(channel: string): string | undefined {
-    const scanned = this.#statement("SELECT message FROM cursors WHERE channel=?").get(channel);
+  unattached(ids: string[]): Admission[] {
+    return this.#db.prepare(
+      `SELECT record FROM admissions r WHERE id IN (SELECT value FROM json_each(?)) AND json_extract(r.input,'$.persist') IS NOT 0 AND NOT EXISTS(SELECT 1 FROM request_events e WHERE e.request=r.id AND e.kind='attached')`,
+    )
+      .all(JSON.stringify(ids)).map((row) => JSON.parse(row.record as string));
+  }
+
+  cursor(source: string): string | undefined {
+    const scanned = this.#db.prepare("SELECT message FROM cursors WHERE source=?").get(source);
     return scanned?.message as string | undefined;
   }
 
-  advance(channel: string, message: string): void {
-    this.#statement(
-      `INSERT INTO cursors(channel,message) VALUES(?,?) ON CONFLICT(channel) DO UPDATE SET message=excluded.message
+  advance(source: string, message: string): void {
+    this.#db.prepare(
+      `INSERT INTO cursors(source,message) VALUES(?,?) ON CONFLICT(source) DO UPDATE SET message=excluded.message
       WHERE length(excluded.message)>length(cursors.message) OR length(excluded.message)=length(cursors.message) AND excluded.message>cursors.message`,
     )
-      .run(channel, message);
-  }
-
-  channels(): string[] {
-    return this.#statement(
-      "SELECT channel FROM cursors UNION SELECT json_extract(source,'$.channel') channel FROM requests",
-    )
-      .all().map((row) => row.channel as string);
+      .run(source, message);
   }
 }

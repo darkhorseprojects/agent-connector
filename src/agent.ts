@@ -39,56 +39,30 @@ export async function materializePackages(): Promise<void> {
 }
 
 export async function checkAgent(agent: Agent, limits: Limits): Promise<void> {
-  if (agent.input) {
-    const description = await Effect.runPromise(
-      Stream.runFold(
-        spawn(
-          {
-            program: { ...agent.program, entry: "describe" },
-            limits: agent.limits,
-            cwd: agent.directory,
-            environment: agent.environment,
-          },
-          encoder.encode(""),
-          encoder.encode(JSON.stringify(Object.fromEntries(
-            Object.entries(agent.config).filter(([, value]) => !JSON.stringify(value).includes("${")),
-          ))),
-        ),
-        (): Uint8Array => new Uint8Array(),
-        (output, event) => event.type === "result" ? event.output : output,
-      )
-        .pipe(Effect.timeout(limits.lifetimeMs)),
-    );
-    configureParameters(agent, JSON.parse(decoder.decode(description)));
-  } else await Deno.stat(join(agent.program.sourceDir, agent.program.entryModule));
+  const description = await Effect.runPromise(
+    Stream.runFold(
+      spawn(
+        {
+          program: { ...agent.program, entry: "describe" },
+          limits: agent.limits,
+          cwd: agent.directory,
+          environment: agent.environment,
+        },
+        encoder.encode(""),
+        encoder.encode(JSON.stringify(Object.fromEntries(
+          Object.entries(agent.config).filter(([, value]) => !JSON.stringify(value).includes("${")),
+        ))),
+      ),
+      (): Uint8Array => new Uint8Array(),
+      (output, event) => event.type === "result" ? event.output : output,
+    )
+      .pipe(Effect.timeout(limits.lifetimeMs)),
+  );
+  configureParameters(agent, JSON.parse(decoder.decode(description)));
   if (agent.discord && !agent.capabilityField) throw new Error("agent has no provided-library configuration field");
   for (const capability of [...Object.values(agent.capabilities), ...Object.values(agent.user?.capabilities ?? {})]) {
     await Deno.stat(capability.module);
   }
-}
-
-export async function modelCatalog(
-  agent: Agent,
-  context: InvocationContext,
-  role: string,
-  service: Service,
-  signal: AbortSignal,
-) {
-  const output = await Effect.runPromise(
-    Stream.runFold(
-      runAgent({ agent, context, input: JSON.stringify({ role }), override: {}, service, entry: "models" }),
-      (): Uint8Array => new Uint8Array(),
-      (output, event) => event.type === "result" ? event.output : output,
-    ).pipe(Effect.timeout(service.timeoutMs)),
-    { signal },
-  );
-  const value = JSON.parse(decoder.decode(output));
-  if (
-    !Array.isArray(value) || value.some((model) => typeof model?.ref !== "string" || typeof model?.name !== "string")
-  ) {
-    throw new Error("invalid agent model catalog");
-  }
-  return value as { ref: string; name: string }[];
 }
 
 export type Service = { directory: string; scope: string; maximumBytes: number; timeoutMs: number };

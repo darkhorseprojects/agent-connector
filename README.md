@@ -27,7 +27,7 @@ agc check DIRECTORY
 agc run DIRECTORY
 agc login openrouter
 agc auth status
-agc incident ID
+agc incident ID [DIRECTORY]
 ```
 
 `connect` registers commands and stores bot credentials in the platform keyring. `check` discovers the configured
@@ -62,12 +62,14 @@ normal input -> durable admission -> interrupt/acknowledge -> execute/observe
 missed text  -> bounded context   -> next live inquiry only
 ```
 
-Historical messages never enter the inquiry classifier or execution queue. Historical Janet fences do not execute and
-historical messages do not create threads. Live messages buffered during reconnect remain live inquiries.
+Before a new turn, Connector reads a bounded recent window of its authorized source channel and records context through
+the application’s non-triggering `record` export. Observing history is independent of mention/response routing;
+historical Janet fences never enter the live classifier. Known application records and owned deliveries are not copied
+again. The source cursor advances only after storage acknowledgement. There is no separate conversational catch-up
+queue, prompt-prefix builder or in-memory live-message buffer.
 
-Catch-up scans a bounded recent window for observed/configured channels. Existing admissions are excluded. The context
-is atomically frozen into the next text inquiry and consumed there. Failures scanning history are reported and retried
-without poisoning the execution queue.
+A restart reattaches accepted work by its existing request key. It does not turn missed messages into new inquiries.
+Reattachment skips new history intake and retains the original application snapshot.
 
 Interrupting admissions atomically record which requests they replace. Application abort acknowledgement is required
 before the replacement starts; closing an observer is not that acknowledgement. Abort controls bypass occupied
@@ -117,6 +119,10 @@ sources together.
 
 ## Configuration
 
+Connector requires the durable JSON application contract: discovery advertises `input/output: json`, `durable: true` and
+`record: true`. Inputs are one frozen `{text|code, images?, request, ...input options}` envelope. Raw/non-durable
+targets and templated input remapping are no longer supported; PA itself still accepts opaque bytes.
+
 A deployment may supply an explicit environment, such as `JANET_PATH` for a nonstandard module tree.
 
 Version 1 declares deployments in `agents` and authenticated assignments in `policies.members/channels/guilds`. Programs
@@ -145,10 +151,12 @@ general exactly-once guarantee; inspect receipts before deliberate repetition. C
 sends and waits for in-flight delivery to settle. Process termination, including CLI Ctrl+C, can leave a send intent
 without acknowledgement; it must remain ambiguous rather than being automatically resent.
 
-Private `.agc/requests.db` holds admissions, context, scopes and receipts. Zinc's history database, world files and
-retrieval index remain separate. Preserve stale development ledgers/databases; no adapters or migrations are provided.
-Incident details may contain sensitive conversation/tool data. Request lifecycle timestamps remain in the ledger; the
-separate latency profiler and its `profiling` configuration flag have been removed.
+Private `.agc/requests.db` owns admissions, scopes, lifecycle diagnostics and delivery receipts.
+`agc incident ID DIRECTORY` reads failure/detachment details from that deployment ledger. Historical operator JSONL logs
+are not deleted, but new failures have one canonical receipt rather than a second log writer. Autocomplete failures are
+reported to stderr. Zinc owns conversation/history records, world files and retrieval assets separately. Both databases
+use fresh schema version 1; stale layouts require a fresh deployment, not migration. Incident details can contain
+private conversation data. The optional latency profiler remains removed.
 
 The invoker owns OS isolation, aggregate quotas and termination. Protect runtime libraries, credentials, private storage
 and Git metadata. A scoped proxy is not protection against arbitrary hostile same-user code with access to its private

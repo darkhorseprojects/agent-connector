@@ -4,7 +4,7 @@ import { checkAgent, materializePackages } from "./agent.ts";
 import { emptyConfig, parseConfig } from "./config.ts";
 import { runConnector } from "./connector.ts";
 import { capability } from "./capability.ts";
-import { OperatorLog } from "./diagnostics.ts";
+import { DatabaseSync } from "node:sqlite";
 import { loginOpenRouter, logoutOpenRouter, openRouterStatus } from "./model/auth.ts";
 import {
   botInviteUrl,
@@ -78,7 +78,7 @@ async function main(): Promise<void> {
   const [command, ...args] = Deno.args;
   if (!command || ["help", "--help", "-h"].includes(command)) {
     console.log(
-      "Usage: agc connect [DIRECTORY]\n       agc check [DIRECTORY]\n       agc run [DIRECTORY]\n       agc login openrouter\n       agc logout openrouter\n       agc auth status\n       agc incident ID",
+      "Usage: agc connect [DIRECTORY]\n       agc check [DIRECTORY]\n       agc run [DIRECTORY]\n       agc login openrouter\n       agc logout openrouter\n       agc auth status\n       agc incident ID [DIRECTORY]",
     );
     return;
   }
@@ -86,7 +86,19 @@ async function main(): Promise<void> {
   if (command === "login" && args.length === 1 && args[0] === "openrouter") return await loginOpenRouter();
   if (command === "logout" && args.length === 1 && args[0] === "openrouter") return await logoutOpenRouter();
   if (command === "auth" && args.length === 1 && args[0] === "status") return await openRouterStatus();
-  if (command === "incident" && args.length === 1) return console.log(await new OperatorLog().incident(args[0]));
+  if (command === "incident" && args.length >= 1 && args.length <= 2) {
+    const db = new DatabaseSync(join(resolve(args[1] ?? "."), ".agc", "requests.db"), { readOnly: true });
+    try {
+      const rows = db.prepare(
+        "SELECT kind,created_at,data FROM request_events WHERE request=? AND kind IN ('failure','detached') ORDER BY id",
+      ).all(args[0]);
+      if (!rows.length) throw new Error("incident is not retained in this deployment");
+      console.log(JSON.stringify(rows.map((row) => ({ ...row, data: JSON.parse(row.data as string) })), null, 2));
+    } finally {
+      db.close();
+    }
+    return;
+  }
   if (command === "capability" && args.length === 2) {
     await capability(await Deno.realPath(resolve(args[0])), args[1]);
     Deno.exit(Deno.exitCode);

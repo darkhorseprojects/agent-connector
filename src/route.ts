@@ -7,11 +7,6 @@ export type RoutedRequest = Readonly<{
   createThread: boolean;
 }>;
 
-export function stripBotMention(content: string, botId: string): string | null {
-  const mention = new RegExp(`<@!?${botId}>`);
-  return mention.test(content) ? content.replace(mention, "") : null;
-}
-
 export function selectPolicy(
   config: Pick<ConnectorConfig, "policies">,
   member: string,
@@ -29,14 +24,12 @@ export function route(config: ConnectorConfig, message: Message): RoutedRequest 
   if (message.author.bot || message.webhookId !== null) return null;
   const parent = message.channel.isThread() ? message.channel.parentId ?? undefined : undefined;
   const selected = selectPolicy(config, message.author.id, message.channelId, parent, message.guildId ?? undefined);
-  let input = message.content;
-  if (message.guildId && !selected.channel) {
-    if (!message.mentions.users.has(config.identity.bot)) return null;
-    const stripped = stripBotMention(input, config.identity.bot);
-    if (stripped === null) return null;
-    input = stripped;
-  } else input = stripBotMention(input, config.identity.bot) ?? input;
-  input = input.trim();
+  const mention = new RegExp(`<@!?${config.identity.bot}>`);
+  if (
+    message.guildId && !selected.channel &&
+    (!message.mentions.users.has(config.identity.bot) || !mention.test(message.content))
+  ) return null;
+  const input = message.content.replace(mention, "").trim();
   return selected.policy &&
       (input || config.agents[selected.policy].images &&
           message.attachments.some((attachment) => attachment.contentType?.startsWith("image/")))

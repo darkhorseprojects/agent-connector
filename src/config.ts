@@ -8,7 +8,8 @@ const Positive = Schema.Number.check(
   Schema.isInt(),
   Schema.isBetween({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
 );
-const Routes = Schema.Record(Schema.String, Text);
+const Routes = Schema.Record(Text.check(Schema.isPattern(snowflake)), Text);
+const CapabilityName = Text.check(Schema.isPattern(/^(?!(self|pa|__proto__|prototype|constructor)$)[A-Za-z0-9_-]+$/));
 const ObjectSource = Schema.Record(Schema.String, Schema.Unknown);
 const ProgramSource = Schema.Struct({
   sourceDir: Text,
@@ -32,15 +33,18 @@ const AgentSource = Schema.Struct({
   }),
   discord: Schema.optional(Schema.Boolean),
   images: Schema.optional(Schema.Boolean),
-  capabilities: Schema.optional(Schema.Record(Schema.String, CapabilitySource)),
-  options: Schema.optional(Schema.Array(Text)),
-  models: Schema.optional(Schema.Array(Text)),
-  input: Schema.optional(ObjectSource),
+  capabilities: Schema.optional(Schema.Record(CapabilityName, CapabilitySource)),
+  options: Schema.optional(Schema.Array(Text).check(Schema.isUnique())),
+  models: Schema.optional(
+    Schema.Array(Text.check(Schema.isPattern(/^openrouter:[A-Za-z0-9][A-Za-z0-9._~:/-]{0,199}$/))).check(
+      Schema.isUnique(),
+    ),
+  ),
   config: ObjectSource,
   user: Schema.optional(Schema.Struct({
-    members: Schema.Array(Text.check(Schema.isPattern(snowflake))),
+    members: Schema.Array(Text.check(Schema.isPattern(snowflake))).check(Schema.isMinLength(1), Schema.isUnique()),
     config: ObjectSource,
-    capabilities: Schema.optional(Schema.Record(Schema.String, CapabilitySource)),
+    capabilities: Schema.optional(Schema.Record(CapabilityName, CapabilitySource)),
   })),
 });
 const Root = Schema.Struct({
@@ -54,7 +58,7 @@ const Root = Schema.Struct({
     output_messages: Schema.optional(Positive),
     grant_lifetime_ms: Positive.check(Schema.isLessThanOrEqualTo(2147483647)),
   }),
-  agents: Schema.Record(Schema.String, Schema.Unknown),
+  agents: Schema.Record(Text.check(Schema.isPattern(/^[a-z0-9_-]{1,32}$/)), Schema.Unknown),
   policies: Schema.Struct({
     members: Schema.optional(Routes),
     channels: Schema.optional(Routes),
@@ -78,7 +82,8 @@ const ParameterSource = Schema.Struct({
 const DescriptionSource = Schema.Struct({
   input: Schema.Literal("json"),
   output: Schema.Literal("json"),
-  durable: Schema.optional(Schema.Boolean),
+  durable: Schema.Literal(true),
+  record: Schema.Literal(true),
   schema: Schema.Struct({ config: ObjectSource, input: ObjectSource }),
   parameters: Schema.Array(ParameterSource),
 });
@@ -104,28 +109,14 @@ export function parseConfig(source: string, directory: string, allowEmpty = fals
   const root = decodeRoot(parseYaml(source));
   const agents: Record<string, Agent> = Object.create(null);
   for (const [name, value] of Object.entries(root.agents)) {
-    if (!/^[a-z0-9_-]{1,32}$/.test(name)) throw new TypeError("agent name must be a Discord command name");
-    agents[name] = parseAgent(name, value, directory);
+    agents[name] = parseAgent(value, directory);
   }
   if (!allowEmpty && !Object.keys(agents).length) throw new TypeError("at least one agent must be defined");
-  for (const [name, agent] of Object.entries(agents)) {
+  for (const agent of Object.values(agents)) {
     if (
-      agent.user && (!agent.input || !agent.user.members.length ||
-        new Set(agent.user.members).size !== agent.user.members.length)
-    ) {
-      throw new TypeError(`agent '${name}' user view requires JSON input and distinct authorized members`);
-    }
-    for (const view of [agent, ...(agent.user ? [agent.user] : [])]) {
-      for (const namespace of Object.keys(view.capabilities)) {
-        if (
-          !/^[A-Za-z0-9_-]+$/.test(namespace) ||
-          ["self", "pa", "__proto__", "prototype", "constructor"].includes(namespace)
-        ) {
-          throw new TypeError(`agent '${name}' capability namespace is invalid`);
-        }
-        if (agent.discord && namespace === "discord") throw new TypeError("discord is supplied by Connector");
-      }
-    }
+      agent.discord &&
+      (Object.hasOwn(agent.capabilities, "discord") || Object.hasOwn(agent.user?.capabilities ?? {}, "discord"))
+    ) throw new TypeError("discord is supplied by Connector");
   }
   const policies: Record<"members" | "channels" | "guilds", Record<string, string>> = {
     members: {},
@@ -134,7 +125,6 @@ export function parseConfig(source: string, directory: string, allowEmpty = fals
   };
   for (const field of ["members", "channels", "guilds"] as const) {
     for (const [id, selected] of Object.entries(root.policies[field] ?? {})) {
-      if (!snowflake.test(id)) throw new TypeError(`${field} key must be a Discord snowflake`);
       if (!Object.hasOwn(agents, selected)) throw new TypeError(`${field} references unknown agent: ${selected}`);
       policies[field][id] = selected;
     }
@@ -166,7 +156,11 @@ export function emptyConfig(): string {
 
 export function configureParameters(agent: Agent, source: unknown): void {
   const description = decodeDescription(source);
-  agent.durable = description.durable === true;
+  for (const [name, type] of Object.entries({ text: "string", code: "string", request: "string", images: "array" })) {
+    if ((description.schema.input[name] as { type?: unknown })?.type !== type) {
+      throw new TypeError(`application lacks inquiry field: ${name}`);
+    }
+  }
   if (agent.user && Object.hasOwn(description.schema.config, "inference") && agent.user.config.inference !== false) {
     throw new TypeError("the user view must disable inference; self delegates through the agent view");
   }
@@ -227,20 +221,14 @@ export function optionValues(agent: Agent, values: Readonly<Record<string, unkno
   for (const [name, value] of Object.entries(values)) {
     const field = agent.parameters.find((field) => field.name === name);
     if (!field) throw new TypeError(`option '${name}' is not enabled`);
-    const number = Schema.Number.check(
-      Schema.isFinite(),
-      ...(field.type === "integer"
-        ? [Schema.isInt(), Schema.isBetween({ minimum: Number.MIN_SAFE_INTEGER, maximum: Number.MAX_SAFE_INTEGER })]
-        : []),
-      ...(field.minimum === undefined ? [] : [Schema.isGreaterThanOrEqualTo(field.minimum)]),
-      ...(field.maximum === undefined ? [] : [Schema.isLessThanOrEqualTo(field.maximum)]),
-    );
-    Schema.decodeUnknownSync(
-      field.type === "boolean" ? Schema.Boolean : field.type === "string" ? Schema.String : number,
-    )(value);
-    if (field.choices && !field.choices.includes(value as string)) {
-      throw new TypeError(`option '${name}' is outside its configured choices`);
-    }
+    if (
+      typeof value !== (field.type === "integer" ? "number" : field.type) ||
+      field.type === "integer" && !Number.isSafeInteger(value) ||
+      typeof value === "number" &&
+        (!Number.isFinite(value) || field.minimum !== undefined && value < field.minimum ||
+          field.maximum !== undefined && value > field.maximum) ||
+      field.choices && !field.choices.includes(value as string)
+    ) throw new TypeError(`invalid value for option '${name}'`);
     const [target, ...path] = field.path.split(".");
     let object = output[target as "input" | "config"];
     for (const key of path.slice(0, -1)) object = (object[key] ??= Object.create(null)) as Record<string, unknown>;
@@ -300,27 +288,7 @@ export function invocationConfig(
   return new TextEncoder().encode(JSON.stringify(config));
 }
 
-export function invocationInput(
-  agent: Agent,
-  context: InvocationContext,
-  prompt: string,
-  images: readonly { type: string; data: string }[],
-  override: Readonly<Record<string, unknown>>,
-): string {
-  if (!agent.input) return prompt;
-  return JSON.stringify(merge(
-    expandTemplate(agent.input, {
-      ...context,
-      guild: context.guild ?? "",
-      directory: agent.directory,
-      prompt,
-      images,
-    }),
-    override,
-  ));
-}
-
-function parseAgent(name: string, value: unknown, directory: string) {
+function parseAgent(value: unknown, directory: string) {
   const input = decodeAgent(value);
   const root = input.directory === undefined ? directory : resolve(directory, input.directory);
   const program = parseProgram(input.program, root);
@@ -337,15 +305,7 @@ function parseAgent(name: string, value: unknown, directory: string) {
     }
   }
   const modelAccess = new Set(input.models ?? []);
-  if (
-    modelAccess.size !== (input.models ?? []).length ||
-    [...modelAccess].some((id) => !/^openrouter:[A-Za-z0-9][A-Za-z0-9._~:/-]{0,199}$/.test(id))
-  ) throw new TypeError(`agent '${name}' has invalid model access`);
   const options = new Set(input.options ?? []);
-  if (options.size !== (input.options ?? []).length) throw new TypeError(`agent '${name}' has duplicate options`);
-  if ((options.size || input.images) && !input.input) {
-    throw new TypeError(`agent '${name}' options and images require a JSON input contract`);
-  }
   const agent = {
     directory: root,
     environment: input.environment,
@@ -360,8 +320,6 @@ function parseAgent(name: string, value: unknown, directory: string) {
     defaults: {} as Record<string, unknown>,
     capabilityField: undefined as string | undefined,
     profileField: undefined as string | undefined,
-    durable: false,
-    input: input.input,
     config: input.config,
     user: input.user
       ? {
@@ -384,7 +342,6 @@ function parseAgent(name: string, value: unknown, directory: string) {
       [...agent.modelAccess],
       [...agent.options],
       agent.config,
-      agent.input,
       agent.user,
     ]),
   };

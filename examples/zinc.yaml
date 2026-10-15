@@ -27,11 +27,8 @@ agents:
       config:
         inference: false
         commit: true
-    input:
-      text: "${prompt}"
-      images: "${images}"
     config:
-      actor: "discord:${application}:${policy}:member:${member}:channel:${channel}"
+      source: "discord:${application}:${policy}:member:${member}:channel:${channel}"
       store: "${directory}/private/history.db"
       world: "discord:${application}:${member}:local"
       file: "${directory}/world/world.janet"

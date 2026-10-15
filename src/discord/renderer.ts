@@ -55,24 +55,12 @@ const decodeResult = Schema.decodeUnknownSync(
 );
 
 export class DiscordRenderer {
-  #pending = "";
   #root?: number;
   #final = false;
   #sent = 0;
   readonly #events = new Set<number>();
 
-  constructor(readonly target: RenderTarget, readonly maximum: number, readonly json: boolean) {}
-
-  append(text: string): void {
-    if (this.#pending.length + text.length > this.maximum * 2000) {
-      throw new Error("agent output exceeds configured message limit");
-    }
-    this.#pending += text;
-  }
-
-  write(text: string): void {
-    if (text.trim()) this.append((this.#pending.trim() ? "\n\n" : "") + text);
-  }
+  constructor(readonly target: RenderTarget, readonly maximum: number) {}
 
   async event(text: string) {
     const event = decodeEvent(JSON.parse(text));
@@ -106,24 +94,18 @@ export class DiscordRenderer {
   }
 
   async result(text: string): Promise<void> {
-    if (this.json) {
-      const result = decodeResult(JSON.parse(text));
-      if (this.#root !== undefined && result.branch !== this.#root) {
-        throw new Error("terminal result has the wrong branch");
-      }
-      if (!this.#final) await this.#send(result.text, result.event);
-      const range = result.memory_range;
-      await this.#send(
-        `-# result #${result.event} · start #${result.start} · parent ${
-          result.parent ? `#${result.parent}` : "none"
-        } · memory [${range.start},${range.end}] · ${result.created_at}`,
-        result.event,
-      );
-      return;
+    const result = decodeResult(JSON.parse(text));
+    if (this.#root !== undefined && result.branch !== this.#root) {
+      throw new Error("terminal result has the wrong branch");
     }
-    await this.#send(this.#pending);
-    this.#pending = "";
-    await this.#send(text);
+    if (!this.#final) await this.#send(result.text, result.event);
+    const range = result.memory_range;
+    await this.#send(
+      `-# result #${result.event} · start #${result.start} · parent ${
+        result.parent ? `#${result.parent}` : "none"
+      } · memory [${range.start},${range.end}] · ${result.created_at}`,
+      result.event,
+    );
   }
 
   async #send(text: string, event?: number): Promise<void> {

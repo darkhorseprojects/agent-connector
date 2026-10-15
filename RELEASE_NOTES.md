@@ -1,3 +1,19 @@
+# Passive history and one durable input contract
+
+Connector records bounded authorized channel context through the application's `record` export before a new turn,
+without response routing or code classification. Reattachment reuses its frozen request and never creates a catch-up
+turn. Local history staging, prompt splicing, the live buffer and raw/non-durable rendering are removed.
+
+All inputs use one frozen durable JSON inquiry envelope; deployments no longer configure an `input` template.
+Failure/detachment diagnostics now live with request receipts. Use `agc incident ID DIRECTORY`; historical external logs
+remain untouched. Fresh schema version 1 only, no migrations.
+
+# Complete segment transport
+
+PA observation switches and incremental append frames are removed. Connector decodes complete emitted frames rather than
+assembling UTF-8 fragments. Install the matching PA executable, Janet sources and Connector SDK build together. Existing
+delivery receipts remain unchanged.
+
 # Unblock cancellation and restore CLI termination
 
 Durable abort controls no longer wait for retiring observers to finish cleanup. They retain the existing persisted
