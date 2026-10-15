@@ -1,3 +1,19 @@
+# Interrupt by default
+
+Normal messages and `/agent` inquiries interrupt current work. `/queue add` explicitly queues; `/queue list`,
+`/queue abort request` and standalone `/abort` remain available. Both abort commands use one durable cancellation path.
+
+Replacement waits for application acknowledgement. Cancellation controls survive gateway restart and do not require a
+free observation slot. An unconfirmed abort blocks replacement; accepted execution is never stopped merely by observer
+cleanup.
+
+The capability protocol returns whole responses, without model chunk frames. Install the matching Janet libraries and
+Zinc sources together. Existing databases, outcomes and IDs are retained.
+
+Optional latency profiling and its `profiling` flag/reporting tool are removed; incident diagnostics and durable
+lifecycle/delivery receipts remain. The coordinated Zinc/Connector implementation is over 10% smaller by nonblank source
+lines, counting all additions.
+
 # Development baseline
 
 Known failures now retire from the execution queue instead of poisoning a lane. Historical catch-up is bounded context

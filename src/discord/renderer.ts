@@ -4,60 +4,49 @@ import { splitDiscordMessages } from "./format.ts";
 const options = (content: string) => ({ content, allowedMentions: { parse: [] as never[] } });
 export type RenderTarget = Readonly<{ send(message: ReturnType<typeof options>, event?: number): Promise<unknown> }>;
 const Id = Schema.Number.check(Schema.isInt(), Schema.isBetween({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }));
-const Branch = Id;
 const Coordinate = Schema.Number.check(
   Schema.isInt(),
   Schema.isBetween({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER }),
 );
-const committed = { sequence: Id, event: Id, run: Id, created_at: Schema.String };
+const committed = { sequence: Id, event: Id, run: Id, branch: Id, created_at: Schema.String };
 export const decodeEvent = Schema.decodeUnknownSync(
   Schema.Union([
     Schema.Struct({
       type: Schema.Literal("start"),
       ...committed,
-      branch: Branch,
       root: Schema.Boolean,
       persist: Schema.Boolean,
     }),
     Schema.Struct({
-      type: Schema.Literal("delta"),
-      ...committed,
-      branch: Branch,
-      channel: Schema.Literals(["content", "reasoning"]),
-      text: Schema.String,
-    }),
-    Schema.Struct({
       type: Schema.Literal("turn"),
-      branch: Branch,
       final: Schema.Boolean,
       text: Schema.String,
       reasoning: Schema.optional(Schema.NullOr(Schema.String)),
       ...committed,
     }),
-    Schema.Struct({ type: Schema.Literal("tool"), branch: Branch, call: Id, code: Schema.String, ...committed }),
+    Schema.Struct({ type: Schema.Literal("tool"), call: Id, code: Schema.String, ...committed }),
     Schema.Struct({
       type: Schema.Literal("tool_result"),
-      branch: Branch,
       call: Id,
       ok: Schema.Boolean,
       text: Schema.String,
       ...committed,
     }),
-    Schema.Struct({ type: Schema.Literal("ambiguity"), branch: Branch, call: Id, text: Schema.String, ...committed }),
-    Schema.Struct({ type: Schema.Literal("error"), branch: Branch, text: Schema.String, ...committed }),
+    Schema.Struct({ type: Schema.Literal("ambiguity"), call: Id, text: Schema.String, ...committed }),
+    Schema.Struct({ type: Schema.Literal("error"), text: Schema.String, ...committed }),
   ]),
   { onExcessProperty: "error" },
 );
 const decodeResult = Schema.decodeUnknownSync(
   Schema.Struct({
     text: Schema.String,
-    run: Schema.optional(Id),
-    branch: Schema.optional(Id),
-    start: Schema.optional(Id),
-    event: Schema.optional(Id),
+    run: Id,
+    branch: Id,
+    start: Id,
+    event: Id,
     parent: Coordinate,
     memory_range: Schema.Struct({ start: Coordinate, end: Coordinate }),
-    created_at: Schema.optional(Schema.String),
+    created_at: Schema.String,
     tool_usage: Coordinate,
     context_unit: Schema.Literal("token-estimate"),
     usage: Schema.Struct({ reported_total: Coordinate, unreported: Coordinate }),
@@ -94,7 +83,7 @@ export class DiscordRenderer {
       }
       return event;
     }
-    if (event.branch !== this.#root || event.type === "delta") return event;
+    if (event.branch !== this.#root) return event;
     if (event.event !== undefined && this.#events.has(event.event)) return event;
     if (event.type === "turn") {
       const parts: string[] = [];
@@ -119,23 +108,17 @@ export class DiscordRenderer {
   async result(text: string): Promise<void> {
     if (this.json) {
       const result = decodeResult(JSON.parse(text));
-      if (result.branch !== undefined && this.#root !== undefined && result.branch !== this.#root) {
+      if (this.#root !== undefined && result.branch !== this.#root) {
         throw new Error("terminal result has the wrong branch");
       }
       if (!this.#final) await this.#send(result.text, result.event);
-      if (result.event !== undefined) {
-        if (
-          result.start === undefined || result.created_at === undefined || result.run === undefined ||
-          result.branch === undefined
-        ) throw new Error("durable result lacks coordinates");
-        const range = result.memory_range;
-        await this.#send(
-          `-# result #${result.event} · start #${result.start} · parent ${
-            result.parent ? `#${result.parent}` : "none"
-          } · memory [${range.start},${range.end}] · ${result.created_at}`,
-          result.event,
-        );
-      }
+      const range = result.memory_range;
+      await this.#send(
+        `-# result #${result.event} · start #${result.start} · parent ${
+          result.parent ? `#${result.parent}` : "none"
+        } · memory [${range.start},${range.end}] · ${result.created_at}`,
+        result.event,
+      );
       return;
     }
     await this.#send(this.#pending);

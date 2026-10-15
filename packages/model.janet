@@ -1,5 +1,6 @@
 (import ./process)
 
-(defn request [url method body headers send config]
-  (def result (process/spawn {:url url :method method :body body} config send))
-  {:status (result :status) :error :ok})
+(defn request
+  "Complete scoped HTTP response for a permitted model endpoint."
+  [url method body headers config]
+  (merge (process/spawn {:url url :method method :body body} config) {:error :ok}))

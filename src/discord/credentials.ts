@@ -130,8 +130,9 @@ export async function registerCommand(
       { name: "reset", description: "Restore ac.yaml settings for your messages here" },
       {
         name: "queue",
-        description: "Manage your queued requests",
+        description: "Queue an inquiry or manage requests",
         options: [
+          { type: 1, name: "add", description: "Run an inquiry after current work", options },
           { type: 1, name: "list", description: "List your waiting, active or detached requests" },
           {
             type: 1,
@@ -141,6 +142,7 @@ export async function registerCommand(
           },
         ],
       },
+      { name: "abort", description: "Interrupt current work without submitting an inquiry" },
       ...(exposed.some((agent) => agent.user?.config.commit === true)
         ? [{
           name: "commit",

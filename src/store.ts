@@ -28,12 +28,13 @@ export type Admission = {
   grantExpiresAt: number;
   context: InvocationContext;
   input: string;
-  overrides: Record<string, unknown>;
+  overrides: Record<"input" | "config", Record<string, unknown>>;
   source: {
     command: boolean;
     kind: "text" | "code" | "commit";
     preferences: Record<string, unknown>;
     history?: string[];
+    interrupts?: string[];
     channel: string;
     parent?: string;
     createThread: boolean;
@@ -72,6 +73,9 @@ export class Store {
       CREATE INDEX IF NOT EXISTS events_by_request ON request_events(request,kind,id);
       CREATE UNIQUE INDEX IF NOT EXISTS delivery_intent ON request_events(request,json_extract(data,'$.key')) WHERE kind='delivery_attempt';
       CREATE UNIQUE INDEX IF NOT EXISTS delivery_receipt ON request_events(request,json_extract(data,'$.key')) WHERE kind='delivery_ack';
+      CREATE VIEW IF NOT EXISTS admissions AS SELECT r.*,r.rowid sequence,
+        json_object('id',id,'createdAt',created_at,'deployment',deployment,'grantExpiresAt',grant_expires_at,
+          'context',json(context),'input',input,'overrides',json(overrides),'source',json(source)) record FROM requests r;
       CREATE TABLE IF NOT EXISTS cursors(channel TEXT PRIMARY KEY,message TEXT NOT NULL) STRICT;
       CREATE TABLE IF NOT EXISTS catchup(message TEXT PRIMARY KEY,lane TEXT NOT NULL,text TEXT NOT NULL) STRICT;
       CREATE INDEX IF NOT EXISTS catchup_lane ON catchup(lane,message);
@@ -95,25 +99,44 @@ export class Store {
   }
 
   #statement(sql: string): StatementSync {
-    let statement = this.#statements.get(sql);
-    if (!statement) {
-      statement = this.#db.prepare(sql);
-      this.#statements.set(sql, statement);
-    }
-    return statement;
+    return this.#statements.getOrInsertComputed(sql, () => this.#db.prepare(sql));
   }
 
   close(): void {
     this.#db.close();
   }
 
-  admit(value: Omit<Admission, "createdAt">, key: string, cursor?: { channel: string; message: string }): Admission {
+  admit(value: Omit<Admission, "createdAt">, key: string, active?: string): Admission {
     this.#db.exec("BEGIN IMMEDIATE");
     try {
       const lane = JSON.stringify([value.context.policy, value.context.member, value.source.channel]);
+      const candidates = value.source.interrupts === undefined
+        ? []
+        : this.open().filter((item) =>
+          item.context.policy === value.context.policy && item.context.member === value.context.member &&
+          (item.source.channel === value.source.channel ||
+            this.last<{ channel: string }>(item.id, "thread_ready")?.channel === value.source.channel) &&
+          (item.source.interrupts !== undefined || item.id === active || this.last(item.id, "prepared") ||
+            this.last(item.id, "started"))
+        );
+      const newer = candidates.find((item) =>
+        item.source.interrupts !== undefined && BigInt(item.context.message) > BigInt(value.context.message)
+      );
+      const interrupted = newer ? [] : candidates;
+      const interrupts = value.source.interrupts === undefined
+        ? undefined
+        : [...new Set(interrupted.flatMap((item) => [item.id, ...item.source.interrupts ?? []]))];
       const history = value.source.kind === "text"
-        ? this.#statement("SELECT text FROM catchup WHERE lane=? ORDER BY length(message),message").all(lane)
-          .map((row) => row.text as string)
+        ? [
+          ...new Set([
+            ...this.#statement("SELECT text FROM catchup WHERE lane=? ORDER BY length(message),message").all(lane)
+              .map((row) => row.text as string),
+            ...interrupted.filter((item) => !this.last(item.id, "attached")).flatMap((item) => [
+              ...item.source.history ?? [],
+              `[Interrupted request ${item.id}; admission is not proof of execution]\n${item.input}`,
+            ]),
+          ]),
+        ]
         : [];
       this.#statement(`INSERT INTO requests(id,input_key,context,input,overrides,source,deployment,grant_expires_at)
       VALUES(?,?,?,?,?,?,?,?)
@@ -123,25 +146,22 @@ export class Store {
         JSON.stringify(value.context),
         value.input,
         JSON.stringify(value.overrides),
-        JSON.stringify({ ...value.source, ...(history.length ? { history } : {}) }),
+        JSON.stringify({ ...value.source, interrupts, ...(history.length ? { history } : {}) }),
         value.deployment,
         value.grantExpiresAt,
       );
-      const row = this.#statement("SELECT * FROM requests WHERE input_key=?").get(key)!;
-      if (row.id === value.id && history.length) this.#statement("DELETE FROM catchup WHERE lane=?").run(lane);
-      if (cursor) this.advance(cursor.channel, cursor.message);
-      const admitted = {
-        id: row.id as string,
-        createdAt: row.created_at as string,
-        deployment: row.deployment as string,
-        grantExpiresAt: row.grant_expires_at as number,
-        context: JSON.parse(row.context as string),
-        input: row.input as string,
-        overrides: JSON.parse(row.overrides as string),
-        source: JSON.parse(row.source as string),
-      };
+      const row = this.#statement("SELECT id,record FROM admissions WHERE input_key=?").get(key)!;
+      if (row.id === value.id) {
+        for (const item of newer ? [value] : interrupted) {
+          if (!this.last(item.id, "abort_requested")) {
+            this.event(item.id, "abort_requested", { replacement: newer?.id ?? value.id });
+          }
+        }
+        if (!newer && history.length) this.#statement("DELETE FROM catchup WHERE lane=?").run(lane);
+      }
+      this.advance(value.source.channel, value.context.message);
       this.#db.exec("COMMIT");
-      return admitted;
+      return JSON.parse(row.record as string);
     } catch (error) {
       this.#db.exec("ROLLBACK");
       throw error;
@@ -200,20 +220,13 @@ export class Store {
   }
 
   open(): Admission[] {
-    return this.#statement(`SELECT * FROM requests r WHERE NOT EXISTS(
-      SELECT 1 FROM request_events e WHERE e.request=r.id AND e.kind IN ('delivered','cancelled','rejected','failure'))
-      ORDER BY length(json_extract(r.context,'$.message')),json_extract(r.context,'$.message'),r.rowid`).all().map((
-      row,
-    ) => ({
-      id: row.id as string,
-      createdAt: row.created_at as string,
-      deployment: row.deployment as string,
-      grantExpiresAt: row.grant_expires_at as number,
-      context: JSON.parse(row.context as string),
-      input: row.input as string,
-      overrides: JSON.parse(row.overrides as string),
-      source: JSON.parse(row.source as string),
-    }));
+    return this.#statement(`SELECT record FROM admissions r WHERE NOT EXISTS(
+      SELECT 1 FROM request_events e WHERE e.request=r.id AND e.kind IN ('cancelled','rejected'))
+      AND (EXISTS(SELECT 1 FROM request_events e WHERE e.request=r.id AND e.kind='abort_requested')
+        OR NOT EXISTS(SELECT 1 FROM request_events e WHERE e.request=r.id AND e.kind IN ('delivered','failure')))
+      ORDER BY (json_type(r.source,'$.interrupts') IS 'array') DESC,
+        length(json_extract(r.context,'$.message')),json_extract(r.context,'$.message'),r.sequence`)
+      .all().map((row) => JSON.parse(row.record as string));
   }
 
   catchUp(context: InvocationContext, text: string, key: string, limit: number): void {

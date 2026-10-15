@@ -37,11 +37,15 @@ application's schema and validates deployments. `run` observes the Discord gatew
 `/agent` is flat. Routing selects the deployment; no named-agent subcommands. Only YAML-whitelisted options are
 published from discovery metadata.
 
-- An inquiry runs once with its frozen options.
+- A normal message or `/agent` inquiry interrupts current work here, then runs with its frozen options.
 - Options without an inquiry change in-memory member/channel defaults.
 - `/reset` restores YAML defaults, not history or world state.
+- `/queue add` explicitly queues an inquiry without interrupting; queued inquiries retain FIFO order.
 - `/queue list` lists waiting/active/detached admissions.
-- `/queue abort` cancels cooperatively without undoing effects.
+- `/queue abort request` cancels that specific queued or running request.
+- `/abort` interrupts current work without submitting an inquiry. Waiting explicit queue entries remain queued and may
+  run afterward.
+- Both abort forms use the same durable cancellation path; performed effects are not rolled back.
 - A standalone Janet fence selects authorized human execution. Bare expressions and prose containing fences remain text.
 - `/commit` uses the user's explicit commit permission and passes a quoted call to the application's normal interface;
   Connector does not host a Git program.
@@ -53,7 +57,8 @@ internally under agent permissions.
 ## Queue and catch-up
 
 ```text
-live inquiry -> durable admission -> execute/observe -> terminal queue outcome
+normal input -> durable admission -> interrupt/acknowledge -> execute/observe
+/queue add   -> durable FIFO      -> execute after current work
 missed text  -> bounded context   -> next live inquiry only
 ```
 
@@ -64,10 +69,16 @@ Catch-up scans a bounded recent window for observed/configured channels. Existin
 is atomically frozen into the next text inquiry and consumed there. Failures scanning history are reported and retried
 without poisoning the execution queue.
 
-Known request failures are terminal queue facts. They release their lane; new requests can proceed. History and
-incidents are retained. Observer deadlines record detachment, not automatic work replay. Durable observation reattaches
-by the same request key and frozen deployment; failed/uncertain/cancelled/expired tasks stop reattachment. Nonpersistent
-execution is not automatically replayed.
+Interrupting admissions atomically record which requests they replace. Application abort acknowledgement is required
+before the replacement starts; closing an observer is not that acknowledgement. Abort controls bypass occupied
+observation slots. Unconfirmed interruption blocks replacement rather than claiming the old work stopped. Superseded
+inputs not confirmed in application history become context for a replacement text inquiry, not executable turns.
+
+Known request failures are terminal queue facts. They release their lane; new requests can proceed. An explicitly
+requested cancellation still finishes if failure races with it. History and incidents are retained. Observer deadlines
+record detachment, not automatic work replay. Durable observation reattaches by the same request key and frozen
+deployment; the application owns saved-event replay and rejects failed/uncertain/cancelled/expired execution.
+Nonpersistent execution is not automatically replayed.
 
 ## Provided libraries
 
@@ -98,8 +109,10 @@ command lines. It verifies application identity, current routing/deployment, abs
 and message ownership. Bot/provider credentials remain keyring-owned. Accepted execution does not depend on a live
 gateway's in-memory grant registry.
 
-OpenRouter transports filter catalogs to granted models and bound requests by advertised capacity. The application uses
-the provided generic transport library, not a loopback gateway URL.
+OpenRouter transports filter catalogs to granted models and bound requests by advertised capacity. They request and
+return complete JSON responses; the private executable protocol has one outcome, not chunk frames. The application uses
+the provided generic transport library, not a loopback gateway URL. Install matching Connector libraries and Zinc
+sources together.
 
 ## Configuration
 
@@ -128,7 +141,8 @@ settles any in-flight delivery.
 
 Private `.agc/requests.db` holds admissions, context, scopes and receipts. Zinc's history database, world files and
 retrieval index remain separate. Preserve stale development ledgers/databases; no adapters or migrations are provided.
-Incident details may contain sensitive conversation/tool data.
+Incident details may contain sensitive conversation/tool data. Request lifecycle timestamps remain in the ledger; the
+separate latency profiler and its `profiling` configuration flag have been removed.
 
 The invoker owns OS isolation, aggregate quotas and termination. Protect runtime libraries, credentials, private storage
 and Git metadata. A scoped proxy is not protection against arbitrary hostile same-user code with access to its private

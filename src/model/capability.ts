@@ -8,8 +8,7 @@ export async function model(
   input: unknown,
   store: Store,
   signal: AbortSignal,
-  send: (chunk: Uint8Array) => Promise<void>,
-): Promise<{ status: number }> {
+): Promise<{ status: number; body: string }> {
   if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("invalid model request");
   const request = input as Record<string, unknown>;
   if (
@@ -59,8 +58,7 @@ export async function model(
       store.authority(scope);
       store.capacity(scope, capacity);
     }
-    await send(new TextEncoder().encode(JSON.stringify({ data })));
-    return { status: 200 };
+    return { status: 200, body: JSON.stringify({ data }) };
   }
   if (url.search || typeof request.body !== "string") throw new Error("invalid model request body");
   const body = JSON.parse(request.body);
@@ -71,7 +69,8 @@ export async function model(
   ) throw new Error("model is not permitted");
   if (path.endsWith("/chat/completions")) {
     if (
-      body.stream !== true || !Array.isArray(body.messages) || body.tools !== undefined && !Array.isArray(body.tools) ||
+      body.stream !== false || !Array.isArray(body.messages) ||
+      body.tools !== undefined && !Array.isArray(body.tools) ||
       !Number.isSafeInteger(body.max_tokens) || body.max_tokens < 1 ||
       body.max_tokens > (store.capacity(scope)[`openrouter:${body.model}`] ?? 0)
     ) throw new Error("invalid chat bounds");
@@ -91,11 +90,9 @@ export async function model(
     body: JSON.stringify(body),
   });
   if (!response.body) throw new Error("model response has no body");
-  let received = 0;
-  for await (const chunk of response.body) {
-    received += chunk.length;
-    if (received > authority.maximumBytes) throw new Error("model response exceeds byte limit");
-    await send(chunk);
-  }
-  return { status: response.status };
+  const bytes = new Uint8Array(
+    await new Response(response.body.pipeThrough(new ByteSliceStream(0, authority.maximumBytes))).arrayBuffer(),
+  );
+  if (bytes.length > authority.maximumBytes) throw new Error("model response exceeds byte limit");
+  return { status: response.status, body: new TextDecoder("utf-8", { fatal: true }).decode(bytes) };
 }

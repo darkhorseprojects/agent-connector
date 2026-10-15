@@ -1,19 +1,5 @@
 import { dirname, isAbsolute, join } from "@std/path";
 
-export type RequestProfile = Readonly<{
-  readyMs: number;
-  activeMs: number;
-  totalMs: number;
-  stageTimings: readonly {
-    stage: string;
-    receivedMs: number;
-  }[];
-  droppedStages: number;
-  firstOutputReceivedMs?: number;
-  firstSendStartedMs?: number;
-  firstSendCompletedMs?: number;
-}>;
-
 export class OperatorLog {
   readonly #path: string;
   #pending: Promise<void> = Promise.resolve();
@@ -33,53 +19,19 @@ export class OperatorLog {
     this.#path = join(state, "agent-connector", "requests.jsonl");
   }
 
-  record(id: string, stage: string, elapsedMs?: number, code?: string): Promise<void> {
-    return this.#write({ id, stage, elapsedMs, code });
-  }
-
   recordFailure(id: string, failure: {
     code: string;
     message: string;
     detail?: string;
     branch?: number;
-    call?: number;
     policy?: string;
     stage?: string;
-    elapsedMs?: number;
   }): Promise<void> {
-    return this.#write({
+    const line = JSON.stringify({
+      time: new Date().toISOString(),
       id,
       failure: { ...failure, message: failure.message.slice(0, 512), detail: failure.detail?.slice(0, 2048) },
-    });
-  }
-
-  async incident(id: string): Promise<string> {
-    if (!/^[a-f0-9-]{36}$/.test(id)) throw new Error("invalid incident ID");
-    const records: unknown[] = [];
-    for (const path of [this.#path + ".1", this.#path]) {
-      let source: string;
-      try {
-        source = await Deno.readTextFile(path);
-      } catch (error) {
-        if (error instanceof Deno.errors.NotFound) continue;
-        throw error;
-      }
-      for (const line of source.split("\n")) {
-        if (!line) continue;
-        const value = JSON.parse(line);
-        if (value.id === id) records.push(value);
-      }
-    }
-    if (!records.length) throw new Error("incident is not retained");
-    return JSON.stringify(records, null, 2);
-  }
-
-  recordProfile(id: string, profile: RequestProfile): Promise<void> {
-    return this.#write({ id, profile });
-  }
-
-  #write(record: object): Promise<void> {
-    const line = JSON.stringify({ time: new Date().toISOString(), ...record }) + "\n";
+    }) + "\n";
     const bytes = new TextEncoder().encode(line).length;
     const write = this.#pending.then(async () => {
       if (this.#size === undefined) {
@@ -104,5 +56,26 @@ export class OperatorLog {
     });
     this.#pending = write.catch(() => {});
     return write;
+  }
+
+  async incident(id: string): Promise<string> {
+    if (!/^[a-f0-9-]{36}$/.test(id)) throw new Error("invalid incident ID");
+    const records: unknown[] = [];
+    for (const path of [this.#path + ".1", this.#path]) {
+      let source: string;
+      try {
+        source = await Deno.readTextFile(path);
+      } catch (error) {
+        if (error instanceof Deno.errors.NotFound) continue;
+        throw error;
+      }
+      for (const line of source.split("\n")) {
+        if (!line) continue;
+        const value = JSON.parse(line);
+        if (value.id === id) records.push(value);
+      }
+    }
+    if (!records.length) throw new Error("incident is not retained");
+    return JSON.stringify(records, null, 2);
   }
 }

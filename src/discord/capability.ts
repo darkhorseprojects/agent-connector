@@ -1,16 +1,7 @@
 import { Schema } from "effect";
+import type { REST } from "discord.js";
 import type { Authority, Store } from "../store.ts";
 
-type RestOptions = {
-  body?: unknown;
-  query?: URLSearchParams;
-  files?: { data: Uint8Array; name: string; contentType?: string }[];
-  signal: AbortSignal;
-};
-export type DiscordRest = Record<
-  "get" | "post" | "put" | "patch" | "delete",
-  (route: string, options: RestOptions) => Promise<unknown>
->;
 const Id = Schema.String.check(Schema.isPattern(/^\d{17,20}$/));
 const Text = Schema.String.check(Schema.isMinLength(1), Schema.isPattern(/^[^\0]+$/));
 const Content = Text.check(Schema.isMaxLength(2000));
@@ -36,7 +27,7 @@ const Request = Schema.Union([
 const decode = Schema.decodeUnknownSync(Request, { onExcessProperty: "error" });
 
 export async function discord(
-  rest: DiscordRest,
+  rest: REST,
   authority: Authority,
   value: unknown,
   store: Store,
@@ -44,7 +35,7 @@ export async function discord(
 ): Promise<unknown> {
   const request = decode(value);
   const context = authority.context;
-  const channel = `/channels/${context.channelId}`;
+  const channel = `/channels/${context.channelId}` as const;
   const owned = new Set(
     authority.request ? store.facts<{ message: string }>(authority.request, "owned").map((item) => item.message) : [],
   );
@@ -122,7 +113,7 @@ export async function discord(
       const target = request.message === context.messageId ? context.messageChannelId! : context.channelId;
       const route = `/channels/${target}/messages/${request.message}/reactions/${
         encodeURIComponent(request.emoji)
-      }/@me`;
+      }/@me` as const;
       if (request.type === "addReaction") await rest.put(route, { signal });
       else await rest.delete(route, { signal });
       return true;

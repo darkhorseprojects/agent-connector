@@ -46,7 +46,6 @@ const AgentSource = Schema.Struct({
 const Root = Schema.Struct({
   version: Schema.Literal(1),
   concurrency: Schema.optional(Positive),
-  profiling: Schema.optional(Schema.Boolean),
   limits: Schema.Struct({
     pending_requests: Schema.optional(Positive),
     lifetime_ms: Schema.optional(Positive),
@@ -63,14 +62,18 @@ const Root = Schema.Struct({
   }),
 });
 const ParameterSource = Schema.Struct({
-  name: Text,
-  path: Text,
+  name: Text.check(Schema.isPattern(/^(?!prompt$|image$)[a-z0-9_-]{1,32}$/)),
+  path: Text.check(
+    Schema.isPattern(/^(config|input)(\.(?!(__proto__|prototype|constructor)(\.|$))[A-Za-z_][A-Za-z0-9_-]*)+$/),
+  ),
   type: Schema.Literals(["string", "integer", "number", "boolean"]),
-  description: Text,
-  minimum: Schema.optional(Schema.Number),
-  maximum: Schema.optional(Schema.Number),
+  description: Text.check(Schema.isMaxLength(100)),
+  minimum: Schema.optional(Schema.Number.check(Schema.isFinite())),
+  maximum: Schema.optional(Schema.Number.check(Schema.isFinite())),
   autocomplete: Schema.optional(Text),
-  choices: Schema.optional(Schema.Array(Text)),
+  choices: Schema.optional(
+    Schema.Array(Text.check(Schema.isMaxLength(100))).check(Schema.isBetweenLength(1, 25), Schema.isUnique()),
+  ),
 });
 const DescriptionSource = Schema.Struct({
   input: Schema.Literal("json"),
@@ -139,7 +142,6 @@ export function parseConfig(source: string, directory: string, allowEmpty = fals
   return {
     directory,
     concurrency: root.concurrency ?? 4,
-    profiling: root.profiling ?? false,
     limits: {
       pendingRequests: root.limits.pending_requests ?? 32,
       lifetimeMs: root.limits.lifetime_ms ?? 600000,
@@ -182,43 +184,22 @@ export function configureParameters(agent: Agent, source: unknown): void {
       agent[target] = name;
     }
   }
-  const names = new Set<string>();
-  const paths = new Set<string>();
+  const names = new Set(description.parameters.map((field) => field.name));
+  const paths = new Set(description.parameters.map((field) => field.path));
+  if (names.size !== description.parameters.length || paths.size !== description.parameters.length) {
+    throw new TypeError("duplicate parameter name or path");
+  }
   for (const field of description.parameters) {
+    const bounds = [field.minimum, field.maximum].filter((value) => value !== undefined);
     if (
-      !/^[a-z0-9_-]{1,32}$/.test(field.name) || field.name === "prompt" || field.name === "image" ||
-      names.has(field.name)
-    ) {
-      throw new TypeError(`invalid or duplicate parameter: ${field.name}`);
-    }
-    names.add(field.name);
-    if (
-      !/^(config|input)\.[A-Za-z_][A-Za-z0-9_-]*(\.[A-Za-z_][A-Za-z0-9_-]*)*$/.test(field.path) ||
-      field.path.split(".").some((key) => ["__proto__", "prototype", "constructor"].includes(key)) ||
-      paths.has(field.path)
-    ) throw new TypeError(`invalid or duplicate parameter path: ${field.path}`);
-    paths.add(field.path);
-    if (field.description.length > 100 || field.autocomplete && field.type !== "string") {
-      throw new TypeError(`invalid Discord parameter: ${field.name}`);
-    }
-    if (
-      field.choices && (
-        field.type !== "string" || field.autocomplete ||
-        !field.choices.length || field.choices.length > 25 ||
-        new Set(field.choices).size !== field.choices.length ||
-        field.choices.some((value) => value.length > 100)
-      )
-    ) throw new TypeError(`invalid parameter choices: ${field.name}`);
-    if (
-      (field.minimum !== undefined || field.maximum !== undefined) &&
-        field.type !== "integer" && field.type !== "number" ||
-      field.type === "integer" &&
-        (field.minimum !== undefined && !Number.isSafeInteger(field.minimum) ||
-          field.maximum !== undefined && !Number.isSafeInteger(field.maximum)) ||
-      field.minimum !== undefined && !Number.isFinite(field.minimum) ||
-      field.maximum !== undefined && !Number.isFinite(field.maximum) ||
+      field.autocomplete && field.type !== "string" ||
+      field.choices && (field.type !== "string" || field.autocomplete) ||
+      bounds.length && !["integer", "number"].includes(field.type) ||
+      field.type === "integer" && bounds.some((value) => !Number.isSafeInteger(value)) ||
       field.minimum !== undefined && field.maximum !== undefined && field.minimum > field.maximum
-    ) throw new TypeError(`invalid parameter bounds: ${field.name}`);
+    ) {
+      throw new TypeError(`invalid parameter constraints: ${field.name}`);
+    }
   }
   for (const path of agent.options) if (!paths.has(path)) throw new TypeError(`unknown configured option: ${path}`);
   agent.parameters = [...agent.options].map((path) => description.parameters.find((field) => field.path === path)!);
@@ -246,19 +227,17 @@ export function optionValues(agent: Agent, values: Readonly<Record<string, unkno
   for (const [name, value] of Object.entries(values)) {
     const field = agent.parameters.find((field) => field.name === name);
     if (!field) throw new TypeError(`option '${name}' is not enabled`);
-    if (
-      field.type === "integer"
-        ? !Number.isSafeInteger(value)
-        : field.type === "number"
-        ? typeof value !== "number" || !Number.isFinite(value)
-        : field.type === "boolean"
-        ? typeof value !== "boolean"
-        : typeof value !== "string"
-    ) throw new TypeError(`option '${name}' has the wrong type`);
-    if (
-      typeof value === "number" &&
-      (field.minimum !== undefined && value < field.minimum || field.maximum !== undefined && value > field.maximum)
-    ) throw new TypeError(`option '${name}' is outside its configured limits`);
+    const number = Schema.Number.check(
+      Schema.isFinite(),
+      ...(field.type === "integer"
+        ? [Schema.isInt(), Schema.isBetween({ minimum: Number.MIN_SAFE_INTEGER, maximum: Number.MAX_SAFE_INTEGER })]
+        : []),
+      ...(field.minimum === undefined ? [] : [Schema.isGreaterThanOrEqualTo(field.minimum)]),
+      ...(field.maximum === undefined ? [] : [Schema.isLessThanOrEqualTo(field.maximum)]),
+    );
+    Schema.decodeUnknownSync(
+      field.type === "boolean" ? Schema.Boolean : field.type === "string" ? Schema.String : number,
+    )(value);
     if (field.choices && !field.choices.includes(value as string)) {
       throw new TypeError(`option '${name}' is outside its configured choices`);
     }

@@ -1,7 +1,7 @@
 import { join } from "@std/path";
 import { REST } from "discord.js";
 import { parseConfig } from "./config.ts";
-import { discord, type DiscordRest } from "./discord/capability.ts";
+import { discord } from "./discord/capability.ts";
 import { loadCredential } from "./discord/credentials.ts";
 import { loadOpenRouterKey } from "./model/auth.ts";
 import { model } from "./model/capability.ts";
@@ -14,8 +14,10 @@ export async function capability(directory: string, kind: string): Promise<void>
   const encoder = new TextEncoder();
   const controller = new AbortController();
   let watcher: ReturnType<typeof setInterval> | undefined;
+  let response: Uint8Array;
+  let maximumBytes = config.limits.rpcBytes;
   try {
-    const bytes = new Uint8Array(config.limits.rpcBytes);
+    const bytes = new Uint8Array(maximumBytes);
     let used = 0;
     while (used < bytes.length) {
       const count = await Deno.stdin.read(bytes.subarray(used));
@@ -44,7 +46,7 @@ export async function capability(directory: string, kind: string): Promise<void>
     const credential = await loadCredential(directory);
     if (credential.application !== context.application) throw new Error("capability application changed");
     authority.models = authority.models.filter((name) => policy.modelAccess.has(name));
-    authority.maximumBytes = Math.min(authority.maximumBytes, config.limits.rpcBytes);
+    maximumBytes = authority.maximumBytes = Math.min(authority.maximumBytes, maximumBytes);
     const signal = AbortSignal.any([
       controller.signal,
       AbortSignal.timeout(Math.max(1, authority.expires - Date.now())),
@@ -56,54 +58,30 @@ export async function capability(directory: string, kind: string): Promise<void>
         controller.abort();
       }
     }, 250);
-    const write = async (value: unknown) => {
-      const data = encoder.encode(JSON.stringify(value) + "\n");
-      if (data.length > authority.maximumBytes) throw new Error("capability output exceeds byte limit");
-      let offset = 0;
-      while (offset < data.length) offset += await Deno.stdout.write(data.subarray(offset));
-    };
     let value: unknown;
     if (kind === "discord" && policy.discord) {
       value = await discord(
-        new REST({ version: "10" }).setToken(credential.token) as unknown as DiscordRest,
+        new REST({ version: "10" }).setToken(credential.token),
         authority,
         request.input,
         store,
         signal,
       );
     } else if (kind === "model" && authority.models.length) {
-      value = await model(
-        await loadOpenRouterKey(),
-        authority,
-        request.scope,
-        request.input,
-        store,
-        signal,
-        async (chunk) => {
-          store.authority(request.scope);
-          const size =
-            Math.floor((authority.maximumBytes - encoder.encode(JSON.stringify({ chunk: "" }) + "\n").length) / 4) * 3;
-          if (size < 1) throw new Error("capability frame bound is too small");
-          for (let offset = 0; offset < chunk.length; offset += size) {
-            await write({ chunk: chunk.subarray(offset, offset + size).toBase64() });
-          }
-        },
-      );
+      value = await model(await loadOpenRouterKey(), authority, request.scope, request.input, store, signal);
     } else throw new Error("capability is not permitted");
     store.authority(request.scope);
-    await write({ value });
+    response = encoder.encode(JSON.stringify({ value }) + "\n");
+    if (response.length > maximumBytes) throw new Error("capability output exceeds byte limit");
   } catch (error) {
-    const bytes = encoder.encode(
-      JSON.stringify({ error: error instanceof Error ? error.message : String(error) }) + "\n",
-    );
-    if (bytes.length <= config.limits.rpcBytes) {
-      let offset = 0;
-      while (offset < bytes.length) offset += await Deno.stdout.write(bytes.subarray(offset));
-    }
+    response = encoder.encode(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }) + "\n");
+    if (response.length > maximumBytes) throw error;
     Deno.exitCode = 1;
   } finally {
     clearInterval(watcher);
     controller.abort();
     store.close();
   }
+  let offset = 0;
+  while (offset < response.length) offset += await Deno.stdout.write(response.subarray(offset));
 }

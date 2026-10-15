@@ -1,6 +1,5 @@
 import manifest from "../deno.json" with { type: "json" };
 import { join, resolve } from "@std/path";
-import { Cause, Effect, Exit } from "effect";
 import { checkAgent, materializePackages } from "./agent.ts";
 import { emptyConfig, parseConfig } from "./config.ts";
 import { runConnector } from "./connector.ts";
@@ -18,12 +17,6 @@ import {
 
 const CONFIG = "ac.yaml";
 
-async function directory(argument: string | undefined, create: boolean): Promise<string> {
-  const path = resolve(Deno.cwd(), argument ?? ".");
-  if (create) await Deno.mkdir(path, { recursive: true });
-  return await Deno.realPath(path);
-}
-
 async function connect(path: string): Promise<void> {
   const configPath = join(path, CONFIG);
   let source: string;
@@ -38,7 +31,7 @@ async function connect(path: string): Promise<void> {
   if (Object.values(config.agents).some((agent) => agent.discord || agent.modelAccess.size)) {
     await materializePackages();
   }
-  for (const agent of Object.values(config.agents)) await Effect.runPromise(checkAgent(agent, config.limits));
+  for (const agent of Object.values(config.agents)) await checkAgent(agent, config.limits);
   const token = await readSecret("Discord bot token");
   const identity = await validateToken(token);
   await registerCommand(token, identity.application, config.agents);
@@ -66,7 +59,7 @@ async function check(path: string): Promise<void> {
     await materializePackages();
   }
   for (const [name, agent] of Object.entries(config.agents)) {
-    await Effect.runPromise(checkAgent(agent, config.limits));
+    await checkAgent(agent, config.limits);
     console.log(`${name}: ${agent.program.sourceDir}#${agent.program.entryModule}`);
   }
 }
@@ -76,18 +69,14 @@ async function run(path: string): Promise<void> {
   if (Object.values(config.agents).some((agent) => agent.discord || agent.modelAccess.size)) {
     await materializePackages();
   }
-  for (const agent of Object.values(config.agents)) await Effect.runPromise(checkAgent(agent, config.limits));
+  for (const agent of Object.values(config.agents)) await checkAgent(agent, config.limits);
   await registerCommand(config.token, config.identity.application, config.agents);
   const controller = new AbortController();
   const stop = () => controller.abort(new Error("Agent Connector interrupted"));
   const signals: Deno.Signal[] = Deno.build.os === "windows" ? ["SIGINT"] : ["SIGINT", "SIGTERM"];
   for (const signal of signals) Deno.addSignalListener(signal, stop);
   try {
-    const exit = await Effect.runPromiseExit(
-      Effect.scoped(runConnector({ token: config.token, config })),
-      { signal: controller.signal },
-    );
-    if (Exit.isFailure(exit) && !Cause.hasInterruptsOnly(exit.cause)) throw Cause.squash(exit.cause);
+    await runConnector({ token: config.token, config }, controller.signal);
   } finally {
     for (const signal of signals) Deno.removeSignalListener(signal, stop);
   }
@@ -107,13 +96,15 @@ async function main(): Promise<void> {
   if (command === "auth" && args.length === 1 && args[0] === "status") return await openRouterStatus();
   if (command === "incident" && args.length === 1) return console.log(await new OperatorLog().incident(args[0]));
   if (command === "capability" && args.length === 2) {
-    await capability(await directory(args[0], false), args[1]);
+    await capability(await Deno.realPath(resolve(args[0])), args[1]);
     Deno.exit(Deno.exitCode);
   }
   if (args.length > 1) throw new Error(`usage: agc ${command} [DIRECTORY]`);
   const execute = command === "connect" ? connect : command === "check" ? check : command === "run" ? run : undefined;
   if (!execute) throw new Error(`unknown command: ${command}`);
-  await execute(await directory(args[0], command === "connect"));
+  const path = resolve(args[0] ?? ".");
+  if (command === "connect") await Deno.mkdir(path, { recursive: true });
+  await execute(await Deno.realPath(path));
 }
 
 if (import.meta.main) {
