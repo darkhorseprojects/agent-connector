@@ -24,6 +24,7 @@ const status = await new Deno.Command(Deno.execPath(), {
   cwd: root,
   args: [
     "compile",
+    "--exclude-unused-npm",
     ...imports,
     "--frozen",
     "--allow-read",

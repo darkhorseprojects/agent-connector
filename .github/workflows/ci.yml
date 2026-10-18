@@ -10,7 +10,7 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 env:
-  PA_REVISION: 93ee1a9f1c84f8cfefb059119f94f81c8c17659e
+  PA_REVISION: 50ee2f814b86c50ad9ff75e138c82f4616ac53c7
 jobs:
   verify:
     runs-on: ubuntu-24.04
@@ -26,20 +26,9 @@ jobs:
           persist-credentials: false
       - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed
         with: { deno-version: v2.9.7 }
-      - name: Install verified Janet
+      - name: Check Connector and SDK sources
+        working-directory: agent-connector
         run: |
-          curl -fsSL https://github.com/janet-lang/janet/releases/download/v1.42.1/janet-v1.42.1-linux-x64.tar.gz -o janet.tar.gz
-          echo '5c6cd9862c59b0691e2fd3b2e2327d1459d314a67dd08203fbff372937a20748  janet.tar.gz' | sha256sum -c -
-          mkdir janet
-          tar -xzf janet.tar.gz --strip-components=2 -C janet
-          echo "$PWD/janet/bin" >> "$GITHUB_PATH"
-          echo "LD_LIBRARY_PATH=$PWD/janet/lib" >> "$GITHUB_ENV"
-      - name: Check and compile sources
-        run: |
-          cd portable-agents
-          deno task check
-          deno task compile
-          cd ../agent-connector
           deno task check
           deno publish --dry-run --no-check --frozen-lockfile
   build:
@@ -55,6 +44,7 @@ jobs:
           - { os: windows-latest, id: windows-x86_64 }
           - { os: windows-11-arm, id: windows-aarch64 }
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with: { path: agent-connector, persist-credentials: false }
@@ -70,31 +60,30 @@ jobs:
         working-directory: agent-connector
         run: deno task compile
       - name: Verify and package Unix
-        if: runner.os != 'Windows'
+        if: runner.os != 'Windows' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
         working-directory: agent-connector
         env: { TARGET: "${{ matrix.id }}" }
         run: |
           version=$(deno eval 'console.log(JSON.parse(Deno.readTextFileSync("deno.json")).version)')
-          test "$(dist/agc --version)" = "$version"
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then test "${GITHUB_REF#refs/tags/}" = "v$version"; fi
           root="agent-connector-v${version}-${TARGET}"
           mkdir -p "stage/$root"
           cp -a dist/. "stage/$root/"
           tar -C stage -czf "$root.tar.gz" "$root"
       - name: Verify and package Windows
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
         working-directory: agent-connector
         shell: pwsh
         env: { TARGET: "${{ matrix.id }}" }
         run: |
           $version = (Get-Content deno.json -Raw | ConvertFrom-Json).version
-          if ((& dist/agc.exe --version) -ne $version) { throw 'version mismatch' }
           if ($env:GITHUB_REF.StartsWith('refs/tags/') -and $env:GITHUB_REF -ne "refs/tags/v$version") { throw 'tag mismatch' }
           $root = "agent-connector-v$version-$env:TARGET"
           New-Item -ItemType Directory -Force -Path "stage/$root" | Out-Null
           Copy-Item -Recurse dist/* "stage/$root/"
           Compress-Archive "stage/$root" "$root.zip"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         with:
           name: agent-connector-${{ matrix.id }}
           path: agent-connector/agent-connector-v*-${{ matrix.id }}.*

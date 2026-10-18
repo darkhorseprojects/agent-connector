@@ -1,78 +1,5 @@
 import manifest from "../deno.json" with { type: "json" };
-import { join, resolve } from "@std/path";
-import { checkAgent, materializePackages } from "./agent.ts";
-import { emptyConfig, parseConfig } from "./config.ts";
-import { runConnector } from "./connector.ts";
-import { capability } from "./capability.ts";
-import { DatabaseSync } from "node:sqlite";
-import { loginOpenRouter, logoutOpenRouter, openRouterStatus } from "./model/auth.ts";
-import {
-  botInviteUrl,
-  loadCredential,
-  readSecret,
-  registerCommand,
-  saveCredential,
-  validateToken,
-} from "./discord/credentials.ts";
-
-const CONFIG = "ac.yaml";
-
-async function connect(path: string): Promise<void> {
-  const configPath = join(path, CONFIG);
-  let source: string;
-  try {
-    source = await Deno.readTextFile(configPath);
-  } catch (error) {
-    if (!(error instanceof Deno.errors.NotFound)) throw error;
-    source = emptyConfig();
-    await Deno.writeTextFile(configPath, source, { createNew: true, mode: 0o644 });
-  }
-  const config = parseConfig(source, path, true);
-  if (Object.values(config.agents).some((agent) => agent.discord || agent.modelAccess.size)) {
-    await materializePackages();
-  }
-  for (const agent of Object.values(config.agents)) await checkAgent(agent, config.limits);
-  const token = await readSecret("Discord bot token");
-  const identity = await validateToken(token);
-  await registerCommand(token, identity.application, config.agents);
-  await saveCredential(path, { token, application: identity.application, bot: identity.bot });
-  console.log(
-    `Connected as ${identity.botName}\nInvite: ${botInviteUrl(identity.application)}\nConfig: ${configPath}`,
-  );
-}
-
-async function settings(path: string) {
-  const [source, credential] = await Promise.all([
-    Deno.readTextFile(join(path, CONFIG)),
-    loadCredential(path),
-  ]);
-  return {
-    ...parseConfig(source, path),
-    identity: { application: credential.application, bot: credential.bot },
-    token: credential.token,
-  };
-}
-
-async function check(path: string): Promise<void> {
-  const config = parseConfig(await Deno.readTextFile(join(path, CONFIG)), path);
-  if (Object.values(config.agents).some((agent) => agent.discord || agent.modelAccess.size)) {
-    await materializePackages();
-  }
-  for (const [name, agent] of Object.entries(config.agents)) {
-    await checkAgent(agent, config.limits);
-    console.log(`${name}: ${agent.program.sourceDir}#${agent.program.entryModule}`);
-  }
-}
-
-async function run(path: string): Promise<void> {
-  const config = await settings(path);
-  if (Object.values(config.agents).some((agent) => agent.discord || agent.modelAccess.size)) {
-    await materializePackages();
-  }
-  for (const agent of Object.values(config.agents)) await checkAgent(agent, config.limits);
-  await registerCommand(config.token, config.identity.application, config.agents);
-  await runConnector({ token: config.token, config }, new AbortController().signal);
-}
+import { join, resolve } from "node:path";
 
 async function main(): Promise<void> {
   const [command, ...args] = Deno.args;
@@ -83,10 +10,15 @@ async function main(): Promise<void> {
     return;
   }
   if (["--version", "-V"].includes(command)) return console.log(manifest.version);
-  if (command === "login" && args.length === 1 && args[0] === "openrouter") return await loginOpenRouter();
-  if (command === "logout" && args.length === 1 && args[0] === "openrouter") return await logoutOpenRouter();
-  if (command === "auth" && args.length === 1 && args[0] === "status") return await openRouterStatus();
+  if (["login", "logout", "auth"].includes(command)) {
+    const { loginOpenRouter, logoutOpenRouter, openRouterStatus } = await import("./model/auth.ts");
+    if (command === "login" && args.length === 1 && args[0] === "openrouter") return await loginOpenRouter();
+    if (command === "logout" && args.length === 1 && args[0] === "openrouter") return await logoutOpenRouter();
+    if (command === "auth" && args.length === 1 && args[0] === "status") return await openRouterStatus();
+    throw new Error(`invalid ${command} arguments`);
+  }
   if (command === "incident" && args.length >= 1 && args.length <= 2) {
+    const { DatabaseSync } = await import("node:sqlite");
     const db = new DatabaseSync(join(resolve(args[1] ?? "."), ".agc", "requests.db"), { readOnly: true });
     try {
       const rows = db.prepare(
@@ -100,15 +32,56 @@ async function main(): Promise<void> {
     return;
   }
   if (command === "capability" && args.length === 2) {
+    const { capability } = await import("./capability.ts");
     await capability(await Deno.realPath(resolve(args[0])), args[1]);
     Deno.exit(Deno.exitCode);
   }
-  if (args.length > 1) throw new Error(`usage: agc ${command} [DIRECTORY]`);
-  const execute = command === "connect" ? connect : command === "check" ? check : command === "run" ? run : undefined;
-  if (!execute) throw new Error(`unknown command: ${command}`);
-  const path = resolve(args[0] ?? ".");
-  if (command === "connect") await Deno.mkdir(path, { recursive: true });
-  await execute(await Deno.realPath(path));
+  if (!["connect", "check", "run"].includes(command) || args.length > 1) {
+    throw new Error(`usage: agc connect|check|run [DIRECTORY]`);
+  }
+  const directory = resolve(args[0] ?? ".");
+  if (command === "connect") await Deno.mkdir(directory, { recursive: true });
+  const path = await Deno.realPath(directory);
+  const configPath = join(path, "ac.yaml");
+  const { emptyConfig, parseConfig } = await import("./config.ts");
+  let source: string;
+  try {
+    source = await Deno.readTextFile(configPath);
+  } catch (error) {
+    if (command !== "connect" || !(error instanceof Deno.errors.NotFound)) throw error;
+    source = emptyConfig();
+    await Deno.writeTextFile(configPath, source, { createNew: true, mode: 0o600 });
+  }
+  const config = parseConfig(source, path, command === "connect");
+  const { checkAgent, materializePackages } = await import("./agent.ts");
+  if (Object.values(config.agents).some((agent) => agent.discord || agent.modelAccess.size)) {
+    await materializePackages(path);
+  }
+  for (const [name, agent] of Object.entries(config.agents)) {
+    await checkAgent(agent, config.limits);
+    if (command === "check") console.log(`${name}: ${agent.program.sourceDir}#${agent.program.entryModule}`);
+  }
+  if (command === "check") return;
+  const { botInviteUrl, loadCredential, readSecret, registerCommand, saveCredential, validateToken } = await import(
+    "./discord/credentials.ts"
+  );
+  if (command === "connect") {
+    const token = await readSecret("Discord bot token");
+    const identity = await validateToken(token);
+    await registerCommand(token, identity.application, config.agents);
+    await saveCredential(path, { token, application: identity.application, bot: identity.bot });
+    console.log(
+      `Connected as ${identity.botName}\nInvite: ${botInviteUrl(identity.application)}\nConfig: ${configPath}`,
+    );
+  } else {
+    const credential = await loadCredential(path);
+    await registerCommand(credential.token, credential.application, config.agents);
+    const { runConnector } = await import("./connector.ts");
+    await runConnector({
+      token: credential.token,
+      config: { ...config, identity: { application: credential.application, bot: credential.bot } },
+    }, new AbortController().signal);
+  }
 }
 
 if (import.meta.main) {

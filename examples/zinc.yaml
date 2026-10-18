@@ -26,7 +26,7 @@ agents:
       members: ["000000000000000000"]
       config:
         inference: false
-        commit: true
+        save: true
     config:
       source: "discord:${application}:${policy}:member:${member}:channel:${channel}"
       store: "${directory}/private/history.db"
@@ -35,7 +35,7 @@ agents:
       instructions: "${directory}/world/world.md"
       repl: true
       seconds: 120
-      commit: false
+      save: false
       run-seconds: 900
       cygnet: "${directory}/zinc/data/cygnet.db"
       stopwords: "${directory}/zinc/data/stopwords-iso.json"

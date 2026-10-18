@@ -158,7 +158,7 @@ export async function runConnector(options: { token: string; config: ConnectorCo
       }
       return;
     }
-    if (command && !["agent", "queue", "reset", "commit"].includes(action)) return;
+    if (command && !["agent", "queue", "reset", "save"].includes(action)) return;
     const request = command
       ? selected.policy && {
         policy: selected.policy,
@@ -245,18 +245,25 @@ export async function runConnector(options: { token: string; config: ConnectorCo
     } else if (opening && !closing!.test(request.input.slice(opening[0].length))) {
       throw new Error("Close the standalone Janet block before sending it.");
     }
-    if (command && action === "commit") {
-      kind = "commit";
-      const paths = source.options.getString("paths", true).split(/\r?\n/);
-      code = `(commit [${paths.map((path) => JSON.stringify(path)).join(" ")}] ${
-        JSON.stringify(source.options.getString("message", true))
-      })`;
+    if (command && action === "save") {
+      kind = "save";
+      const call = source.options.getInteger("call");
+      const branch = source.options.getString("branch");
+      const merge = source.options.getString("merge");
+      const push = source.options.getBoolean("push");
+      const settings = [
+        ...(call === null ? [] : [`:call ${call}`]),
+        ...(branch === null ? [] : [`:branch ${JSON.stringify(branch)}`]),
+        ...(merge === null ? [] : [`:merge ${JSON.stringify(merge)}`]),
+        ...(push === null ? [] : [`:push ${push}`]),
+      ];
+      code = `(save ${JSON.stringify(source.options.getString("message", true))} {${settings.join(" ")}})`;
     }
     if (kind !== "text") {
       if (!policy.user?.members.includes(member)) throw new Error("Direct execution is not granted to you here.");
       if (attachments.length) throw new Error("Direct execution does not accept images.");
-      if (kind === "commit" && policy.user.config.commit !== true) {
-        throw new Error("Commit is not granted to you here.");
+      if (kind === "save" && policy.user.config.save !== true) {
+        throw new Error("Save is not granted to you here.");
       }
     }
     const prompt = request.input || "Describe the attached image.";
@@ -280,6 +287,7 @@ export async function runConnector(options: { token: string; config: ConnectorCo
         grantExpiresAt: Date.now() + config.limits.grantLifetimeMs,
         context,
         input,
+        persistent: overrides.input.persist !== false,
         overrides: overrides.config,
         source: {
           command,
@@ -465,9 +473,6 @@ async function execute(
     if (policy.deployment !== admission.deployment) {
       throw new Error("Saved deployment changed; inspect the original request.");
     }
-    if (admission.source.kind !== "text" && !policy.user?.members.includes(admission.context.member)) {
-      throw new Error("Saved user authority revoked");
-    }
     const decoder = new TextDecoder("utf-8", { fatal: true });
     if (abort) {
       if (store.last(admission.id, "started")) {
@@ -494,8 +499,38 @@ async function execute(
       } else store.event(admission.id, "cancelled");
       return;
     }
-    if (store.last(admission.id, "started") && input.persist === false) {
-      throw new Error("AMBIGUOUS: interrupted nonpersistent execution cannot be replayed.");
+    if (!admission.persistent && store.last(admission.id, "started")) {
+      const output = await Effect.runPromise(
+        Stream.runFold(
+          runAgent({
+            agent: policy,
+            context,
+            input: JSON.stringify({ request: admission.id }),
+            override: admission.overrides,
+            entry: "pending",
+            view: admission.source.kind === "text" ? "agent" : "user",
+          }),
+          () => "",
+          (text, event) => event.type === "result" ? decoder.decode(event.output) : text,
+        ),
+        { signal },
+      );
+      const rows: unknown = JSON.parse(output);
+      if (!Array.isArray(rows)) throw new Error("Invalid temporary status receipt");
+      const row = rows.find((item) => item?.request === admission.id);
+      if (!row) throw new Error("Temporary acceptance is uncertain; inspect before replacement");
+      if (row.state === "cancelled") store.event(admission.id, "cancelled", { run: row.run });
+      else if (["done", "failed"].includes(row.state)) {
+        store.event(admission.id, "failure", { code: "TemporaryOutcomeUnavailable", stage: "request.status" });
+      } else {store.event(admission.id, "detached", {
+          code: "TemporaryDetached",
+          stage: "request.status",
+          retryAt: Date.now() + 30000,
+        });}
+      return;
+    }
+    if (admission.source.kind !== "text" && !policy.user?.members.includes(admission.context.member)) {
+      throw new Error("Saved user authority revoked");
     }
     if (admission.source.createThread && !store.last(admission.id, "thread_ready")) {
       let channel = admission.context.channel;
@@ -528,7 +563,7 @@ async function execute(
       const session = JSON.stringify([context.application, context.policy, context.member, context.channel]);
       if (!sessions.has(session)) sessions.set(session, { ...admission.source.preferences });
     }
-    if (!store.last(admission.id, "started")) {
+    if (admission.persistent && !store.last(admission.id, "started")) {
       const origin = await client.channels.fetch(admission.context.channel);
       if (!origin?.isTextBased() || !("messages" in origin)) throw new Error("History source is unavailable");
       const lane = JSON.stringify([context.policy, context.member, context.channel]);
@@ -599,25 +634,18 @@ async function execute(
       if (!signal.aborted) void destination.sendTyping().catch(() => {});
     }, 8000);
     void destination.sendTyping().catch(() => {});
-    const counts = new Map<string, number>();
     const target: RenderTarget = {
-      send: async (message, event) => {
+      send: async (message, key, persistent) => {
         signal.throwIfAborted();
         if (store.last(admission.id, "abort_requested")) throw new Error("Observation interrupted before delivery");
-        const anchor = event === undefined ? "plain" : String(event);
-        const count = (counts.get(anchor) ?? 0) + 1;
-        counts.set(anchor, count);
-        const key = `${anchor}:${count}`;
-        const receipt = store.facts<{ key: string; message: string }>(admission.id, "delivery_ack").find((item) =>
-          item.key === key
-        );
+        const receipt = store.last<{ message: string }>(admission.id, "delivery_ack", key);
         if (receipt) return receipt;
         if (
-          store.facts<{ key: string }>(admission.id, "delivery_attempt").some((item) => item.key === key)
+          store.last(admission.id, "delivery_attempt", key)
         ) throw new Error(`AMBIGUOUS delivery ${key}; refusing automatic resend`);
         store.event(admission.id, "delivery_attempt", {
           key,
-          event,
+          persistent,
           content: message.content,
           channel: context.channel,
         });
@@ -688,8 +716,7 @@ async function execute(
     store.event(
       admission.id,
       abort ||
-        timeout && policy && store.last(admission.id, "started") && input.persist !== false &&
-          Date.now() < admission.grantExpiresAt
+        timeout && policy && store.last(admission.id, "started") && Date.now() < admission.grantExpiresAt
         ? "detached"
         : "failure",
       {

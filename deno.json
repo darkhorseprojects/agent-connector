@@ -16,6 +16,19 @@
     "discord.js": "npm:discord.js@14.27.0",
     "effect": "npm:effect@4.0.3"
   },
+  "publish": {
+    "include": [
+      "src",
+      "packages",
+      "packaging",
+      "examples",
+      "tools/compile.ts",
+      "README.md",
+      "LICENSE",
+      "THIRD_PARTY_NOTICES.md",
+      "deno.json"
+    ]
+  },
   "fmt": {
     "lineWidth": 120,
     "semiColons": true

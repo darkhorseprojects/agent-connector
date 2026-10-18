@@ -47,8 +47,8 @@ published from discovery metadata.
   run afterward.
 - Both abort forms use the same durable cancellation path; performed effects are not rolled back.
 - A standalone Janet fence selects authorized human execution. Bare expressions and prose containing fences remain text.
-- `/commit` uses the user's explicit commit permission and passes a quoted call to the application's normal interface;
-  Connector does not host a Git program.
+- `/save` uses the user's explicit save permission, with optional call/branch/merge/push arguments, through the
+  application's normal interface. Connector does not host a Git program.
 
 User allowlists are independent of routing. Connector selects a human profile only for authenticated permitted callers.
 A schema field marked `profile: true` receives the normal application profile; Zinc handles human `self` requests
@@ -82,7 +82,9 @@ Known request failures are terminal queue facts. They release their lane; new re
 requested cancellation still finishes if failure races with it. History and incidents are retained. Observer deadlines
 record detachment, not automatic work replay. Durable observation reattaches by the same request key and frozen
 deployment; the application owns saved-event replay and rejects failed/uncertain/cancelled/expired execution.
-Nonpersistent execution is not automatically replayed.
+Nonpersistent input stays in RAM, not the ledger. Only control metadata and delivery receipts are retained; temporary
+content is excluded from later history intake. A restart queries status without replaying or reattaching temporary work.
+Provider/Discord logs and explicit external effects remain outside that guarantee.
 
 ## Provided libraries
 
@@ -116,7 +118,7 @@ gateway's in-memory grant registry.
 OpenRouter transports filter catalogs to granted models and bound requests by advertised capacity. They request and
 return complete JSON responses; the private executable protocol has one outcome, not chunk frames. The application uses
 the provided generic transport library, not a loopback gateway URL. Install matching Connector libraries and Zinc
-sources together.
+sources together. Embedded proxy libraries materialize only inside the deployment's `.agc/libraries` directory.
 
 ## Configuration
 
@@ -143,9 +145,10 @@ invoker-protected immutable view. Changed deployment definitions stop automatic 
 
 ## Delivery and safety
 
-Committed events render sequentially: quoted reasoning, fenced source/results, plain answers and compact coordinates.
-Terminal output does not repeat an already delivered answer. Reattachment replays committed pages while reusing durable
-delivery acknowledgments.
+Complete model rounds render as they arrive: quoted reasoning, fenced source/results, refusal/truncation/filter status,
+structured content and auxiliary outcomes. Parallel selves are included, with source/ref/revision footers. Delivery keys
+are execution-qualified; temporary content is never written into delivery intents. Terminal output does not repeat an
+already delivered answer. Reattachment replays committed pages while reusing durable delivery acknowledgments.
 
 A send intent without acknowledgment is ambiguous and is not blindly resent. Arbitrary capability mutations have no
 general exactly-once guarantee; inspect receipts before deliberate repetition. Controlled observer cleanup stops new

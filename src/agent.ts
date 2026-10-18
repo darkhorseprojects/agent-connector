@@ -1,5 +1,5 @@
 import { spawn } from "@darkhorseprojects/portable-agents";
-import { dirname, isAbsolute, join } from "@std/path";
+import { join } from "node:path";
 import { Effect, Stream } from "effect";
 import {
   type Agent,
@@ -13,25 +13,11 @@ import {
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
-function packageDirectory(): string {
-  const home = Deno.env.get("HOME") ?? Deno.env.get("USERPROFILE");
-  if (Deno.build.os === "windows") {
-    const data = Deno.env.get("LOCALAPPDATA");
-    if (!data || !isAbsolute(data)) throw new Error("LOCALAPPDATA is unavailable");
-    return join(data, "Agent Connector", "capabilities");
-  }
-  if (!home || !isAbsolute(home)) throw new Error("home directory is unavailable");
-  if (Deno.build.os === "darwin") {
-    return join(home, "Library", "Application Support", "Agent Connector", "capabilities");
-  }
-  const data = Deno.env.get("XDG_DATA_HOME");
-  return join(data && isAbsolute(data) ? data : join(home, ".local", "share"), "agent-connector", "capabilities");
-}
-
-export async function materializePackages(): Promise<void> {
+export async function materializePackages(directory: string): Promise<void> {
+  const path = join(directory, ".agc", "libraries");
+  await Deno.mkdir(path, { recursive: true, mode: 0o700 });
   for (const name of ["discord", "model", "process"]) {
-    const output = join(packageDirectory(), `${name}.janet`);
-    await Deno.mkdir(dirname(output), { recursive: true });
+    const output = join(path, `${name}.janet`);
     const staged = `${output}.${crypto.randomUUID()}`;
     await Deno.writeFile(staged, await Deno.readFile(new URL(`../packages/${name}.janet`, import.meta.url)));
     await Deno.rename(staged, output);
@@ -89,14 +75,14 @@ export function runAgent(options: {
     capabilities: agent.discord && config && options.entry !== "models"
       ? {
         discord: {
-          module: join(packageDirectory(), "discord.janet"),
+          module: join(service!.directory, ".agc", "libraries", "discord.janet"),
           config: { ...config, command: [...config.command, "discord"] },
         },
       }
       : {},
     modelTransport: agent.modelAccess.size && config
       ? {
-        module: join(packageDirectory(), "model.janet"),
+        module: join(service!.directory, ".agc", "libraries", "model.janet"),
         config: { ...config, command: [...config.command, "model"] },
       }
       : undefined,
@@ -117,6 +103,6 @@ export function runAgent(options: {
       environment: agent.environment,
     },
     encoder.encode(options.input),
-    invocationConfig(agent, options.context, options.override, services, options.view),
+    encoder.encode(JSON.stringify(invocationConfig(agent, options.context, options.override, services, options.view))),
   );
 }

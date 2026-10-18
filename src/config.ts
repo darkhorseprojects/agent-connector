@@ -264,7 +264,7 @@ export function invocationConfig(
   override: Readonly<Record<string, unknown>> = {},
   services?: { capabilities: Record<string, unknown>; modelTransport?: Record<string, unknown> },
   view: "agent" | "user" = "agent",
-): Uint8Array {
+): Record<string, unknown> {
   const variables: Record<string, unknown> = {
     ...context,
     guild: context.guild ?? "",
@@ -281,11 +281,9 @@ export function invocationConfig(
     };
   }
   if (view === "user" && agent.profileField) {
-    config[agent.profileField] = JSON.parse(
-      new TextDecoder().decode(invocationConfig(agent, context, override, services)),
-    );
+    config[agent.profileField] = invocationConfig(agent, context, override, services);
   }
-  return new TextEncoder().encode(JSON.stringify(config));
+  return config;
 }
 
 function parseAgent(value: unknown, directory: string) {
