@@ -47,8 +47,9 @@ published from discovery metadata.
   run afterward.
 - Both abort forms use the same durable cancellation path; performed effects are not rolled back.
 - A standalone Janet fence selects authorized human execution. Bare expressions and prose containing fences remain text.
-- `/save` uses the user's explicit save permission, with optional call/branch/merge/push arguments, through the
-  application's normal interface. Connector does not host a Git program.
+- `/save` is published when a human profile exists and passes a quoted call with optional call/branch/merge/push
+  settings to the application's normal interface. The application enforces the save grant; Connector does not host a Git
+  program.
 
 User allowlists are independent of routing. Connector selects a human profile only for authenticated permitted callers.
 A schema field marked `profile: true` receives the normal application profile; Zinc handles human `self` requests
@@ -88,20 +89,29 @@ Provider/Discord logs and explicit external effects remain outside that guarante
 
 ## Provided libraries
 
-Declare ordinary libraries under `capabilities`, with static module paths and private templated configuration. A schema
-field marked `provided: true` receives the effective descriptors. No PA program catalog or function-name/delegation list
-is involved.
+The agent source owns interface declarations. Profiles grant access through their application's configuration; Connector
+has no separate capability catalog or `provided` schema marker. For Zinc:
+
+```yaml
+config:
+  capabilities:
+    memory/expand: {}
+    discord: "${discord.capability}"
+```
+
+`discord: true` makes the descriptor available as `${discord.capability}`; placing it in the profile grants its
+functions. Custom descriptors use absolute module paths, such as `${directory}/example.janet`, and private
+configuration.
 
 Connector's Discord library exports documented functions such as:
 
 ```janet
-(import @discord)
 (discord/context)
 (discord/create-message "hello")
 ```
 
-Zinc discovers those bindings/docstrings generically. It has no Connector-specific prompt renderer. Provided functions
-execute outside the world with their private configuration.
+Zinc derives direct bindings and instructions from source docstrings. No import is needed. Provided functions execute
+outside the world with private `(dyn :capability/config)` configuration, using the same invocation path as built-ins.
 
 The libraries call the compiled executable through private stdin/stdout. Connector persists scoped authority in its
 existing ledger:
@@ -126,7 +136,9 @@ Connector requires the durable JSON application contract: discovery advertises `
 `record: true`. Inputs are one frozen `{text|code, images?, request, ...input options}` envelope. Raw/non-durable
 targets and templated input remapping are no longer supported; PA itself still accepts opaque bytes.
 
-A deployment may supply an explicit environment, such as `JANET_PATH` for a nonstandard module tree.
+A deployment may supply an explicit environment, such as `JANET_PATH` for a nonstandard module tree. `user.config`
+overrides whole top-level configuration fields. An explicit user capability map replaces the agent's map; it does not
+silently inherit grants. Omitted fields retain the agent defaults.
 
 Version 1 declares deployments in `agents` and authenticated assignments in `policies.members/channels/guilds`. Programs
 explicitly select `sourceDir`, `entryModule`, `entry`, dependencies and optional trusted Janet launcher arguments. PA

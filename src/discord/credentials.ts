@@ -136,7 +136,7 @@ export async function registerCommand(
         ],
       },
       { name: "abort", description: "Interrupt current work without submitting an inquiry" },
-      ...(exposed.some((agent) => agent.user?.config.save === true)
+      ...(exposed.some((agent) => agent.user)
         ? [{
           name: "save",
           description: "Save a world source file with your own permission",

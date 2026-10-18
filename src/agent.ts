@@ -45,10 +45,6 @@ export async function checkAgent(agent: Agent, limits: Limits): Promise<void> {
       .pipe(Effect.timeout(limits.lifetimeMs)),
   );
   configureParameters(agent, JSON.parse(decoder.decode(description)));
-  if (agent.discord && !agent.capabilityField) throw new Error("agent has no provided-library configuration field");
-  for (const capability of [...Object.values(agent.capabilities), ...Object.values(agent.user?.capabilities ?? {})]) {
-    await Deno.stat(capability.module);
-  }
 }
 
 export type Service = { directory: string; scope: string; maximumBytes: number; timeoutMs: number };
@@ -72,14 +68,12 @@ export function runAgent(options: {
     }
     : undefined;
   const services = {
-    capabilities: agent.discord && config && options.entry !== "models"
+    discord: agent.discord && config && options.entry !== "models"
       ? {
-        discord: {
-          module: join(service!.directory, ".agc", "libraries", "discord.janet"),
-          config: { ...config, command: [...config.command, "discord"] },
-        },
+        module: join(service!.directory, ".agc", "libraries", "discord.janet"),
+        config: { ...config, command: [...config.command, "discord"] },
       }
-      : {},
+      : undefined,
     modelTransport: agent.modelAccess.size && config
       ? {
         module: join(service!.directory, ".agc", "libraries", "model.janet"),

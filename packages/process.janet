@@ -1,7 +1,8 @@
 (import portable-agents/src/protocol :as wire)
 (import spork/json :as json)
 
-(defn spawn [value config]
+(defn spawn [value]
+  (def config (dyn :capability/config))
   (def child (os/spawn (config :command) :pd {:in :pipe :out :pipe :err stderr}))
   (def exited (ev/chan))
   (ev/go (fn [] (os/proc-wait child)) nil exited)

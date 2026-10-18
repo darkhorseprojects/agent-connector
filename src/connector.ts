@@ -262,9 +262,6 @@ export async function runConnector(options: { token: string; config: ConnectorCo
     if (kind !== "text") {
       if (!policy.user?.members.includes(member)) throw new Error("Direct execution is not granted to you here.");
       if (attachments.length) throw new Error("Direct execution does not accept images.");
-      if (kind === "save" && policy.user.config.save !== true) {
-        throw new Error("Save is not granted to you here.");
-      }
     }
     const prompt = request.input || "Describe the attached image.";
     const id = crypto.randomUUID();

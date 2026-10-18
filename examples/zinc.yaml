@@ -21,12 +21,12 @@ agents:
     images: true
     options: [config.chat, config.rerank, config.thinking, config.rounds, input.parent, input.persist]
     models: [openrouter:YOUR_MODEL]
-    capabilities: {}
     user:
       members: ["000000000000000000"]
       config:
         inference: false
-        save: true
+        capabilities:
+          save: {}
     config:
       source: "discord:${application}:${policy}:member:${member}:channel:${channel}"
       store: "${directory}/private/history.db"
@@ -35,7 +35,9 @@ agents:
       instructions: "${directory}/world/world.md"
       repl: true
       seconds: 120
-      save: false
+      capabilities:
+        memory/expand: {}
+        discord: "${discord.capability}"
       run-seconds: 900
       cygnet: "${directory}/zinc/data/cygnet.db"
       stopwords: "${directory}/zinc/data/stopwords-iso.json"

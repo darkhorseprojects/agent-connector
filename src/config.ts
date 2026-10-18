@@ -9,7 +9,6 @@ const Positive = Schema.Number.check(
   Schema.isBetween({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
 );
 const Routes = Schema.Record(Text.check(Schema.isPattern(snowflake)), Text);
-const CapabilityName = Text.check(Schema.isPattern(/^(?!(self|pa|__proto__|prototype|constructor)$)[A-Za-z0-9_-]+$/));
 const ObjectSource = Schema.Record(Schema.String, Schema.Unknown);
 const ProgramSource = Schema.Struct({
   sourceDir: Text,
@@ -17,10 +16,6 @@ const ProgramSource = Schema.Struct({
   entry: Text,
   dependencies: Schema.optional(Schema.Record(Schema.String, Text)),
   command: Schema.optional(Schema.Array(Text)),
-});
-const CapabilitySource = Schema.Struct({
-  module: Text,
-  config: Schema.optional(ObjectSource),
 });
 const AgentSource = Schema.Struct({
   directory: Schema.optional(Text),
@@ -33,7 +28,6 @@ const AgentSource = Schema.Struct({
   }),
   discord: Schema.optional(Schema.Boolean),
   images: Schema.optional(Schema.Boolean),
-  capabilities: Schema.optional(Schema.Record(CapabilityName, CapabilitySource)),
   options: Schema.optional(Schema.Array(Text).check(Schema.isUnique())),
   models: Schema.optional(
     Schema.Array(Text.check(Schema.isPattern(/^openrouter:[A-Za-z0-9][A-Za-z0-9._~:/-]{0,199}$/))).check(
@@ -44,7 +38,6 @@ const AgentSource = Schema.Struct({
   user: Schema.optional(Schema.Struct({
     members: Schema.Array(Text.check(Schema.isPattern(snowflake))).check(Schema.isMinLength(1), Schema.isUnique()),
     config: ObjectSource,
-    capabilities: Schema.optional(Schema.Record(CapabilityName, CapabilitySource)),
   })),
 });
 const Root = Schema.Struct({
@@ -112,12 +105,6 @@ export function parseConfig(source: string, directory: string, allowEmpty = fals
     agents[name] = parseAgent(value, directory);
   }
   if (!allowEmpty && !Object.keys(agents).length) throw new TypeError("at least one agent must be defined");
-  for (const agent of Object.values(agents)) {
-    if (
-      agent.discord &&
-      (Object.hasOwn(agent.capabilities, "discord") || Object.hasOwn(agent.user?.capabilities ?? {}, "discord"))
-    ) throw new TypeError("discord is supplied by Connector");
-  }
   const policies: Record<"members" | "channels" | "guilds", Record<string, string>> = {
     members: {},
     channels: {},
@@ -164,19 +151,17 @@ export function configureParameters(agent: Agent, source: unknown): void {
   if (agent.user && Object.hasOwn(description.schema.config, "inference") && agent.user.config.inference !== false) {
     throw new TypeError("the user view must disable inference; self delegates through the agent view");
   }
-  for (const [flag, target] of [["provided", "capabilityField"], ["profile", "profileField"]] as const) {
-    const fields = Object.entries(description.schema.config).filter(([, field]) =>
-      field && typeof field === "object" && (field as Record<string, unknown>)[flag] === true
-    );
-    if (fields.length > 1) throw new TypeError(`multiple ${flag} configuration fields`);
-    for (const [name, field] of fields) {
-      if (
-        ["__proto__", "prototype", "constructor"].includes(name) || (field as { type: unknown }).type !== "dictionary"
-      ) {
-        throw new TypeError(`invalid ${flag} configuration field`);
-      }
-      agent[target] = name;
+  const profiles = Object.entries(description.schema.config).filter(([, field]) =>
+    field && typeof field === "object" && (field as Record<string, unknown>).profile === true
+  );
+  if (profiles.length > 1) throw new TypeError("multiple profile configuration fields");
+  for (const [name, field] of profiles) {
+    if (
+      ["__proto__", "prototype", "constructor"].includes(name) || (field as { type: unknown }).type !== "dictionary"
+    ) {
+      throw new TypeError("invalid profile configuration field");
     }
+    agent.profileField = name;
   }
   const names = new Set(description.parameters.map((field) => field.name));
   const paths = new Set(description.parameters.map((field) => field.path));
@@ -262,24 +247,19 @@ export function invocationConfig(
   agent: Agent,
   context: InvocationContext,
   override: Readonly<Record<string, unknown>> = {},
-  services?: { capabilities: Record<string, unknown>; modelTransport?: Record<string, unknown> },
+  services?: { discord?: Record<string, unknown>; modelTransport?: Record<string, unknown> },
   view: "agent" | "user" = "agent",
 ): Record<string, unknown> {
   const variables: Record<string, unknown> = {
     ...context,
     guild: context.guild ?? "",
     directory: agent.directory,
+    "discord.capability": services?.discord,
     "openrouter.identity": `${context.application}:${context.policy}`,
     "openrouter.transport": services?.modelTransport,
   };
   const selected = view === "user" ? agent.user! : agent;
   const config = merge(expandTemplate(selected.config, variables), override) as Record<string, unknown>;
-  if (agent.capabilityField) {
-    config[agent.capabilityField] = {
-      ...expandTemplate(selected.capabilities, variables) as Record<string, unknown>,
-      ...services?.capabilities,
-    };
-  }
   if (view === "user" && agent.profileField) {
     config[agent.profileField] = invocationConfig(agent, context, override, services);
   }
@@ -290,18 +270,6 @@ function parseAgent(value: unknown, directory: string) {
   const input = decodeAgent(value);
   const root = input.directory === undefined ? directory : resolve(directory, input.directory);
   const program = parseProgram(input.program, root);
-  const capabilities: Record<string, { module: string; config: Record<string, unknown> }> = Object.create(null);
-  const userCapabilities: typeof capabilities = Object.create(null);
-  for (
-    const [catalog, source] of [[capabilities, input.capabilities ?? {}], [userCapabilities, {
-      ...input.capabilities,
-      ...input.user?.capabilities,
-    }]] as const
-  ) {
-    for (const [namespace, capability] of Object.entries(source)) {
-      catalog[namespace] = { module: resolve(root, capability.module), config: capability.config ?? {} };
-    }
-  }
   const modelAccess = new Set(input.models ?? []);
   const options = new Set(input.options ?? []);
   const agent = {
@@ -312,18 +280,15 @@ function parseAgent(value: unknown, directory: string) {
     discord: input.discord ?? false,
     images: input.images ?? false,
     modelAccess,
-    capabilities,
     options,
     parameters: [] as Parameter[],
     defaults: {} as Record<string, unknown>,
-    capabilityField: undefined as string | undefined,
     profileField: undefined as string | undefined,
     config: input.config,
     user: input.user
       ? {
         members: input.user.members,
-        config: merge(input.config, input.user.config) as Record<string, unknown>,
-        capabilities: userCapabilities,
+        config: { ...input.config, ...input.user.config },
       }
       : undefined,
   };
@@ -336,7 +301,6 @@ function parseAgent(value: unknown, directory: string) {
       agent.limits,
       agent.discord,
       agent.images,
-      agent.capabilities,
       [...agent.modelAccess],
       [...agent.options],
       agent.config,
