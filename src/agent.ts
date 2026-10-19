@@ -11,14 +11,16 @@ import {
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
-type Observation = Extract<Event, { type: "log" | "traceback" }> | { type: "emit"; value: unknown };
+type Observation = Extract<Event, { type: "log" | "traceback" }> | { type: "emit" | "result"; value: unknown };
 
 export async function materializePackages(directory: string): Promise<void> {
   const path = join(directory, ".agc", "libraries");
   await Deno.mkdir(path, { recursive: true, mode: 0o700 });
   for (const name of ["discord", "model", "process"]) {
     const output = join(path, `${name}.janet`);
-    const source = await Deno.readFile(new URL(`../packages/${name}.janet`, import.meta.url));
+    const source = await Deno.readFile(
+      new URL(`${Deno.build.standalone ? "./" : "../"}packages/${name}.janet`, import.meta.url),
+    );
     try {
       const current = await Deno.readFile(output);
       if (source.length === current.length && source.every((byte, index) => byte === current[index])) continue;
@@ -63,14 +65,18 @@ export async function runAgent(options: {
     timeoutMs: service.timeoutMs,
     command: [Deno.execPath(), "capability", service.directory],
   };
-  const services = {
-    discord: agent.discord && config && options.entry !== "models"
+  const variables = {
+    ...context,
+    guild: context?.guild ?? "",
+    directory: agent.directory,
+    "openrouter.identity": `${context?.application}:${context?.policy}`,
+    "discord.capability": agent.discord && config && options.entry !== "models"
       ? {
         module: join(service!.directory, ".agc", "libraries", "discord.janet"),
         config: { ...config, command: [...config.command, "discord"] },
       }
       : undefined,
-    modelTransport: agent.models.length && config
+    "openrouter.transport": agent.models.length && config
       ? {
         module: join(service!.directory, ".agc", "libraries", "model.janet"),
         config: { ...config, command: [...config.command, "model"] },
@@ -85,11 +91,9 @@ export async function runAgent(options: {
         program: {
           ...agent.program,
           entry: options.entry ?? agent.program.entry,
-          command: discovery ? agent.program.command : expandTemplate(agent.program.command, {
-            ...context!,
-            guild: context!.guild ?? "",
-            directory: agent.directory,
-          }) as string[] | undefined,
+          command: discovery
+            ? agent.program.command
+            : expandTemplate(agent.program.command, variables) as string[] | undefined,
         },
         limits: agent.limits,
         cwd: agent.directory,
@@ -102,13 +106,14 @@ export async function runAgent(options: {
           ? Object.fromEntries(
             Object.entries(agent.config).filter(([, value]) => !JSON.stringify(value).includes("${")),
           )
-          : invocationConfig(agent, context!, options.override ?? {}, services, options.view),
+          : invocationConfig(agent, variables, options.override, options.view),
       )),
     )
   ) {
-    if (event.type === "result") result = JSON.parse(decoder.decode(event.output));
-    else if (event.type === "emit") {
-      await options.observe?.({ type: "emit", value: JSON.parse(decoder.decode(event.output)) });
+    if (event.type === "emit" || event.type === "result") {
+      const value = JSON.parse(decoder.decode(event.output));
+      if (event.type === "result") result = value;
+      await options.observe?.({ type: event.type, value });
     } else await options.observe?.(event);
   }
   return result;

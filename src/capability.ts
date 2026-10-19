@@ -7,7 +7,7 @@ import { Store } from "./store.ts";
 
 export async function capability(directory: string, kind: string): Promise<void> {
   const config = parseConfig(await Deno.readTextFile(join(directory, "ac.yaml")), directory);
-  const store = new Store(directory);
+  const store = new Store(config);
   const encoder = new TextEncoder();
   const controller = new AbortController();
   let watcher: ReturnType<typeof setInterval> | undefined;
@@ -27,7 +27,10 @@ export async function capability(directory: string, kind: string): Promise<void>
     const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, used));
     if (!text.endsWith("\n") || text.indexOf("\n") !== text.length - 1) throw new Error("invalid capability input");
     const request = JSON.parse(text);
-    if (!request || typeof request.scope !== "string" || Object.keys(request).sort().join() !== "input,scope") {
+    if (
+      !request || typeof request.scope !== "string" || typeof request.input !== "string" ||
+      Object.keys(request).sort().join() !== "input,scope"
+    ) {
       throw new Error("invalid capability input");
     }
     const authority = store.authority(request.scope);
@@ -35,8 +38,7 @@ export async function capability(directory: string, kind: string): Promise<void>
     const policy = config.agents[context.policy];
     if (
       !policy || policy.deployment !== authority.deployment ||
-      selectPolicy(config, context.member, context.channel, context.parent, context.guild).policy !==
-        context.policy
+      selectPolicy(config, context).policy !== context.policy
     ) {
       throw new Error("capability authority changed");
     }
@@ -55,22 +57,23 @@ export async function capability(directory: string, kind: string): Promise<void>
         controller.abort();
       }
     }, 250);
+    const input: unknown = JSON.parse(request.input);
     let value: unknown;
     if (kind === "discord" && policy.discord) {
       const [{ REST }, { discord }] = await Promise.all([import("@discordjs/rest"), import("./discord/capability.ts")]);
       value = await discord(
         new REST({ version: "10" }).setToken(credential.token),
         authority,
-        request.input,
+        input,
         store,
         signal,
       );
     } else if (kind === "model" && authority.models.length) {
       const { model } = await import("./model/capability.ts");
-      value = await model(await loadOpenRouterKey(), authority, request.scope, request.input, store, signal);
+      value = await model(await loadOpenRouterKey(), authority, request.scope, input, store, signal);
     } else throw new Error("capability is not permitted");
     store.authority(request.scope);
-    response = encoder.encode(JSON.stringify({ value }) + "\n");
+    response = encoder.encode(JSON.stringify({ value: JSON.stringify(value) }) + "\n");
     if (response.length > maximumBytes) throw new Error("capability output exceeds byte limit");
   } catch (error) {
     response = encoder.encode(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }) + "\n");

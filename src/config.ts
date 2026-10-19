@@ -78,7 +78,7 @@ const DescriptionSource = Schema.Struct({
   output: Schema.Literal("json"),
   durable: Schema.Literal(true),
   record: Schema.Literal(true),
-  contract: Schema.Literal("inquiry-v1"),
+  contract: Schema.Literal("inquiry-v2"),
   profile: Schema.optional(Schema.Struct({
     field: Text.check(Schema.isPattern(/^(?!__proto__$|prototype$|constructor$)[A-Za-z_][A-Za-z0-9_-]*$/)),
     inference: Schema.optional(
@@ -90,11 +90,8 @@ const DescriptionSource = Schema.Struct({
 const decodeRoot = Schema.decodeUnknownSync(Root, { onExcessProperty: "error" });
 const decodeAgent = Schema.decodeUnknownSync(AgentSource, { onExcessProperty: "error" });
 const decodeDescription = Schema.decodeUnknownSync(DescriptionSource, { onExcessProperty: "error" });
-export type Parameter = Omit<Schema.Schema.Type<typeof ParameterSource>, "path"> & {
-  path: ["config" | "input", ...string[]];
-};
 export type Deployment = ReturnType<typeof parseAgent>;
-export type Agent = Deployment & { parameters: Record<string, Parameter>; profileField?: string };
+export type Agent = ReturnType<typeof configureParameters>;
 export type Limits = ReturnType<typeof parseConfig>["limits"];
 export type ConnectorConfig = Omit<ReturnType<typeof parseConfig>, "agents"> & {
   agents: Record<string, Agent>;
@@ -139,7 +136,7 @@ export function emptyConfig(): string {
   });
 }
 
-export function configureParameters(agent: Deployment, source: unknown): Agent {
+export function configureParameters(agent: Deployment, source: unknown) {
   const description = decodeDescription(source);
   const profile = description.profile;
   if (agent.user && profile?.inference && agent.user.config[profile.inference] !== false) {
@@ -168,14 +165,53 @@ export function configureParameters(agent: Deployment, source: unknown): Agent {
   }
   const parameters = Object.fromEntries(agent.options.map((selected) => {
     const field = description.parameters.find((field) => field.path === selected)!;
-    const path = field.path.split(".") as Parameter["path"];
+    const path = field.path.split(".") as ["config" | "input", ...string[]];
     let value: unknown = path[0] === "config" ? agent.config : undefined;
     for (const key of path.slice(1)) {
       value = value && typeof value === "object" ? (value as Record<string, unknown>)[key] : undefined;
     }
-    return [field.name, { ...field, path, default: value ?? field.default }];
+    return [field.name, {
+      ...field,
+      path,
+      default: value ?? field.default,
+      option: {
+        type: { string: 3, integer: 4, boolean: 5, number: 10 }[field.type],
+        name: field.name,
+        description: field.description,
+        required: false,
+        autocomplete: field.autocomplete ? true : undefined,
+        choices: field.choices?.map((value) => ({ name: value, value })),
+        min_value: field.minimum,
+        max_value: field.maximum,
+      },
+    }];
   }));
-  return { ...agent, parameters, profileField: profile?.field };
+  const values = Object.fromEntries(
+    Object.values(parameters).map((field) => {
+      const number = Schema.Number.check(
+        Schema.isFinite(),
+        ...(field.type === "integer" ? [Schema.isInt()] : []),
+        ...(field.minimum === undefined ? [] : [Schema.isGreaterThanOrEqualTo(field.minimum)]),
+        ...(field.maximum === undefined ? [] : [Schema.isLessThanOrEqualTo(field.maximum)]),
+      );
+      return [
+        field.name,
+        Schema.optionalKey(
+          field.type === "string"
+            ? field.choices ? Schema.Literals(field.choices) : Schema.String
+            : field.type === "boolean"
+            ? Schema.Boolean
+            : number,
+        ),
+      ];
+    }),
+  );
+  return {
+    ...agent,
+    parameters,
+    profileField: profile?.field,
+    decodeOptions: Schema.decodeUnknownSync(Schema.Struct(values), { onExcessProperty: "error" }),
+  };
 }
 
 export function optionValues(agent: Agent, values: Readonly<Record<string, unknown>>) {
@@ -183,18 +219,8 @@ export function optionValues(agent: Agent, values: Readonly<Record<string, unkno
     input: Object.create(null),
     config: Object.create(null),
   };
-  for (const [name, value] of Object.entries(values)) {
-    const field = agent.parameters[name];
-    if (!field) throw new TypeError(`option '${name}' is not enabled`);
-    if (
-      typeof value !== (field.type === "integer" ? "number" : field.type) ||
-      field.type === "integer" && !Number.isSafeInteger(value) ||
-      typeof value === "number" &&
-        (!Number.isFinite(value) || field.minimum !== undefined && value < field.minimum ||
-          field.maximum !== undefined && value > field.maximum) ||
-      field.choices && !field.choices.includes(value as string)
-    ) throw new TypeError(`invalid value for option '${name}'`);
-    const [target, ...path] = field.path;
+  for (const [name, value] of Object.entries(agent.decodeOptions(values))) {
+    const [target, ...path] = agent.parameters[name].path;
     let object = output[target as "input" | "config"];
     if (target === "input") {
       for (const key of path.slice(0, -1)) object = (object[key] ??= Object.create(null)) as Record<string, unknown>;
@@ -227,19 +253,10 @@ export function expandTemplate(value: unknown, variables: Readonly<Record<string
 
 export function invocationConfig(
   agent: Deployment & { profileField?: string },
-  context: InvocationContext,
+  variables: Readonly<Record<string, unknown>>,
   override: Readonly<Record<string, unknown>> = {},
-  services?: { discord?: Record<string, unknown>; modelTransport?: Record<string, unknown> },
   view: "agent" | "user" = "agent",
 ): Record<string, unknown> {
-  const variables: Record<string, unknown> = {
-    ...context,
-    guild: context.guild ?? "",
-    directory: agent.directory,
-    "discord.capability": services?.discord,
-    "openrouter.identity": `${context.application}:${context.policy}`,
-    "openrouter.transport": services?.modelTransport,
-  };
   const selected = view === "user" ? agent.user! : agent;
   const config = expandTemplate(selected.config, variables) as Record<string, unknown>;
   for (const [name, value] of Object.entries(override)) {
@@ -249,7 +266,7 @@ export function invocationConfig(
     object[path.at(-1)!] = value;
   }
   if (view === "user" && agent.profileField) {
-    config[agent.profileField] = invocationConfig(agent, context, override, services);
+    config[agent.profileField] = invocationConfig(agent, variables, override);
   }
   return config;
 }

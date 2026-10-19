@@ -1,14 +1,7 @@
 import * as Schema from "effect/Schema";
 import { keyring } from "../model/auth.ts";
-import { OAuth2Scopes, PermissionFlagsBits } from "discord-api-types/v10";
-import type { Agent, Parameter } from "../config.ts";
+import type { Agent } from "../config.ts";
 
-const PERMISSIONS = (
-  PermissionFlagsBits.ViewChannel | PermissionFlagsBits.SendMessages | PermissionFlagsBits.ReadMessageHistory |
-  PermissionFlagsBits.CreatePublicThreads | PermissionFlagsBits.SendMessagesInThreads |
-  PermissionFlagsBits.AddReactions |
-  PermissionFlagsBits.EmbedLinks | PermissionFlagsBits.AttachFiles
-).toString();
 const encoder = new TextEncoder();
 const Id = Schema.String.check(Schema.isPattern(/^\d{17,20}$/));
 const credential = Schema.decodeUnknownSync(Schema.Struct({
@@ -81,14 +74,14 @@ export async function registerCommand(
   const rest = new REST({ version: "10" }).setToken(token);
   const route = `/applications/${application}/commands` as const;
   const exposed = Object.values(agents);
-  const parameters = new Map<string, Parameter>();
+  const parameters = new Map<string, Agent["parameters"][string]["option"]>();
   for (const agent of exposed) {
     for (const field of Object.values(agent.parameters)) {
       const previous = parameters.get(field.name);
-      if (previous && JSON.stringify(previous) !== JSON.stringify(field)) {
+      if (previous && JSON.stringify(previous) !== JSON.stringify(field.option)) {
         throw new TypeError(`conflicting /agent option: ${field.name}`);
       }
-      parameters.set(field.name, field);
+      parameters.set(field.name, field.option);
     }
   }
   const options = [
@@ -96,16 +89,7 @@ export async function registerCommand(
     ...(exposed.some((agent) => agent.images)
       ? [{ type: 11, name: "image", description: "Image for the agent", required: false }]
       : []),
-    ...[...parameters.values()].map((field) => ({
-      type: { string: 3, integer: 4, boolean: 5, number: 10 }[field.type],
-      name: field.name,
-      description: field.description,
-      required: false,
-      ...(field.autocomplete ? { autocomplete: true } : {}),
-      ...(field.choices ? { choices: field.choices.map((value) => ({ name: value, value })) } : {}),
-      ...(field.minimum === undefined ? {} : { min_value: field.minimum }),
-      ...(field.maximum === undefined ? {} : { max_value: field.maximum }),
-    })),
+    ...parameters.values(),
   ];
   if (options.length > 25) throw new TypeError("Discord permits at most 25 /agent options");
   await rest.put(route, {
@@ -144,10 +128,12 @@ export async function registerCommand(
   });
 }
 
-export function botInviteUrl(application: string): string {
+export async function botInviteUrl(application: string): Promise<string> {
+  const { OAuth2Scopes, PermissionFlagsBits: p } = await import("discord-api-types/v10");
   const query = new URLSearchParams({
     client_id: application,
-    permissions: PERMISSIONS,
+    permissions: (p.ViewChannel | p.SendMessages | p.ReadMessageHistory | p.CreatePublicThreads |
+      p.SendMessagesInThreads | p.AddReactions | p.EmbedLinks | p.AttachFiles).toString(),
     scope: `${OAuth2Scopes.Bot} ${OAuth2Scopes.ApplicationsCommands}`,
   });
   return `https://discord.com/oauth2/authorize?${query}`;

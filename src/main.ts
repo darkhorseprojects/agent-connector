@@ -72,7 +72,7 @@ async function main(): Promise<void> {
     await registerCommand(token, identity.application, agents);
     await saveCredential(path, { token, application: identity.application, bot: identity.bot });
     console.log(
-      `Connected as ${identity.botName}\nInvite: ${botInviteUrl(identity.application)}\nConfig: ${configPath}`,
+      `Connected as ${identity.botName}\nInvite: ${await botInviteUrl(identity.application)}\nConfig: ${configPath}`,
     );
   } else {
     const credential = await loadCredential(path);

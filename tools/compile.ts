@@ -1,13 +1,8 @@
 import { dirname, fromFileUrl, join } from "@std/path";
-import { createRequire } from "node:module";
+import manifest from "../deno.json" with { type: "json" };
 
 const root = fromFileUrl(new URL("..", import.meta.url));
 const output = join(root, "dist", Deno.build.os === "windows" ? "agc.exe" : "agc");
-const effect = dirname(createRequire(import.meta.url).resolve("effect/package.json"));
-const excluded = ["src", "ai-docs", "AGENTS.md", "CLAUDE.md"].map((path) => join(effect, path));
-for await (const entry of Deno.readDir(join(effect, "dist"))) {
-  if (entry.name.endsWith(".d.ts")) excluded.push(join(effect, "dist", entry.name));
-}
 if (Deno.args.length) throw new Error("usage: deno task compile");
 
 await Deno.remove(join(root, "dist"), { recursive: true }).catch((error) => {
@@ -18,9 +13,9 @@ const status = await new Deno.Command(Deno.execPath(), {
   cwd: root,
   args: [
     "compile",
+    "--bundle",
     "--no-check",
     "--exclude-unused-npm",
-    ...excluded.flatMap((path) => ["--exclude", path]),
     "--frozen",
     "--allow-read",
     "--allow-write",
@@ -29,6 +24,8 @@ const status = await new Deno.Command(Deno.execPath(), {
     "--allow-env",
     "--allow-ffi",
     "--allow-sys=uid,gid",
+    "--include",
+    manifest.imports["@napi-rs/keyring"],
     "--include",
     "packages",
     "--output",

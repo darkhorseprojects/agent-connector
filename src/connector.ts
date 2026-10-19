@@ -14,7 +14,7 @@ import * as Schema from "effect/Schema";
 import { runAgent } from "./agent.ts";
 import { type ConnectorConfig, optionValues } from "./config.ts";
 import { deriveThreadTitle } from "./discord/format.ts";
-import { DiscordRenderer, type RenderTarget } from "./discord/renderer.ts";
+import { DiscordRenderer } from "./discord/renderer.ts";
 import { route, selectPolicy } from "./route.ts";
 import { type Admission, Store } from "./store.ts";
 
@@ -61,30 +61,33 @@ export async function runConnector(options: { token: string; config: ConnectorCo
   const stop = new AbortController();
   const signal = AbortSignal.any([external, stop.signal]);
   const config = options.config;
-  const store = new Store(config.directory);
+  const store = new Store(config);
   const client = new Client({
     intents: GatewayIntentBits.Guilds | GatewayIntentBits.GuildMessages | GatewayIntentBits.DirectMessages |
       GatewayIntentBits.MessageContent,
     partials: [Partials.Channel],
   });
-  const active = new Map<string, { controller: AbortController; done: Promise<void> }>();
-  const models = new Map<string, { controller: AbortController; done: Promise<void> }>();
+  const observations = new Map<string, {
+    kind: "request" | "abort" | "catalog";
+    controller: AbortController;
+    done: Promise<void>;
+  }>();
   const sessions = new Map<string, Record<string, unknown>>();
   const live = new Set<number>();
 
   const drain = () => {
     if (signal.aborted) return;
     store.recover();
-    let occupied = models.size +
-      [...active].filter(([key, item]) => !key.endsWith(":abort") && !item.controller.signal.aborted).length;
+    let occupied =
+      [...observations.values()].filter((item) => item.kind !== "abort" && !item.controller.signal.aborted).length;
     for (const admission of store.open()) {
       const { abort, observationKey: key } = admission;
-      const previous = active.get(admission.id)?.controller;
+      const previous = observations.get(admission.id)?.controller;
       if (abort && previous && !previous.signal.aborted) {
         previous.abort();
         occupied--;
       }
-      if (!admission.ready || active.has(key) || !abort && occupied >= config.concurrency) continue;
+      if (!admission.ready || observations.has(key) || !abort && occupied >= config.concurrency) continue;
       const controller = new AbortController();
       const observing = AbortSignal.any([
         signal,
@@ -97,30 +100,91 @@ export async function runConnector(options: { token: string; config: ConnectorCo
       }
       const done = execute(admission, config, client, store, sessions, observing, abort)
         .catch(console.error).finally(() => {
-          active.delete(key);
+          observations.delete(key);
           drain();
         });
-      active.set(key, { controller, done });
+      observations.set(key, { kind: abort ? "abort" : "request", controller, done });
     }
   };
 
-  const receive = async (source: Message | ChatInputCommandInteraction) => {
-    const shard = source.guildId ? source.guild?.shardId : 0;
-    if (signal.aborted || shard === undefined || !live.has(shard)) return;
+  const receive = async (source: Message | ChatInputCommandInteraction | AutocompleteInteraction) => {
     const command = "commandName" in source;
     const parent = source.channel?.isThread() ? source.channel.parentId ?? undefined : undefined;
     const member = command ? source.user.id : source.author.id;
-    const selected = selectPolicy(config, member, source.channelId, parent, source.guildId ?? undefined);
+    const principal = { member, channel: source.channelId, guild: source.guildId ?? undefined };
+    const selected = selectPolicy(config, { ...principal, parent });
+    const context = {
+      ...principal,
+      application: config.identity.application,
+      policy: selected.policy!,
+      message: source.id,
+    };
+    const policy = config.agents[context.policy];
+    if (command && source.isAutocomplete()) {
+      if (signal.aborted || !policy || !["agent", "queue"].includes(source.commandName)) {
+        return await source.respond([]);
+      }
+      const key = `catalog:${member}:${context.channel}`;
+      const previous = observations.get(key);
+      previous?.controller.abort();
+      if (
+        !previous &&
+        [...observations.values()].filter((item) => item.kind !== "abort" && !item.controller.signal.aborted).length >=
+          config.concurrency
+      ) {
+        return await source.respond([]);
+      }
+      const controller = new AbortController();
+      const observing = AbortSignal.any([signal, controller.signal, AbortSignal.timeout(2000)]);
+      const done = (previous?.done ?? Promise.resolve()).then(async () => {
+        observing.throwIfAborted();
+        const focused = source.options.getFocused(true);
+        const field = policy.parameters[focused.name];
+        if (!field?.autocomplete) throw new Error("autocomplete option is not enabled");
+        const service = store.grant({ context: { ...context, parent }, deployment: policy.deployment });
+        try {
+          const catalog = Schema.decodeUnknownSync(
+            Schema.Array(Schema.Struct({ ref: Schema.String, name: Schema.String })),
+          )(
+            await runAgent({
+              agent: policy,
+              context,
+              entry: "models",
+              input: JSON.stringify({ role: field.autocomplete }),
+              service,
+              signal: observing,
+            }),
+          );
+          const query = String(focused.value).toLowerCase();
+          const matches = catalog.filter((model) => `${model.ref} ${model.name}`.toLowerCase().includes(query)).slice(
+            0,
+            25,
+          );
+          if (matches.some((model) => model.ref.length > 100)) throw new Error("model reference exceeds Discord limit");
+          observing.throwIfAborted();
+          await source.respond(matches.map((model) => ({ name: model.ref, value: model.ref })));
+        } finally {
+          store.revoke(service.scope);
+        }
+      }).catch(async (error) => {
+        if (signal.aborted || controller.signal.aborted) return;
+        console.error(`Autocomplete failed: ${error}`);
+        await source.respond([]);
+      }).finally(() => {
+        if (observations.get(key)?.controller === controller) observations.delete(key);
+        drain();
+      });
+      observations.set(key, { kind: "catalog", controller, done });
+      return await done;
+    }
+    const shard = source.guildId ? source.guild?.shardId : 0;
+    if (signal.aborted || shard === undefined || !live.has(shard)) return;
     const action = command ? source.commandName : "message";
     const subcommand = command && action === "queue" ? source.options.getSubcommand() : undefined;
     if (command && (action === "abort" || action === "queue" && subcommand !== "add")) {
       if (!selected.policy) throw new Error("This command is not configured here.");
       if (!source.deferred) await source.deferReply({ flags: MessageFlags.Ephemeral });
-      const requests = store.open().filter((item) =>
-        item.context.member === member && item.context.policy === selected.policy &&
-        (item.context.channel === source.channelId ||
-          item.facts.thread_ready?.channel === source.channelId)
-      );
+      const requests = store.open(context);
       if (subcommand === "list") {
         await source.editReply(
           requests.length
@@ -128,7 +192,7 @@ export async function runConnector(options: { token: string; config: ConnectorCo
               `${item.id} · ${
                 item.abort
                   ? "interrupting"
-                  : active.has(item.id)
+                  : observations.has(item.id)
                   ? "active"
                   : item.facts.detached
                   ? "detached"
@@ -140,9 +204,7 @@ export async function runConnector(options: { token: string; config: ConnectorCo
       } else {
         const id = action === "queue" ? source.options.getString("request", true) : undefined;
         const targets = requests.filter((item) =>
-          id
-            ? item.id === id
-            : item.source.interrupts !== undefined || !!item.facts.observing || !!item.facts.thread_attempt
+          id ? item.id === id : item.source.replace || !!item.facts.observing || !!item.facts.thread_attempt
         );
         if (id && !targets.length) throw new Error("Request is not in your queue.");
         for (const item of targets) store.event(item.id, "abort_requested", { member });
@@ -160,21 +222,12 @@ export async function runConnector(options: { token: string; config: ConnectorCo
         input: ["agent", "queue"].includes(action) ? source.options.getString("prompt")?.trim() ?? "" : "",
         createThread: false,
       }
-      : route(config, source);
+      : route(config, source, selected);
     if (!request) {
       if (command) throw new Error("This command is not configured here.");
       return;
     }
-    const policy = config.agents[request.policy];
     if (command && !source.deferred) await source.deferReply({ flags: MessageFlags.Ephemeral });
-    const context = {
-      application: config.identity.application,
-      policy: request.policy,
-      member,
-      channel: source.channelId,
-      guild: source.guildId ?? undefined,
-      message: source.id,
-    };
     const session = JSON.stringify([context.application, context.policy, member, context.channel]);
     if (command && action === "reset") {
       sessions.delete(session);
@@ -265,14 +318,13 @@ export async function runConnector(options: { token: string; config: ConnectorCo
         source: {
           command,
           kind,
-          ...(action === "queue" ? {} : { interrupts: [] }),
+          replace: action !== "queue",
           preferences,
           parent,
           createThread: request.createThread,
         },
       },
       `${command ? "interaction" : "message"}:${config.identity.application}:${source.id}`,
-      config.limits.pending_requests,
     );
     drain();
     if (command) {
@@ -290,28 +342,7 @@ export async function runConnector(options: { token: string; config: ConnectorCo
         if (interaction.deferred) await interaction.editReply(content);
         else await interaction.reply({ content, flags: MessageFlags.Ephemeral });
       }).catch(console.error);
-    } else if (interaction.isAutocomplete() && ["agent", "queue"].includes(interaction.commandName)) {
-      const key = `${interaction.user.id}:${interaction.channelId}`;
-      models.get(key)?.controller.abort();
-      if (
-        !models.has(key) &&
-        [...active].filter(([key, item]) => !key.endsWith(":abort") && !item.controller.signal.aborted).length +
-              models.size >=
-          config.concurrency
-      ) {
-        void interaction.respond([]).catch(console.error);
-        return;
-      }
-      const controller = new AbortController();
-      const done = (models.get(key)?.done ?? Promise.resolve()).then(() =>
-        autocomplete(interaction, config, store, AbortSignal.any([signal, controller.signal]))
-      )
-        .catch(console.error).finally(() => {
-          if (models.get(key)?.controller === controller) models.delete(key);
-          drain();
-        });
-      models.set(key, { controller, done });
-    }
+    } else if (interaction.isAutocomplete()) void receive(interaction).catch(console.error);
   });
   client.on(Events.ClientReady, drain);
   client.on(Events.ShardReady, (shard) => live.add(shard));
@@ -332,67 +363,8 @@ export async function runConnector(options: { token: string; config: ConnectorCo
     stop.abort();
     clearInterval(tick);
     client.removeAllListeners();
-    await Promise.allSettled([client.destroy(), ...[...active.values(), ...models.values()].map((item) => item.done)]);
+    await Promise.allSettled([client.destroy(), ...[...observations.values()].map((item) => item.done)]);
     store.close();
-  }
-}
-
-async function autocomplete(
-  interaction: AutocompleteInteraction,
-  config: ConnectorConfig,
-  store: Store,
-  signal: AbortSignal,
-) {
-  signal.throwIfAborted();
-  const parent = interaction.channel?.isThread() ? interaction.channel.parentId ?? undefined : undefined;
-  const selected = selectPolicy(
-    config,
-    interaction.user.id,
-    interaction.channelId,
-    parent,
-    interaction.guildId ?? undefined,
-  );
-  if (!selected.policy) return await interaction.respond([]);
-  const policy = config.agents[selected.policy];
-  const focused = interaction.options.getFocused(true);
-  const field = policy.parameters[focused.name];
-  if (!field?.autocomplete) throw new Error("autocomplete option is not enabled");
-  const context = {
-    application: config.identity.application,
-    policy: selected.policy,
-    member: interaction.user.id,
-    channel: interaction.channelId,
-    guild: interaction.guildId ?? undefined,
-    message: interaction.id,
-  };
-  const scope = store.grant({
-    context: { ...context, parent },
-    models: [...policy.models],
-    expires: Date.now() + 2000,
-    maximumBytes: config.limits.rpc_bytes,
-    deployment: policy.deployment,
-  });
-  try {
-    const catalog = Schema.decodeUnknownSync(Schema.Array(Schema.Struct({ ref: Schema.String, name: Schema.String })))(
-      await runAgent({
-        agent: policy,
-        context,
-        entry: "models",
-        input: JSON.stringify({ role: field.autocomplete }),
-        service: { directory: config.directory, scope, maximumBytes: config.limits.rpc_bytes, timeoutMs: 2000 },
-        signal: AbortSignal.any([signal, AbortSignal.timeout(2000)]),
-      }),
-    );
-    const query = String(focused.value).toLowerCase();
-    const matches = catalog.filter((model) => `${model.ref} ${model.name}`.toLowerCase().includes(query)).slice(0, 25);
-    if (matches.some((model) => model.ref.length > 100)) throw new Error("model reference exceeds Discord limit");
-    await interaction.respond(matches.map((model) => ({ name: model.ref, value: model.ref })));
-  } catch (error) {
-    if (signal.aborted) return;
-    console.error(`Autocomplete failed: ${error}`);
-    await interaction.respond([]);
-  } finally {
-    store.revoke(scope);
   }
 }
 
@@ -412,20 +384,14 @@ async function execute(
     channel: admission.facts.thread_ready?.channel ?? admission.context.channel,
   };
   let typing: ReturnType<typeof setInterval> | undefined;
-  let delivery: Promise<unknown> = Promise.resolve();
   let traceback: string | undefined;
   try {
     signal.throwIfAborted();
     const policy = config.agents[admission.context.policy];
     if (
       !policy ||
-      selectPolicy(
-          config,
-          admission.context.member,
-          admission.context.channel,
-          admission.source.parent,
-          admission.context.guild,
-        ).policy !== admission.context.policy
+      selectPolicy(config, { ...admission.context, parent: admission.source.parent }).policy !==
+        admission.context.policy
     ) throw new Error("Saved request is no longer authorized here.");
     if (policy.deployment !== admission.deployment) {
       throw new Error("Saved deployment changed; inspect the original request.");
@@ -525,7 +491,7 @@ async function execute(
           at: (message.editedAt ?? message.createdAt).toISOString(),
           text: message.content,
         }));
-      for (const item of store.unattached(admission.source.interrupts ?? [])) {
+      for (const item of store.unattached(admission.id)) {
         records.push({
           key: `request:${item.id}`,
           author: item.context.member,
@@ -544,61 +510,23 @@ async function execute(
     }
     const destination = await client.channels.fetch(context.channel);
     if (!destination?.isSendable()) throw new Error("Saved output channel is unavailable.");
-    const remaining = admission.grantExpiresAt - Date.now();
-    if (remaining <= 0) throw new Error("Request capability lifetime expired");
-    const scope = store.grant({
-      request: admission.id,
-      models: [...policy.models],
-      expires: admission.grantExpiresAt,
-      maximumBytes: config.limits.rpc_bytes,
-      deployment: policy.deployment,
-      context: {
-        ...context,
-        parent: admission.source.createThread ? admission.context.channel : admission.source.parent,
-        messageChannel: admission.source.command ? undefined : admission.context.channel,
-      },
-    });
+    const service = store.grant(admission.id);
     stage = "request.ready";
     typing = setInterval(() => {
       if (!signal.aborted) void destination.sendTyping().catch(() => {});
     }, 8000);
     void destination.sendTyping().catch(() => {});
-    const target: RenderTarget = {
-      send: async (message, key, persistent) => {
-        signal.throwIfAborted();
-        if (store.last(admission.id, "abort_requested")) throw new Error("Observation interrupted before delivery");
-        const receipt = store.last<{ message: string }>(admission.id, "delivery_ack", key);
-        if (receipt) return receipt;
-        if (
-          store.last(admission.id, "delivery_attempt", key)
-        ) throw new Error(`AMBIGUOUS delivery ${key}; refusing automatic resend`);
-        store.event(admission.id, "delivery_attempt", {
-          key,
-          persistent,
-          content: message.content,
-          channel: context.channel,
-        });
-        const sent = await destination.send(message);
-        store.event(admission.id, "delivery_ack", { key, message: sent.id });
-        return sent;
-      },
-    };
-    const renderer = new DiscordRenderer(target, config.limits.output_messages);
+    const renderer = new DiscordRenderer();
     signal.throwIfAborted();
     if (store.last(admission.id, "abort_requested")) return;
     store.event(admission.id, "started");
     signal.throwIfAborted();
     if (store.last(admission.id, "abort_requested")) return;
-    const terminal = await runAgent({
+    await runAgent({
       ...invocation,
       context,
       input: admission.input,
-      service: {
-        directory: config.directory,
-        scope,
-        maximumBytes: config.limits.rpc_bytes,
-        timeoutMs: Math.min(remaining, config.limits.lifetime_ms),
-      },
+      service,
       observe: async (event) => {
         if (event.type === "log") {
           if (event.stage.endsWith(".begin") || event.stage.endsWith(".end")) {
@@ -606,17 +534,21 @@ async function execute(
           }
         } else if (event.type === "traceback") traceback = event.message;
         else {
-          delivery = renderer.event(event.value);
-          const frame = await delivery as Awaited<ReturnType<DiscordRenderer["event"]>>;
+          const { frame, messages } = renderer.event(event.value, event.type === "result");
           if (frame.type === "start" && frame.root && frame.persist) {
             branch = frame.branch;
             store.event(admission.id, "attached", { run: frame.run, branch });
           }
+          for (const message of store.deliveries(admission.id, messages)) {
+            signal.throwIfAborted();
+            if (store.last(admission.id, "abort_requested")) throw new Error("Observation interrupted before delivery");
+            store.event(admission.id, "delivery_attempt", { ...message, channel: context.channel });
+            const sent = await destination.send({ content: message.content, allowedMentions: { parse: [] } });
+            store.event(admission.id, "delivery_ack", { key: message.key, message: sent.id });
+          }
         }
       },
     });
-    delivery = renderer.result(terminal);
-    await delivery;
     store.event(admission.id, "delivered");
   } catch (error) {
     const timeout = signal.aborted && signal.reason?.name === "TimeoutError";
@@ -653,6 +585,5 @@ async function execute(
     }
   } finally {
     clearInterval(typing);
-    await delivery.catch(console.error);
   }
 }

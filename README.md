@@ -73,11 +73,12 @@ builder or in-memory live-message buffer.
 A restart reattaches accepted work by its existing request key. It does not turn missed messages into new inquiries.
 Reattachment skips new history intake and retains the original application snapshot.
 
-Interrupting admissions atomically record which requests they replace. Application abort acknowledgement is required
-before the replacement starts; closing an observer is not that acknowledgement. Abort controls bypass occupied
-observation slots and run independently of a retiring observer's cleanup. Unconfirmed interruption blocks replacement
-rather than claiming the old work stopped. Superseded inputs not confirmed in application history become context for a
-replacement text inquiry, not executable turns.
+Interrupting admissions atomically store direct replacement edges. Queue readiness and context intake derive predecessor
+ancestry from those edges. Application abort acknowledgement is required before the replacement starts; closing an
+observer is not that acknowledgement. Abort controls bypass occupied observation slots and run independently of a
+retiring observer's cleanup. Unconfirmed interruption blocks replacement rather than claiming the old work stopped.
+Superseded inputs not confirmed in application history become context for a replacement text inquiry, not executable
+turns.
 
 Known request failures are terminal queue facts. They release their lane; new requests can proceed. An explicitly
 requested cancellation still finishes if failure races with it. History and incidents are retained. Observer deadlines
@@ -133,7 +134,7 @@ the deployment's `.agc/libraries` directory.
 
 ## Configuration
 
-Connector requires discovery to advertise `contract: inquiry-v1`, `input/output: json`, `durable: true` and
+Connector requires discovery to advertise `contract: inquiry-v2`, `input/output: json`, `durable: true` and
 `record: true`, with defaults for exposed parameters. It does not interpret the application's full schema. Inputs are
 one frozen `{text|code, images?, request, author, at, ...input options}` envelope. Connector supplies the authenticated
 member ID and original Discord occurrence time, not ledger ingestion time; options cannot override them. Raw/non-durable
@@ -163,8 +164,9 @@ invoker-protected immutable view. Changed deployment definitions stop automatic 
 Complete model rounds render as they arrive: quoted reasoning, fenced source/results, refusal/truncation/filter status,
 structured content and auxiliary outcomes. Parallel selves are included. Every delivered item carries its ID, author,
 occurrence timestamp and source/ref/revision footer. Temporary IDs and delivery keys are execution-qualified; temporary
-content is never written into delivery intents. Terminal output does not repeat an already delivered answer.
-Reattachment replays committed pages while reusing durable delivery acknowledgments.
+content is never written into delivery intents. Terminal output contains the same completed turn and delivery keys as
+the event stream; ledger acknowledgments prevent a repeated answer. Reattachment replays committed pages while reusing
+durable delivery acknowledgments.
 
 A send intent without acknowledgment is ambiguous and is not blindly resent. Arbitrary capability mutations have no
 general exactly-once guarantee; inspect receipts before deliberate repetition. Controlled observer cleanup stops new
@@ -175,7 +177,7 @@ Private `.agc/requests.db` owns admissions, scopes, lifecycle diagnostics and de
 `agc incident ID DIRECTORY` reads failure/detachment details from that deployment ledger. Historical operator JSONL logs
 are not deleted, but new failures have one canonical receipt rather than a second log writer. Autocomplete failures are
 reported to stderr. Zinc owns conversation/history records, world files and retrieval assets separately. Both databases
-use schema version 3. Stale layouts are rejected; persistent input provenance is enforced by the ledger schema; preserve
+use schema version 4. Stale layouts are rejected; persistent input provenance is enforced by the ledger schema; preserve
 those stores and explicitly provision a fresh deployment. There is no migration or synthesized historical timestamp.
 Incident details can contain private conversation data. The optional latency profiler remains removed.
 

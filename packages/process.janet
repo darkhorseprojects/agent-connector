@@ -9,9 +9,12 @@
   (def reader (wire/reader (child :out)))
   (defer (do (ev/close (child :in)) (ev/close (child :out)))
     (with-dyns [:pa/limits (merge (dyn :pa/limits)
-      {"frameBytes" (min ((dyn :pa/limits) "frameBytes") (config :maximumBytes))})]
+      {"frameBytes" (min ((dyn :pa/limits) "frameBytes") (config :maximumBytes))
+       "depth" (- ((dyn :pa/limits) "depth") 1)})]
       (ev/with-deadline (/ (config :timeoutMs) 1000)
-        (wire/send (child :in) {"scope" (config :scope) "input" (wire/json (json/encode value) true)})
+        (def input (string (json/encode value)))
+        (wire/json input true)
+        (wire/send (child :in) {"scope" (config :scope) "input" input})
         (ev/close (child :in))
         (def frame (wire/receive reader))
         (assert frame "capability closed without an outcome")
@@ -22,4 +25,5 @@
         (assert (not (wire/receive reader)) "capability sent trailing output")
         (ev/take exited)
         (assert (= 0 (child :return-code)) "capability failed; effects may have happened")
-        (json/decode (wire/json (frame "value")) true true)))))
+        (wire/json (frame "value") true)
+        (json/decode (frame "value") true true)))))

@@ -10,7 +10,7 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 env:
-  PA_REVISION: 1465dabf4e4cb04f3be12e578c40995d879332ec
+  PA_REVISION: 4932ae9d0d929c1e959d1005b2932ed09ee89263
   DENO_DIR: ${{ github.workspace }}/.deno
 jobs:
   build:
@@ -45,28 +45,46 @@ jobs:
         run: |
           deno eval '
             import { Store } from "./src/store.ts";
+            import { DiscordRenderer } from "./src/discord/renderer.ts";
             const path = Deno.makeTempDirSync();
-            const store = new Store(path);
-            const base = { deployment: "test", grantExpiresAt: Date.now()+60000,
+            let store = new Store({ directory: path, limits: { pending_requests: 4, lifetime_ms: 60000,
+              rpc_bytes: 1048576, output_messages: 8, stop_ms: 5000, grant_lifetime_ms: 60000 } });
+            const base = { deployment: JSON.stringify({ models: ["openrouter:test"] }), grantExpiresAt: Date.now()+60000,
               context: { application: "a", policy: "p", member: "m", channel: "c", message: "100" },
               input: JSON.stringify({ text: "test", author: "m", at: "2026-01-01T00:00:00.000Z" }),
               persistent: true, overrides: {},
-              source: { command: false, kind: "text" as const, preferences: {}, createThread: false } };
+              source: { command: false, kind: "text" as const, replace: false, preferences: {}, createThread: false } };
             try {
-              store.admit({ ...base, id: "first" }, "first", 4);
-              store.admit({ ...base, id: "second", context: { ...base.context, message: "101" } }, "second", 4);
+              store.admit({ ...base, id: "first" }, "first");
+              store.admit({ ...base, id: "second", context: { ...base.context, message: "101" } }, "second");
               if (store.open().filter(x => x.ready).map(x => x.id).join() !== "first") throw Error("FIFO");
+              const service = store.grant("first");
               store.event("first", "observing");
               store.admit({ ...base, id: "replacement", context: { ...base.context, message: "102" },
-                source: { ...base.source, interrupts: [] } }, "replacement", 4);
+                source: { ...base.source, replace: true } }, "replacement");
               if (store.open().some(x => x.id === "replacement" && x.ready)) throw Error("abort barrier");
+              let revoked = false;
+              try { store.authority(service.scope); } catch { revoked = true; }
+              if (!revoked) throw Error("scope revocation");
               store.event("first", "failure");
               if (!store.open().some(x => x.id === "first" && x.abort && x.ready)) throw Error("cancellation race");
               store.event("first", "cancelled");
-              if (!store.open().some(x => x.id === "replacement" && x.ready)) throw Error("replacement readiness");
-              store.event("replacement", "detached", { retryAt: Date.now()+60000 });
-              store.event("replacement", "detached", { retryAt: 0 });
-              if (!store.open().find(x => x.id === "replacement")?.ready) throw Error("latest event projection");
+              store.admit({ ...base, id: "older", source: { ...base.source, replace: true } }, "older");
+              if (!store.open().find(x => x.id === "older")?.abort) throw Error("out-of-order replacement");
+              store.event("older", "cancelled");
+              if (!store.unattached("replacement").some(x => x.id === "older")) throw Error("replacement ancestry");
+              const renderer = new DiscordRenderer();
+              const frame = { run: 1, branch: 1, execution: "test/1", persist: true, sequence: 2, event: 2,
+                author: "m", at: "2026-01-01T00:00:00.000Z", world: {}, type: "turn", final: true, text: "answer", status: "complete" };
+              for (const message of store.deliveries("second", renderer.event(frame).messages)) {
+                store.event("second", "delivery_attempt", message);
+                store.event("second", "delivery_ack", { key: message.key, message: "123" });
+              }
+              const result = renderer.event({ ...frame, start: 1, parent: 0, memory_range: { start: 0, end: 0 },
+                tool_usage: 0, context_unit: "token-estimate", usage: { reported_total: 0, unreported: 0 } }, true);
+              if (store.deliveries("second", result.messages).length !== 1) throw Error("terminal duplicated answer");
+              store.close(); store = new Store(store.config);
+              if (!store.open().find(x => x.id === "replacement")?.ready) throw Error("restart readiness");
             } finally { store.close(); Deno.removeSync(path, { recursive: true }); }'
       - name: Compile
         working-directory: agent-connector
@@ -75,11 +93,23 @@ jobs:
         working-directory: agent-connector
         shell: python
         run: |
-          import os, subprocess
-          executable = "dist/agc.exe" if os.name == "nt" else "dist/agc"
+          import json, os, pathlib, subprocess, tempfile
+          executable = str(pathlib.Path("dist/agc.exe" if os.name == "nt" else "dist/agc").resolve())
           subprocess.run([executable, "--version"], check=True)
           result = subprocess.run([executable, "login"], text=True, capture_output=True)
           assert result.returncode == 1 and result.stderr.strip() == "invalid login arguments", result
+          result = subprocess.run([executable, "auth", "status"], text=True, capture_output=True, timeout=15)
+          assert not any(text in result.stderr for text in ["MODULE_NOT_FOUND", "Cannot find native binding", "TypeError", "ReferenceError"]), result
+          assert result.returncode == 0 or any(text in result.stderr.lower() for text in ["dbus", "secret", "keychain", "credential", "platform"]), result
+          with tempfile.TemporaryDirectory() as directory:
+              config = {"version": 1, "limits": {"stop_ms": 5000, "grant_lifetime_ms": 60000}, "policies": {},
+                        "agents": {"probe": {"program": {"sourceDir": directory, "entryModule": "missing.janet", "entry": "self"},
+                          "limits": {"frameBytes": 1048576, "depth": 32, "admissionSeconds": 2}, "discord": True, "config": {}}}}
+              pathlib.Path(directory, "ac.yaml").write_text(json.dumps(config))
+              result = subprocess.run([executable, "check", directory], text=True, capture_output=True, timeout=15)
+              assert result.returncode == 1, result
+              for name in ["discord", "model", "process"]:
+                  assert pathlib.Path(directory, ".agc", "libraries", name+".janet").read_bytes() == pathlib.Path("packages", name+".janet").read_bytes()
       - name: Verify and package
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         working-directory: agent-connector
@@ -112,8 +142,11 @@ jobs:
         with: { pattern: agent-connector-*, path: artifacts, merge-multiple: true }
       - name: Verify release assets
         run: |
-          test "$(find artifacts -maxdepth 1 -type f | wc -l)" -eq 6
           cd artifacts
+          test "$(find . -maxdepth 1 -type f | wc -l)" -eq 6
+          for target in linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64 windows-x86_64 windows-aarch64; do
+            test "$(find . -name "agent-connector-v*-$target.*" | wc -l)" -eq 1
+          done
           sha256sum agent-connector-* > SHA256SUMS
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65
         with:

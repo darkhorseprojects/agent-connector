@@ -1,5 +1,5 @@
 import type { Message } from "discord.js";
-import type { ConnectorConfig } from "./config.ts";
+import type { ConnectorConfig, InvocationContext } from "./config.ts";
 
 export type RoutedRequest = Readonly<{
   policy: string;
@@ -9,10 +9,7 @@ export type RoutedRequest = Readonly<{
 
 export function selectPolicy(
   config: Pick<ConnectorConfig, "policies">,
-  member: string,
-  channel: string,
-  parent: string | undefined,
-  guild: string | undefined,
+  { member, channel, parent, guild }: Pick<InvocationContext, "member" | "channel" | "guild"> & { parent?: string },
 ): { policy?: string; channel: boolean } {
   if (!guild) return { policy: config.policies.members[member], channel: false };
   const channelPolicy = config.policies.channels[channel] ?? (parent ? config.policies.channels[parent] : undefined);
@@ -20,10 +17,13 @@ export function selectPolicy(
   return { policy: config.policies.members[member] ?? config.policies.guilds[guild], channel: false };
 }
 
-export function route(config: ConnectorConfig, message: Message): RoutedRequest | null {
+export function route(
+  config: ConnectorConfig,
+  message: Message,
+  selected: ReturnType<typeof selectPolicy>,
+): RoutedRequest | null {
   if (message.author.bot || message.webhookId !== null) return null;
   const parent = message.channel.isThread() ? message.channel.parentId ?? undefined : undefined;
-  const selected = selectPolicy(config, message.author.id, message.channelId, parent, message.guildId ?? undefined);
   const mention = new RegExp(`<@!?${config.identity.bot}>`);
   if (
     message.guildId && !selected.channel &&

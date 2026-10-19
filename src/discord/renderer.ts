@@ -1,10 +1,6 @@
 import * as Schema from "effect/Schema";
 import { splitDiscordMessages } from "./format.ts";
-
-const options = (content: string) => ({ content, allowedMentions: { parse: [] as never[] } });
-export type RenderTarget = Readonly<{
-  send(message: ReturnType<typeof options>, key: string, persistent: boolean): Promise<unknown>;
-}>;
+import type { Delivery } from "../store.ts";
 const Id = Schema.Number.check(Schema.isInt(), Schema.isBetween({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }));
 const Coordinate = Schema.Number.check(
   Schema.isInt(),
@@ -68,8 +64,9 @@ export const decodeEvent = Schema.decodeUnknownSync(
 const decodeResult = Schema.decodeUnknownSync(
   Schema.Struct({
     ...committed,
-    text: Schema.String,
-    status,
+    ...eventFields.turn,
+    type: Schema.Literal("turn"),
+    final: Schema.Literal(true),
     start: Schema.NullOr(Id),
     parent: Coordinate,
     memory_range: Schema.Struct({ start: Coordinate, end: Coordinate }),
@@ -83,22 +80,22 @@ type Anchor = Pick<Frame, "execution" | "sequence" | "event" | "persist" | "worl
 
 export class DiscordRenderer {
   #root?: string;
-  #sent = 0;
-  readonly #events = new Set<string>();
 
-  constructor(readonly target: RenderTarget, readonly maximum: number) {}
-
-  async event(value: unknown) {
-    const event = decodeEvent(value);
+  event(value: unknown, terminal = false) {
+    const result = terminal ? decodeResult(value) : undefined;
+    const event = result ?? decodeEvent(value);
+    if (result && this.#root !== undefined && result.execution !== this.#root) {
+      throw new Error("terminal result has the wrong execution");
+    }
     if (event.type === "start") {
       if (event.root) {
         if (this.#root !== undefined && this.#root !== event.execution) throw new Error("root execution changed");
         this.#root = event.execution;
       }
-      return event;
+      return { frame: event, messages: [] };
     }
-    const key = `${event.execution}:${event.sequence}`;
-    if (this.#events.has(key)) return event;
+    let text: string;
+    let part: string = event.type;
     if (event.type === "turn" || event.type === "model") {
       const parts: string[] = [];
       const message = event.message;
@@ -134,41 +131,26 @@ export class DiscordRenderer {
       if (event.status !== "complete" && event.status !== "tools") parts.push(`[${event.status}]`);
       if (!parts.length) parts.push("[empty model response]");
       if (event.type === "model") parts.unshift(`**${event.role} model outcome**`);
-      await this.#send(parts.join("\n\n"), event, "response");
+      text = parts.join("\n\n");
+      part = "response";
     } else if (event.type === "tool" || event.type === "tool_result") {
-      await this.#send(
-        this.#code(event.type === "tool" ? event.code : event.text, event.type === "tool" ? "janet" : "text"),
-        event,
-        event.type,
-      );
+      text = this.#code(event.type === "tool" ? event.code : event.text, event.type === "tool" ? "janet" : "text");
     } else if (event.type === "saved") {
-      await this.#send(
-        `Saved ${event.ref} @ ${event.after.slice(0, 7)}${event.pushed ? " · pushed" : ""}\n${event.text}`,
-        event,
-        "saved",
-      );
-    } else {
-      await this.#send(event.text, event, event.type);
+      text = `Saved ${event.ref} @ ${event.after.slice(0, 7)}${event.pushed ? " · pushed" : ""}\n${event.text}`;
+    } else text = event.text;
+    const messages = this.#messages(text, event, part);
+    if (result) {
+      messages.push(...this.#messages(
+        result.persist
+          ? `-# result #${result.event} · start #${result.start} · parent ${
+            result.parent || "none"
+          } · memory [${result.memory_range.start},${result.memory_range.end}]`
+          : "-# temporary result · no durable history",
+        result,
+        "coordinates",
+      ));
     }
-    this.#events.add(key);
-    return event;
-  }
-
-  async result(value: unknown): Promise<void> {
-    const result = decodeResult(value);
-    if (this.#root !== undefined && result.execution !== this.#root) {
-      throw new Error("terminal result has the wrong execution");
-    }
-    if (!this.#events.has(`${result.execution}:${result.sequence}`)) await this.#send(result.text, result, "result");
-    await this.#send(
-      result.persist
-        ? `-# result #${result.event} · start #${result.start} · parent ${
-          result.parent || "none"
-        } · memory [${result.memory_range.start},${result.memory_range.end}]`
-        : "-# temporary result · no durable history",
-      result,
-      "coordinates",
-    );
+    return { frame: event, messages };
   }
 
   #code(text: string, language: string): string {
@@ -178,19 +160,18 @@ export class DiscordRenderer {
     return `${fence}${language}\n${text}\n${fence}`;
   }
 
-  async #send(text: string, event: Anchor, part: string): Promise<void> {
-    if (!text.trim()) return;
+  #messages(text: string, event: Anchor, part: string): Delivery[] {
+    if (!text.trim()) return [];
     const world = event.world;
     const footer = `-# ${event.event === null ? `${event.execution}:${event.sequence}` : `#${event.event}`} · author=${
       JSON.stringify(event.author)
     } · ${event.at} · self ${event.branch}:${event.execution.slice(0, 6)}${event.persist ? "" : " · temporary"}${
       world.ref ? ` · ${world.ref}` : ""
     }${world.revision ? ` @ ${world.revision.slice(0, 7)}` : " · unsaved"}`;
-    const messages = splitDiscordMessages(text, 2000 - footer.length - 2).map((message) => `${message}\n\n${footer}`);
-    if (this.#sent + messages.length > this.maximum) throw new Error("agent output exceeds configured message limit");
-    for (const [index, message] of messages.entries()) {
-      await this.target.send(options(message), `${event.execution}:${event.sequence}:${part}:${index}`, event.persist);
-      this.#sent++;
-    }
+    return splitDiscordMessages(text, 2000 - footer.length - 2).map((message, index) => ({
+      content: `${message}\n\n${footer}`,
+      key: `${event.execution}:${event.sequence}:${part}:${index}`,
+      persistent: event.persist,
+    }));
   }
 }
