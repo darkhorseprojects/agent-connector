@@ -1,7 +1,7 @@
 import * as Schema from "effect/Schema";
 import { keyring } from "../model/auth.ts";
 import { OAuth2Scopes, PermissionFlagsBits } from "discord-api-types/v10";
-import type { Agent } from "../config.ts";
+import type { Agent, Parameter } from "../config.ts";
 
 const PERMISSIONS = (
   PermissionFlagsBits.ViewChannel | PermissionFlagsBits.SendMessages | PermissionFlagsBits.ReadMessageHistory |
@@ -81,9 +81,9 @@ export async function registerCommand(
   const rest = new REST({ version: "10" }).setToken(token);
   const route = `/applications/${application}/commands` as const;
   const exposed = Object.values(agents);
-  const parameters = new Map<string, Agent["parameters"][number]>();
+  const parameters = new Map<string, Parameter>();
   for (const agent of exposed) {
-    for (const field of agent.parameters) {
+    for (const field of Object.values(agent.parameters)) {
       const previous = parameters.get(field.name);
       if (previous && JSON.stringify(previous) !== JSON.stringify(field)) {
         throw new TypeError(`conflicting /agent option: ${field.name}`);

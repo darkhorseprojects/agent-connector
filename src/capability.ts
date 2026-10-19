@@ -12,7 +12,7 @@ export async function capability(directory: string, kind: string): Promise<void>
   const controller = new AbortController();
   let watcher: ReturnType<typeof setInterval> | undefined;
   let response: Uint8Array;
-  let maximumBytes = config.limits.rpcBytes;
+  let maximumBytes = config.limits.rpc_bytes;
   try {
     const bytes = new Uint8Array(maximumBytes);
     let used = 0;
@@ -42,7 +42,7 @@ export async function capability(directory: string, kind: string): Promise<void>
     }
     const credential = await loadCredential(directory);
     if (credential.application !== context.application) throw new Error("capability application changed");
-    authority.models = authority.models.filter((name) => policy.modelAccess.has(name));
+    authority.models = authority.models.filter((name) => policy.models.includes(name));
     maximumBytes = authority.maximumBytes = Math.min(authority.maximumBytes, maximumBytes);
     const signal = AbortSignal.any([
       controller.signal,

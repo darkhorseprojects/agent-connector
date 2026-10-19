@@ -44,6 +44,7 @@ async function main(): Promise<void> {
   const path = await Deno.realPath(directory);
   const configPath = join(path, "ac.yaml");
   const { emptyConfig, parseConfig } = await import("./config.ts");
+  const agents: Record<string, import("./config.ts").Agent> = {};
   let source: string;
   try {
     source = await Deno.readTextFile(configPath);
@@ -54,11 +55,11 @@ async function main(): Promise<void> {
   }
   const config = parseConfig(source, path, command === "connect");
   const { checkAgent, materializePackages } = await import("./agent.ts");
-  if (Object.values(config.agents).some((agent) => agent.discord || agent.modelAccess.size)) {
+  if (Object.values(config.agents).some((agent) => agent.discord || agent.models.length)) {
     await materializePackages(path);
   }
   for (const [name, agent] of Object.entries(config.agents)) {
-    await checkAgent(agent, config.limits);
+    agents[name] = await checkAgent(agent, config.limits);
     if (command === "check") console.log(`${name}: ${agent.program.sourceDir}#${agent.program.entryModule}`);
   }
   if (command === "check") return;
@@ -68,18 +69,18 @@ async function main(): Promise<void> {
   if (command === "connect") {
     const token = await readSecret("Discord bot token");
     const identity = await validateToken(token);
-    await registerCommand(token, identity.application, config.agents);
+    await registerCommand(token, identity.application, agents);
     await saveCredential(path, { token, application: identity.application, bot: identity.bot });
     console.log(
       `Connected as ${identity.botName}\nInvite: ${botInviteUrl(identity.application)}\nConfig: ${configPath}`,
     );
   } else {
     const credential = await loadCredential(path);
-    await registerCommand(credential.token, credential.application, config.agents);
+    await registerCommand(credential.token, credential.application, agents);
     const { runConnector } = await import("./connector.ts");
     await runConnector({
       token: credential.token,
-      config: { ...config, identity: { application: credential.application, bot: credential.bot } },
+      config: { ...config, agents, identity: { application: credential.application, bot: credential.bot } },
     }, new AbortController().signal);
   }
 }

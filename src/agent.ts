@@ -1,8 +1,8 @@
 import { type Event, spawn } from "@darkhorseprojects/portable-agents";
 import { join } from "node:path";
 import {
-  type Agent,
   configureParameters,
+  type Deployment,
   expandTemplate,
   invocationConfig,
   type InvocationContext,
@@ -31,14 +31,14 @@ export async function materializePackages(directory: string): Promise<void> {
   }
 }
 
-export async function checkAgent(agent: Agent, limits: Limits): Promise<void> {
-  configureParameters(
+export async function checkAgent(agent: Deployment, limits: Limits) {
+  return configureParameters(
     agent,
     await runAgent({
       agent,
       entry: "describe",
       input: "",
-      signal: AbortSignal.timeout(limits.lifetimeMs),
+      signal: AbortSignal.timeout(limits.lifetime_ms),
     }),
   );
 }
@@ -46,7 +46,7 @@ export async function checkAgent(agent: Agent, limits: Limits): Promise<void> {
 export type Service = { directory: string; scope: string; maximumBytes: number; timeoutMs: number };
 
 export async function runAgent(options: {
-  agent: Agent;
+  agent: Deployment;
   context?: InvocationContext;
   input: string;
   override?: Readonly<Record<string, unknown>>;
@@ -70,7 +70,7 @@ export async function runAgent(options: {
         config: { ...config, command: [...config.command, "discord"] },
       }
       : undefined,
-    modelTransport: agent.modelAccess.size && config
+    modelTransport: agent.models.length && config
       ? {
         module: join(service!.directory, ".agc", "libraries", "model.janet"),
         config: { ...config, command: [...config.command, "model"] },

@@ -67,53 +67,40 @@ export async function runConnector(options: { token: string; config: ConnectorCo
       GatewayIntentBits.MessageContent,
     partials: [Partials.Channel],
   });
-  const active = new Map<string, { lane: string; abort: boolean; controller: AbortController; done: Promise<void> }>();
+  const active = new Map<string, { controller: AbortController; done: Promise<void> }>();
   const models = new Map<string, { controller: AbortController; done: Promise<void> }>();
   const sessions = new Map<string, Record<string, unknown>>();
   const live = new Set<number>();
 
   const drain = () => {
     if (signal.aborted) return;
-    const admissions = store.open().filter((item) => {
-      if (item.input === null && !item.facts.started && !item.facts.abort_requested) {
-        store.event(item.id, "failure", { code: "TemporaryInputLost", stage: "admission" });
-        return false;
+    store.recover();
+    let occupied = models.size +
+      [...active].filter(([key, item]) => !key.endsWith(":abort") && !item.controller.signal.aborted).length;
+    for (const admission of store.open()) {
+      const { abort, observationKey: key } = admission;
+      const previous = active.get(admission.id)?.controller;
+      if (abort && previous && !previous.signal.aborted) {
+        previous.abort();
+        occupied--;
       }
-      return true;
-    });
-    const blocked = new Set(
-      admissions.filter((item) => item.facts.abort_requested)
-        .map((item) => JSON.stringify([item.context.policy, item.context.member, item.context.channel])),
-    );
-    const seen = new Set<string>();
-    for (const admission of admissions) {
-      const lane = JSON.stringify([admission.context.policy, admission.context.member, admission.context.channel]);
-      const abort = !!admission.facts.abort_requested;
-      const key = abort ? `${admission.id}:abort` : admission.id;
-      if (abort) active.get(admission.id)?.controller.abort();
-      if (active.has(key)) continue;
-      if (!abort) {
-        if (seen.has(lane)) continue;
-        seen.add(lane);
-        if (
-          blocked.has(lane) ||
-          [...active.values()].filter((item) => !item.abort && !item.controller.signal.aborted).length + models.size >=
-            config.concurrency ||
-          [...active.values()].some((item) => item.lane === lane && !item.controller.signal.aborted) ||
-          admission.source.interrupts?.some((id) => !store.last(id, "cancelled"))
-        ) continue;
-      }
-      if ((admission.facts.detached?.retryAt ?? 0) > Date.now()) continue;
-      // Abort bypasses occupied observation slots; replacements wait for its durable acknowledgement.
+      if (!admission.ready || active.has(key) || !abort && occupied >= config.concurrency) continue;
       const controller = new AbortController();
-      const lifetime = AbortSignal.timeout(abort ? config.limits.stopMs : config.limits.lifetimeMs);
-      const observing = AbortSignal.any([signal, controller.signal, lifetime]);
+      const observing = AbortSignal.any([
+        signal,
+        controller.signal,
+        AbortSignal.timeout(abort ? config.limits.stop_ms : config.limits.lifetime_ms),
+      ]);
+      if (!abort) {
+        occupied++;
+        store.event(admission.id, "observing");
+      }
       const done = execute(admission, config, client, store, sessions, observing, abort)
         .catch(console.error).finally(() => {
           active.delete(key);
           drain();
         });
-      active.set(key, { lane, abort, controller, done });
+      active.set(key, { controller, done });
     }
   };
 
@@ -139,7 +126,7 @@ export async function runConnector(options: { token: string; config: ConnectorCo
           requests.length
             ? requests.map((item) =>
               `${item.id} · ${
-                item.facts.abort_requested
+                item.abort
                   ? "interrupting"
                   : active.has(item.id)
                   ? "active"
@@ -155,7 +142,7 @@ export async function runConnector(options: { token: string; config: ConnectorCo
         const targets = requests.filter((item) =>
           id
             ? item.id === id
-            : item.source.interrupts !== undefined || active.has(item.id) || !!item.facts.thread_attempt
+            : item.source.interrupts !== undefined || !!item.facts.observing || !!item.facts.thread_attempt
         );
         if (id && !targets.length) throw new Error("Request is not in your queue.");
         for (const item of targets) store.event(item.id, "abort_requested", { member });
@@ -207,18 +194,19 @@ export async function runConnector(options: { token: string; config: ConnectorCo
         if (!["prompt", "image"].includes(option.name)) values[option.name] = option.value;
       }
     }
-    const overrides = optionValues(policy, { ...sessions.get(session), ...values });
+    const preferences = { ...sessions.get(session) };
+    const overrides = optionValues(policy, { ...preferences, ...values });
     if (command && action === "agent" && !request.input && !image) {
       for (const name of Object.keys(values)) {
-        const field = policy.parameters.find((item) => item.name === name)!;
-        if (!field.path.startsWith("config.") && field.path !== "input.persist") {
+        const field = policy.parameters[name];
+        if (field.path[0] !== "config" && field.path.join(".") !== "input.persist") {
           throw new Error(`${name} requires an inquiry.`);
         }
       }
-      const settings = { ...sessions.get(session), ...values };
+      const settings = { ...preferences, ...values };
       sessions.set(session, settings);
       await source.editReply(
-        policy.parameters.map((field) =>
+        Object.values(policy.parameters).map((field) =>
           `${field.name}: ${Object.hasOwn(settings, field.name) ? String(settings[field.name]) : String(field.default)}`
         ).join("\n") + "\nApplies here · /reset restores defaults.",
       );
@@ -226,17 +214,6 @@ export async function runConnector(options: { token: string; config: ConnectorCo
     }
     if (command && action === "queue" && !request.input && !image) {
       throw new Error("Provide a prompt or image to queue.");
-    }
-    const lane = JSON.stringify([request.policy, member, source.channelId]);
-    const open = store.open();
-    if (
-      open.filter((item) =>
-        !item.facts.started &&
-        !(action !== "queue" && item.source.interrupts !== undefined && item.context.policy === request.policy &&
-          item.context.member === member && item.context.channel === source.channelId)
-      ).length >= config.limits.pendingRequests
-    ) {
-      throw new Error("Queue capacity exceeded; request rejected.");
     }
     let kind: Admission["source"]["kind"] = "text";
     let code: string | undefined;
@@ -252,16 +229,8 @@ export async function runConnector(options: { token: string; config: ConnectorCo
     }
     if (command && action === "save") {
       kind = "save";
-      const call = source.options.getInteger("call");
-      const branch = source.options.getString("branch");
-      const merge = source.options.getString("merge");
-      const push = source.options.getBoolean("push");
-      const settings = [
-        ...(call === null ? [] : [`:call ${call}`]),
-        ...(branch === null ? [] : [`:branch ${JSON.stringify(branch)}`]),
-        ...(merge === null ? [] : [`:merge ${JSON.stringify(merge)}`]),
-        ...(push === null ? [] : [`:push ${push}`]),
-      ];
+      const settings = source.options.data.filter((item) => ["call", "branch", "merge", "push"].includes(item.name))
+        .map((item) => `:${item.name} ${JSON.stringify(item.value)}`);
       code = `(save ${JSON.stringify(source.options.getString("message", true))} {${settings.join(" ")}})`;
     }
     if (kind !== "text") {
@@ -276,7 +245,7 @@ export async function runConnector(options: { token: string; config: ConnectorCo
         text: prompt,
         images: await loadImages(
           attachments,
-          AbortSignal.any([signal, AbortSignal.timeout(config.limits.lifetimeMs)]),
+          AbortSignal.any([signal, AbortSignal.timeout(config.limits.lifetime_ms)]),
         ),
       }),
       request: id,
@@ -288,7 +257,7 @@ export async function runConnector(options: { token: string; config: ConnectorCo
       {
         id,
         deployment: policy.deployment,
-        grantExpiresAt: Date.now() + config.limits.grantLifetimeMs,
+        grantExpiresAt: Date.now() + config.limits.grant_lifetime_ms,
         context,
         input,
         persistent: overrides.input.persist !== false,
@@ -297,13 +266,13 @@ export async function runConnector(options: { token: string; config: ConnectorCo
           command,
           kind,
           ...(action === "queue" ? {} : { interrupts: [] }),
-          preferences: { ...sessions.get(session) },
+          preferences,
           parent,
           createThread: request.createThread,
         },
       },
       `${command ? "interaction" : "message"}:${config.identity.application}:${source.id}`,
-      [...active].find(([, item]) => item.lane === lane && !item.abort && !item.controller.signal.aborted)?.[0],
+      config.limits.pending_requests,
     );
     drain();
     if (command) {
@@ -326,7 +295,8 @@ export async function runConnector(options: { token: string; config: ConnectorCo
       models.get(key)?.controller.abort();
       if (
         !models.has(key) &&
-        [...active.values()].filter((item) => !item.abort && !item.controller.signal.aborted).length + models.size >=
+        [...active].filter(([key, item]) => !key.endsWith(":abort") && !item.controller.signal.aborted).length +
+              models.size >=
           config.concurrency
       ) {
         void interaction.respond([]).catch(console.error);
@@ -385,7 +355,7 @@ async function autocomplete(
   if (!selected.policy) return await interaction.respond([]);
   const policy = config.agents[selected.policy];
   const focused = interaction.options.getFocused(true);
-  const field = policy.parameters.find((item) => item.name === focused.name);
+  const field = policy.parameters[focused.name];
   if (!field?.autocomplete) throw new Error("autocomplete option is not enabled");
   const context = {
     application: config.identity.application,
@@ -397,9 +367,9 @@ async function autocomplete(
   };
   const scope = store.grant({
     context: { ...context, parent },
-    models: [...policy.modelAccess],
+    models: [...policy.models],
     expires: Date.now() + 2000,
-    maximumBytes: config.limits.rpcBytes,
+    maximumBytes: config.limits.rpc_bytes,
     deployment: policy.deployment,
   });
   try {
@@ -409,7 +379,7 @@ async function autocomplete(
         context,
         entry: "models",
         input: JSON.stringify({ role: field.autocomplete }),
-        service: { directory: config.directory, scope, maximumBytes: config.limits.rpcBytes, timeoutMs: 2000 },
+        service: { directory: config.directory, scope, maximumBytes: config.limits.rpc_bytes, timeoutMs: 2000 },
         signal: AbortSignal.any([signal, AbortSignal.timeout(2000)]),
       }),
     );
@@ -541,7 +511,7 @@ async function execute(
       if (!origin?.isTextBased() || !("messages" in origin)) throw new Error("History source is unavailable");
       const lane = JSON.stringify([context.policy, context.member, context.channel]);
       const cursor = store.cursor(lane);
-      const page = [...(await origin.messages.fetch({ limit: Math.min(100, config.limits.pendingRequests) })).values()]
+      const page = [...(await origin.messages.fetch({ limit: Math.min(100, config.limits.pending_requests) })).values()]
         .sort((a, b) => BigInt(a.id) < BigInt(b.id) ? -1 : 1);
       const known = store.known(page.map((message) => message.id), context);
       const records = page.filter((message) =>
@@ -578,9 +548,9 @@ async function execute(
     if (remaining <= 0) throw new Error("Request capability lifetime expired");
     const scope = store.grant({
       request: admission.id,
-      models: [...policy.modelAccess],
+      models: [...policy.models],
       expires: admission.grantExpiresAt,
-      maximumBytes: config.limits.rpcBytes,
+      maximumBytes: config.limits.rpc_bytes,
       deployment: policy.deployment,
       context: {
         ...context,
@@ -613,7 +583,7 @@ async function execute(
         return sent;
       },
     };
-    const renderer = new DiscordRenderer(target, config.limits.outputMessages);
+    const renderer = new DiscordRenderer(target, config.limits.output_messages);
     signal.throwIfAborted();
     if (store.last(admission.id, "abort_requested")) return;
     store.event(admission.id, "started");
@@ -626,8 +596,8 @@ async function execute(
       service: {
         directory: config.directory,
         scope,
-        maximumBytes: config.limits.rpcBytes,
-        timeoutMs: Math.min(remaining, config.limits.lifetimeMs),
+        maximumBytes: config.limits.rpc_bytes,
+        timeoutMs: Math.min(remaining, config.limits.lifetime_ms),
       },
       observe: async (event) => {
         if (event.type === "log") {

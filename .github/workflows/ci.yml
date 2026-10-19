@@ -11,18 +11,13 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 env:
   PA_REVISION: 1465dabf4e4cb04f3be12e578c40995d879332ec
+  DENO_DIR: ${{ github.workspace }}/.deno
 jobs:
   build:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: ubuntu-24.04, id: linux-x86_64 }
-          - { os: ubuntu-24.04-arm, id: linux-aarch64 }
-          - { os: macos-15-intel, id: macos-x86_64 }
-          - { os: macos-15, id: macos-aarch64 }
-          - { os: windows-latest, id: windows-x86_64 }
-          - { os: windows-11-arm, id: windows-aarch64 }
+        include: ${{ fromJSON((startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && '[{"os":"ubuntu-24.04","id":"linux-x86_64"},{"os":"ubuntu-24.04-arm","id":"linux-aarch64"},{"os":"macos-15-intel","id":"macos-x86_64"},{"os":"macos-15","id":"macos-aarch64"},{"os":"windows-latest","id":"windows-x86_64"},{"os":"windows-11-arm","id":"windows-aarch64"}]' || '[{"os":"ubuntu-24.04","id":"linux-x86_64"},{"os":"macos-15","id":"macos-aarch64"},{"os":"windows-latest","id":"windows-x86_64"}]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -36,36 +31,69 @@ jobs:
           persist-credentials: false
       - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed
         with: { deno-version: v2.9.7 }
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ env.DENO_DIR }}
+          key: ${{ matrix.os }}-${{ runner.arch }}-deno-2.9.7-${{ hashFiles('agent-connector/deno.lock', 'agent-connector/deno.json', 'portable-agents/deno.json') }}
       - name: Check sources
         if: matrix.id == 'linux-x86_64'
         working-directory: agent-connector
         run: deno task check
+      - name: Verify admission ordering and cancellation
+        if: matrix.id == 'linux-x86_64'
+        working-directory: agent-connector
+        run: |
+          deno eval '
+            import { Store } from "./src/store.ts";
+            const path = Deno.makeTempDirSync();
+            const store = new Store(path);
+            const base = { deployment: "test", grantExpiresAt: Date.now()+60000,
+              context: { application: "a", policy: "p", member: "m", channel: "c", message: "100" },
+              input: JSON.stringify({ text: "test", author: "m", at: "2026-01-01T00:00:00.000Z" }),
+              persistent: true, overrides: {},
+              source: { command: false, kind: "text" as const, preferences: {}, createThread: false } };
+            try {
+              store.admit({ ...base, id: "first" }, "first", 4);
+              store.admit({ ...base, id: "second", context: { ...base.context, message: "101" } }, "second", 4);
+              if (store.open().filter(x => x.ready).map(x => x.id).join() !== "first") throw Error("FIFO");
+              store.event("first", "observing");
+              store.admit({ ...base, id: "replacement", context: { ...base.context, message: "102" },
+                source: { ...base.source, interrupts: [] } }, "replacement", 4);
+              if (store.open().some(x => x.id === "replacement" && x.ready)) throw Error("abort barrier");
+              store.event("first", "failure");
+              if (!store.open().some(x => x.id === "first" && x.abort && x.ready)) throw Error("cancellation race");
+              store.event("first", "cancelled");
+              if (!store.open().some(x => x.id === "replacement" && x.ready)) throw Error("replacement readiness");
+              store.event("replacement", "detached", { retryAt: Date.now()+60000 });
+              store.event("replacement", "detached", { retryAt: 0 });
+              if (!store.open().find(x => x.id === "replacement")?.ready) throw Error("latest event projection");
+            } finally { store.close(); Deno.removeSync(path, { recursive: true }); }'
       - name: Compile
         working-directory: agent-connector
         run: deno task compile
-      - name: Verify and package Unix
-        if: runner.os != 'Windows' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+      - name: Exercise compiled CLI and native keyring
         working-directory: agent-connector
+        shell: python
+        run: |
+          import os, subprocess
+          executable = "dist/agc.exe" if os.name == "nt" else "dist/agc"
+          subprocess.run([executable, "--version"], check=True)
+          result = subprocess.run([executable, "login"], text=True, capture_output=True)
+          assert result.returncode == 1 and result.stderr.strip() == "invalid login arguments", result
+      - name: Verify and package
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        working-directory: agent-connector
+        shell: python
         env: { TARGET: "${{ matrix.id }}" }
         run: |
-          version=$(deno eval 'console.log(JSON.parse(Deno.readTextFileSync("deno.json")).version)')
-          if [[ "$GITHUB_REF" == refs/tags/* ]]; then test "${GITHUB_REF#refs/tags/}" = "v$version"; fi
-          root="agent-connector-v${version}-${TARGET}"
-          mkdir -p "stage/$root"
-          cp -a dist/. "stage/$root/"
-          tar -C stage -czf "$root.tar.gz" "$root"
-      - name: Verify and package Windows
-        if: runner.os == 'Windows' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
-        working-directory: agent-connector
-        shell: pwsh
-        env: { TARGET: "${{ matrix.id }}" }
-        run: |
-          $version = (Get-Content deno.json -Raw | ConvertFrom-Json).version
-          if ($env:GITHUB_REF.StartsWith('refs/tags/') -and $env:GITHUB_REF -ne "refs/tags/v$version") { throw 'tag mismatch' }
-          $root = "agent-connector-v$version-$env:TARGET"
-          New-Item -ItemType Directory -Force -Path "stage/$root" | Out-Null
-          Copy-Item -Recurse dist/* "stage/$root/"
-          Compress-Archive "stage/$root" "$root.zip"
+          import json, os, pathlib, shutil
+          version = json.loads(pathlib.Path("deno.json").read_text())["version"]
+          ref = os.environ["GITHUB_REF"]
+          if ref.startswith("refs/tags/") and ref != f"refs/tags/v{version}":
+              raise SystemExit("tag mismatch")
+          root = f"agent-connector-v{version}-{os.environ['TARGET']}"
+          shutil.copytree("dist", pathlib.Path("stage") / root)
+          shutil.make_archive(root, "zip" if os.name == "nt" else "gztar", root_dir="stage", base_dir=root)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         with:

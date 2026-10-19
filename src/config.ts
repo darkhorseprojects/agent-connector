@@ -90,12 +90,16 @@ const DescriptionSource = Schema.Struct({
 const decodeRoot = Schema.decodeUnknownSync(Root, { onExcessProperty: "error" });
 const decodeAgent = Schema.decodeUnknownSync(AgentSource, { onExcessProperty: "error" });
 const decodeDescription = Schema.decodeUnknownSync(DescriptionSource, { onExcessProperty: "error" });
-export type Parameter = Schema.Schema.Type<typeof ParameterSource>;
-export type Agent = ReturnType<typeof parseAgent>;
+export type Parameter = Omit<Schema.Schema.Type<typeof ParameterSource>, "path"> & {
+  path: ["config" | "input", ...string[]];
+};
+export type Deployment = ReturnType<typeof parseAgent>;
+export type Agent = Deployment & { parameters: Record<string, Parameter>; profileField?: string };
 export type Limits = ReturnType<typeof parseConfig>["limits"];
-export type ConnectorConfig =
-  & ReturnType<typeof parseConfig>
-  & Readonly<{ identity: { application: string; bot: string } }>;
+export type ConnectorConfig = Omit<ReturnType<typeof parseConfig>, "agents"> & {
+  agents: Record<string, Agent>;
+  identity: { application: string; bot: string };
+};
 export type InvocationContext = Readonly<{
   application: string;
   policy: string;
@@ -107,35 +111,22 @@ export type InvocationContext = Readonly<{
 
 export function parseConfig(source: string, directory: string, allowEmpty = false) {
   const root = decodeRoot(parseYaml(source));
-  const agents: Record<string, Agent> = Object.create(null);
-  for (const [name, value] of Object.entries(root.agents)) {
-    agents[name] = parseAgent(value, directory);
-  }
+  const agents = Object.fromEntries(
+    Object.entries(root.agents).map(([name, value]) => [name, parseAgent(value, directory)]),
+  );
   if (!allowEmpty && !Object.keys(agents).length) throw new TypeError("at least one agent must be defined");
-  const policies: Record<"members" | "channels" | "guilds", Record<string, string>> = {
-    members: {},
-    channels: {},
-    guilds: {},
-  };
-  for (const field of ["members", "channels", "guilds"] as const) {
-    for (const [id, selected] of Object.entries(root.policies[field] ?? {})) {
+  const policies = { members: {}, channels: {}, guilds: {}, ...root.policies };
+  for (const [field, routes] of Object.entries(policies)) {
+    for (const selected of Object.values(routes)) {
       if (!Object.hasOwn(agents, selected)) throw new TypeError(`${field} references unknown agent: ${selected}`);
-      policies[field][id] = selected;
     }
   }
   return {
     directory,
-    concurrency: root.concurrency ?? 4,
-    limits: {
-      pendingRequests: root.limits.pending_requests ?? 32,
-      lifetimeMs: root.limits.lifetime_ms ?? 600000,
-      stopMs: root.limits.stop_ms,
-      rpcBytes: root.limits.rpc_bytes ?? 8388608,
-      outputMessages: root.limits.output_messages ?? 32,
-      grantLifetimeMs: root.limits.grant_lifetime_ms,
-    },
     agents,
     policies,
+    concurrency: root.concurrency ?? 4,
+    limits: { pending_requests: 32, lifetime_ms: 600000, rpc_bytes: 8388608, output_messages: 32, ...root.limits },
   };
 }
 
@@ -148,13 +139,12 @@ export function emptyConfig(): string {
   });
 }
 
-export function configureParameters(agent: Agent, source: unknown): void {
+export function configureParameters(agent: Deployment, source: unknown): Agent {
   const description = decodeDescription(source);
   const profile = description.profile;
   if (agent.user && profile?.inference && agent.user.config[profile.inference] !== false) {
     throw new TypeError("the user view must disable inference; self delegates through the agent view");
   }
-  agent.profileField = profile?.field;
   const names = new Set(description.parameters.map((field) => field.name));
   const paths = new Set(description.parameters.map((field) => field.path));
   if (names.size !== description.parameters.length || paths.size !== description.parameters.length) {
@@ -173,18 +163,19 @@ export function configureParameters(agent: Agent, source: unknown): void {
     }
   }
   for (const path of agent.options) if (!paths.has(path)) throw new TypeError(`unknown configured option: ${path}`);
-  agent.parameters = [...agent.options].map((selected) => {
-    const field = description.parameters.find((field) => field.path === selected)!;
-    const [target, ...path] = field.path.split(".");
-    let value: unknown = target === "config" ? agent.config : undefined;
-    for (const key of path) {
-      value = value && typeof value === "object" ? (value as Record<string, unknown>)[key] : undefined;
-    }
-    return { ...field, default: value ?? field.default };
-  });
-  if (agent.parameters.length + 1 + Number(agent.images) > 25) {
+  if (agent.options.length + 1 + Number(agent.images) > 25) {
     throw new TypeError("Discord permits at most 25 options per agent");
   }
+  const parameters = Object.fromEntries(agent.options.map((selected) => {
+    const field = description.parameters.find((field) => field.path === selected)!;
+    const path = field.path.split(".") as Parameter["path"];
+    let value: unknown = path[0] === "config" ? agent.config : undefined;
+    for (const key of path.slice(1)) {
+      value = value && typeof value === "object" ? (value as Record<string, unknown>)[key] : undefined;
+    }
+    return [field.name, { ...field, path, default: value ?? field.default }];
+  }));
+  return { ...agent, parameters, profileField: profile?.field };
 }
 
 export function optionValues(agent: Agent, values: Readonly<Record<string, unknown>>) {
@@ -193,7 +184,7 @@ export function optionValues(agent: Agent, values: Readonly<Record<string, unkno
     config: Object.create(null),
   };
   for (const [name, value] of Object.entries(values)) {
-    const field = agent.parameters.find((field) => field.name === name);
+    const field = agent.parameters[name];
     if (!field) throw new TypeError(`option '${name}' is not enabled`);
     if (
       typeof value !== (field.type === "integer" ? "number" : field.type) ||
@@ -203,7 +194,7 @@ export function optionValues(agent: Agent, values: Readonly<Record<string, unkno
           field.maximum !== undefined && value > field.maximum) ||
       field.choices && !field.choices.includes(value as string)
     ) throw new TypeError(`invalid value for option '${name}'`);
-    const [target, ...path] = field.path.split(".");
+    const [target, ...path] = field.path;
     let object = output[target as "input" | "config"];
     if (target === "input") {
       for (const key of path.slice(0, -1)) object = (object[key] ??= Object.create(null)) as Record<string, unknown>;
@@ -235,7 +226,7 @@ export function expandTemplate(value: unknown, variables: Readonly<Record<string
 }
 
 export function invocationConfig(
-  agent: Agent,
+  agent: Deployment & { profileField?: string },
   context: InvocationContext,
   override: Readonly<Record<string, unknown>> = {},
   services?: { discord?: Record<string, unknown>; modelTransport?: Record<string, unknown> },
@@ -267,42 +258,17 @@ function parseAgent(value: unknown, directory: string) {
   const input = decodeAgent(value);
   const root = input.directory === undefined ? directory : resolve(directory, input.directory);
   const program = parseProgram(input.program, root);
-  const modelAccess = new Set(input.models ?? []);
-  const options = new Set(input.options ?? []);
   const agent = {
+    ...input,
     directory: root,
-    environment: input.environment,
     program,
-    limits: input.limits,
     discord: input.discord ?? false,
     images: input.images ?? false,
-    modelAccess,
-    options,
-    parameters: [] as Parameter[],
-    profileField: undefined as string | undefined,
-    config: input.config,
-    user: input.user
-      ? {
-        members: input.user.members,
-        config: { ...input.config, ...input.user.config },
-      }
-      : undefined,
+    models: input.models ?? [],
+    options: input.options ?? [],
+    user: input.user ? { ...input.user, config: { ...input.config, ...input.user.config } } : undefined,
   };
-  return {
-    ...agent,
-    deployment: JSON.stringify([
-      agent.directory,
-      agent.environment,
-      agent.program,
-      agent.limits,
-      agent.discord,
-      agent.images,
-      [...agent.modelAccess],
-      [...agent.options],
-      agent.config,
-      agent.user,
-    ]),
-  };
+  return { ...agent, deployment: JSON.stringify(agent) };
 }
 
 function parseProgram(input: Schema.Schema.Type<typeof ProgramSource>, directory: string) {

@@ -26,12 +26,20 @@ export async function model(
   }
   const allowed = new Set(authority.models);
   const modality = url.searchParams.get("output_modalities") ?? "text";
+  const catalog = store.catalog(scope, modality) as {
+    data: {
+      id: string;
+      context_length: number;
+      top_provider: { context_length: number; max_completion_tokens: number | null };
+    }[];
+  } | undefined;
   let body: Record<string, unknown> | undefined;
   if (request.method === "GET") {
     if (
       !["text", "rerank"].includes(modality) || url.searchParams.getAll("output_modalities").length > 1 ||
       [...url.searchParams.keys()].some((key) => key !== "output_modalities")
     ) throw new Error("invalid catalog request");
+    if (catalog) return { status: 200, body: JSON.stringify(catalog) };
   } else {
     if (url.search || typeof request.body !== "string") throw new Error("invalid model request body");
     const value = JSON.parse(request.body);
@@ -42,11 +50,18 @@ export async function model(
       throw new Error("model is not permitted");
     }
     if (path.endsWith("/chat/completions")) {
+      const model = catalog?.data.find((item) => item.id === value.model);
+      const maximum = model &&
+        Math.min(
+          model.context_length,
+          model.top_provider.context_length,
+          model.top_provider.max_completion_tokens ?? model.top_provider.context_length,
+        );
       if (
         value.stream !== false || !Array.isArray(value.messages) ||
         value.tools !== undefined && !Array.isArray(value.tools) ||
         !Number.isSafeInteger(value.max_tokens) || value.max_tokens < 1 ||
-        value.max_tokens > (store.capacity(scope)[`openrouter:${value.model}`] ?? 0)
+        value.max_tokens > (maximum ?? 0)
       ) throw new Error("invalid chat bounds");
       value.provider = { ...value.provider, require_parameters: true, allow_fallbacks: false };
     } else if (
@@ -72,11 +87,10 @@ export async function model(
   if (bytes.length > authority.maximumBytes) throw new Error("model response exceeds byte limit");
   const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   if (request.method === "POST") return { status: response.status, body: text };
-  const catalog = JSON.parse(text);
-  if (!Array.isArray(catalog.data)) throw new Error("invalid model catalog");
-  const data = catalog.data.filter((model: { id: string }) => allowed.has(`openrouter:${model.id}`));
+  const result = JSON.parse(text);
+  if (!Array.isArray(result.data)) throw new Error("invalid model catalog");
+  const data = result.data.filter((model: { id: string }) => allowed.has(`openrouter:${model.id}`));
   if (modality === "text") {
-    const capacity: Record<string, number> = {};
     for (const model of data) {
       const top = model.top_provider;
       const output = top?.max_completion_tokens;
@@ -85,14 +99,9 @@ export async function model(
         !Number.isSafeInteger(top?.context_length) || top.context_length < 1 ||
         output !== null && (!Number.isSafeInteger(output) || output < 1)
       ) throw new Error(`invalid model capacity: ${model.id}`);
-      capacity[`openrouter:${model.id}`] = Math.min(
-        model.context_length,
-        top.context_length,
-        output === null ? top.context_length : output,
-      );
     }
-    store.authority(scope);
-    store.capacity(scope, capacity);
   }
+  store.authority(scope);
+  store.catalog(scope, modality, { data });
   return { status: 200, body: JSON.stringify({ data }) };
 }

@@ -35,44 +35,36 @@ const response = {
   usage: Schema.optional(Schema.Unknown),
   message: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
 };
+const eventFields = {
+  start: { root: Schema.Boolean },
+  turn: { ...response, final: Schema.Boolean },
+  model: { ...response, role: Schema.Literals(["chat", "rerank"]), results: Schema.optional(Schema.Unknown) },
+  tool: { call: Id, code: Schema.String },
+  tool_result: { call: Id, ok: Schema.Boolean, text: Schema.String },
+  ambiguity: { call: Id, text: Schema.String },
+  error: { text: Schema.String },
+  saved: {
+    text: Schema.String,
+    ref: Schema.String,
+    before: optionalText,
+    after: Schema.String,
+    pushed: Schema.Boolean,
+  },
+};
+type Frame = {
+  [K in keyof typeof eventFields]:
+    & { type: K }
+    & Schema.Struct<typeof committed>["Type"]
+    & Schema.Struct<typeof eventFields[K]>["Type"];
+}[keyof typeof eventFields];
 export const decodeEvent = Schema.decodeUnknownSync(
-  Schema.Union([
-    Schema.Struct({ type: Schema.Literal("start"), ...committed, root: Schema.Boolean }),
-    Schema.Struct({
-      type: Schema.Literal("turn"),
-      ...committed,
-      ...response,
-      final: Schema.Boolean,
-    }),
-    Schema.Struct({
-      type: Schema.Literal("model"),
-      ...committed,
-      ...response,
-      role: Schema.Literals(["chat", "rerank"]),
-      results: Schema.optional(Schema.Unknown),
-    }),
-    Schema.Struct({ type: Schema.Literal("tool"), call: Id, code: Schema.String, ...committed }),
-    Schema.Struct({
-      type: Schema.Literal("tool_result"),
-      call: Id,
-      ok: Schema.Boolean,
-      text: Schema.String,
-      ...committed,
-    }),
-    Schema.Struct({ type: Schema.Literal("ambiguity"), call: Id, text: Schema.String, ...committed }),
-    Schema.Struct({ type: Schema.Literal("error"), text: Schema.String, ...committed }),
-    Schema.Struct({
-      type: Schema.Literal("saved"),
-      text: Schema.String,
-      ref: Schema.String,
-      before: optionalText,
-      after: Schema.String,
-      pushed: Schema.Boolean,
-      ...committed,
-    }),
-  ]),
+  Schema.Union(
+    Object.entries(eventFields).map(([type, fields]) =>
+      Schema.Struct({ type: Schema.Literal(type), ...committed, ...fields })
+    ),
+  ),
   { onExcessProperty: "error" },
-);
+) as (value: unknown) => Frame;
 const decodeResult = Schema.decodeUnknownSync(
   Schema.Struct({
     ...committed,
@@ -87,14 +79,12 @@ const decodeResult = Schema.decodeUnknownSync(
   }),
   { onExcessProperty: "error" },
 );
-type Frame = ReturnType<typeof decodeEvent>;
 type Anchor = Pick<Frame, "execution" | "sequence" | "event" | "persist" | "world" | "branch" | "author" | "at">;
 
 export class DiscordRenderer {
   #root?: string;
   #sent = 0;
   readonly #events = new Set<string>();
-  readonly #final = new Set<string>();
 
   constructor(readonly target: RenderTarget, readonly maximum: number) {}
 
@@ -145,7 +135,6 @@ export class DiscordRenderer {
       if (!parts.length) parts.push("[empty model response]");
       if (event.type === "model") parts.unshift(`**${event.role} model outcome**`);
       await this.#send(parts.join("\n\n"), event, "response");
-      if (event.type === "turn" && event.final) this.#final.add(event.execution);
     } else if (event.type === "tool" || event.type === "tool_result") {
       await this.#send(
         this.#code(event.type === "tool" ? event.code : event.text, event.type === "tool" ? "janet" : "text"),
@@ -170,7 +159,7 @@ export class DiscordRenderer {
     if (this.#root !== undefined && result.execution !== this.#root) {
       throw new Error("terminal result has the wrong execution");
     }
-    if (!this.#final.has(result.execution)) await this.#send(result.text, result, "result");
+    if (!this.#events.has(`${result.execution}:${result.sequence}`)) await this.#send(result.text, result, "result");
     await this.#send(
       result.persist
         ? `-# result #${result.event} · start #${result.start} · parent ${

@@ -125,10 +125,11 @@ command lines. It verifies application identity, current routing/deployment, abs
 and message ownership. Bot/provider credentials remain keyring-owned. Accepted execution does not depend on a live
 gateway's in-memory grant registry.
 
-OpenRouter transports filter catalogs to granted models and bound requests by advertised capacity. They request and
-return complete JSON responses; the private executable protocol has one outcome, not chunk frames. The application uses
-the provided generic transport library, not a loopback gateway URL. Install matching Connector libraries and Zinc
-sources together. Embedded proxy libraries materialize only inside the deployment's `.agc/libraries` directory.
+OpenRouter transports retain a bounded catalog snapshot per scope and modality, filter it to granted models and bound
+requests by that advertised capacity. They request and return complete JSON responses; the private executable protocol
+has one outcome, not chunk frames. The application uses the provided generic transport library, not a loopback gateway
+URL. Install matching Connector libraries and Zinc sources together. Embedded proxy libraries materialize only inside
+the deployment's `.agc/libraries` directory.
 
 ## Configuration
 
@@ -174,7 +175,7 @@ Private `.agc/requests.db` owns admissions, scopes, lifecycle diagnostics and de
 `agc incident ID DIRECTORY` reads failure/detachment details from that deployment ledger. Historical operator JSONL logs
 are not deleted, but new failures have one canonical receipt rather than a second log writer. Autocomplete failures are
 reported to stderr. Zinc owns conversation/history records, world files and retrieval assets separately. Both databases
-use schema version 2. Stale layouts are rejected; persistent input provenance is enforced by the ledger schema; preserve
+use schema version 3. Stale layouts are rejected; persistent input provenance is enforced by the ledger schema; preserve
 those stores and explicitly provision a fresh deployment. There is no migration or synthesized historical timestamp.
 Incident details can contain private conversation data. The optional latency profiler remains removed.
 
