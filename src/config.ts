@@ -1,6 +1,6 @@
 import { isAbsolute, resolve } from "@std/path";
 import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
-import { Schema } from "effect";
+import * as Schema from "effect/Schema";
 
 const snowflake = /^\d{17,20}$/;
 const Text = Schema.String.check(Schema.isMinLength(1), Schema.isPattern(/^[^\0]+$/));
@@ -64,6 +64,7 @@ const ParameterSource = Schema.Struct({
     Schema.isPattern(/^(config|input)(\.(?!(__proto__|prototype|constructor)(\.|$))[A-Za-z_][A-Za-z0-9_-]*)+$/),
   ),
   type: Schema.Literals(["string", "integer", "number", "boolean"]),
+  default: Schema.Unknown,
   description: Text.check(Schema.isMaxLength(100)),
   minimum: Schema.optional(Schema.Number.check(Schema.isFinite())),
   maximum: Schema.optional(Schema.Number.check(Schema.isFinite())),
@@ -77,7 +78,13 @@ const DescriptionSource = Schema.Struct({
   output: Schema.Literal("json"),
   durable: Schema.Literal(true),
   record: Schema.Literal(true),
-  schema: Schema.Struct({ config: ObjectSource, input: ObjectSource }),
+  contract: Schema.Literal("inquiry-v1"),
+  profile: Schema.optional(Schema.Struct({
+    field: Text.check(Schema.isPattern(/^(?!__proto__$|prototype$|constructor$)[A-Za-z_][A-Za-z0-9_-]*$/)),
+    inference: Schema.optional(
+      Text.check(Schema.isPattern(/^(?!__proto__$|prototype$|constructor$)[A-Za-z_][A-Za-z0-9_-]*$/)),
+    ),
+  })),
   parameters: Schema.Array(ParameterSource),
 });
 const decodeRoot = Schema.decodeUnknownSync(Root, { onExcessProperty: "error" });
@@ -143,35 +150,11 @@ export function emptyConfig(): string {
 
 export function configureParameters(agent: Agent, source: unknown): void {
   const description = decodeDescription(source);
-  for (
-    const [name, type] of Object.entries({
-      text: "string",
-      code: "string",
-      request: "string",
-      images: "array",
-      author: "string",
-      at: "string",
-    })
-  ) {
-    if ((description.schema.input[name] as { type?: unknown })?.type !== type) {
-      throw new TypeError(`application lacks inquiry field: ${name}`);
-    }
-  }
-  if (agent.user && Object.hasOwn(description.schema.config, "inference") && agent.user.config.inference !== false) {
+  const profile = description.profile;
+  if (agent.user && profile?.inference && agent.user.config[profile.inference] !== false) {
     throw new TypeError("the user view must disable inference; self delegates through the agent view");
   }
-  const profiles = Object.entries(description.schema.config).filter(([, field]) =>
-    field && typeof field === "object" && (field as Record<string, unknown>).profile === true
-  );
-  if (profiles.length > 1) throw new TypeError("multiple profile configuration fields");
-  for (const [name, field] of profiles) {
-    if (
-      ["__proto__", "prototype", "constructor"].includes(name) || (field as { type: unknown }).type !== "dictionary"
-    ) {
-      throw new TypeError("invalid profile configuration field");
-    }
-    agent.profileField = name;
-  }
+  agent.profileField = profile?.field;
   const names = new Set(description.parameters.map((field) => field.name));
   const paths = new Set(description.parameters.map((field) => field.path));
   if (names.size !== description.parameters.length || paths.size !== description.parameters.length) {
@@ -190,18 +173,15 @@ export function configureParameters(agent: Agent, source: unknown): void {
     }
   }
   for (const path of agent.options) if (!paths.has(path)) throw new TypeError(`unknown configured option: ${path}`);
-  agent.parameters = [...agent.options].map((path) => description.parameters.find((field) => field.path === path)!);
-  for (const field of agent.parameters) {
+  agent.parameters = [...agent.options].map((selected) => {
+    const field = description.parameters.find((field) => field.path === selected)!;
     const [target, ...path] = field.path.split(".");
     let value: unknown = target === "config" ? agent.config : undefined;
-    let schema: unknown = description.schema[target as "config" | "input"];
-    for (const [index, key] of path.entries()) {
+    for (const key of path) {
       value = value && typeof value === "object" ? (value as Record<string, unknown>)[key] : undefined;
-      schema = schema && typeof schema === "object" ? (schema as Record<string, unknown>)[key] : undefined;
-      if (index < path.length - 1) schema = (schema as { fields?: unknown })?.fields;
     }
-    agent.defaults[field.name] = value ?? (schema as { default?: unknown })?.default ?? "automatic";
-  }
+    return { ...field, default: value ?? field.default };
+  });
   if (agent.parameters.length + 1 + Number(agent.images) > 25) {
     throw new TypeError("Discord permits at most 25 options per agent");
   }
@@ -225,8 +205,10 @@ export function optionValues(agent: Agent, values: Readonly<Record<string, unkno
     ) throw new TypeError(`invalid value for option '${name}'`);
     const [target, ...path] = field.path.split(".");
     let object = output[target as "input" | "config"];
-    for (const key of path.slice(0, -1)) object = (object[key] ??= Object.create(null)) as Record<string, unknown>;
-    object[path.at(-1)!] = value;
+    if (target === "input") {
+      for (const key of path.slice(0, -1)) object = (object[key] ??= Object.create(null)) as Record<string, unknown>;
+    }
+    object[target === "config" ? path.join(".") : path.at(-1)!] = value;
   }
   return output;
 }
@@ -268,7 +250,13 @@ export function invocationConfig(
     "openrouter.transport": services?.modelTransport,
   };
   const selected = view === "user" ? agent.user! : agent;
-  const config = merge(expandTemplate(selected.config, variables), override) as Record<string, unknown>;
+  const config = expandTemplate(selected.config, variables) as Record<string, unknown>;
+  for (const [name, value] of Object.entries(override)) {
+    const path = name.split(".");
+    let object = config;
+    for (const key of path.slice(0, -1)) object = (object[key] ??= Object.create(null)) as Record<string, unknown>;
+    object[path.at(-1)!] = value;
+  }
   if (view === "user" && agent.profileField) {
     config[agent.profileField] = invocationConfig(agent, context, override, services);
   }
@@ -291,7 +279,6 @@ function parseAgent(value: unknown, directory: string) {
     modelAccess,
     options,
     parameters: [] as Parameter[],
-    defaults: {} as Record<string, unknown>,
     profileField: undefined as string | undefined,
     config: input.config,
     user: input.user
@@ -333,16 +320,4 @@ function parseProgram(input: Schema.Schema.Type<typeof ProgramSource>, directory
     ),
     command: input.command,
   };
-}
-
-function merge(base: unknown, overlay: unknown): unknown {
-  if (
-    base && overlay && typeof base === "object" && typeof overlay === "object" && !Array.isArray(base) &&
-    !Array.isArray(overlay)
-  ) {
-    const output: Record<string, unknown> = Object.assign(Object.create(null), base);
-    for (const [key, value] of Object.entries(overlay)) output[key] = merge(output[key], value);
-    return output;
-  }
-  return overlay;
 }

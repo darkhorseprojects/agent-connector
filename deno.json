@@ -1,33 +1,20 @@
 {
-  "name": "@darkhorseprojects/agent-connector",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "license": "AGPL-3.0-only",
-  "exports": "./src/main.ts",
   "tasks": {
     "check": "deno fmt --check && deno lint && deno check --frozen src/main.ts tools/*.ts",
     "compile": "deno run --frozen --allow-read --allow-write --allow-run tools/compile.ts"
   },
   "imports": {
     "@darkhorseprojects/portable-agents": "../portable-agents/sdk/mod.ts",
+    "@discordjs/rest": "npm:@discordjs/rest@2.6.3",
+    "discord-api-types/v10": "npm:discord-api-types@0.38.53/v10",
     "@napi-rs/keyring": "npm:@napi-rs/keyring@2.1.0",
     "@std/path": "jsr:@std/path@1.1.6",
     "@std/streams/byte-slice-stream": "jsr:@std/streams@1.2.0/byte-slice-stream",
     "@std/yaml": "jsr:@std/yaml@1.2.0",
     "discord.js": "npm:discord.js@14.27.0",
     "effect": "npm:effect@4.0.3"
-  },
-  "publish": {
-    "include": [
-      "src",
-      "packages",
-      "packaging",
-      "examples",
-      "tools/compile.ts",
-      "README.md",
-      "LICENSE",
-      "THIRD_PARTY_NOTICES.md",
-      "deno.json"
-    ]
   },
   "fmt": {
     "lineWidth": 120,

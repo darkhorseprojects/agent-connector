@@ -10,13 +10,15 @@ import {
   Partials,
 } from "discord.js";
 import { ByteSliceStream } from "@std/streams/byte-slice-stream";
-import { Effect, Schema, Stream } from "effect";
+import * as Schema from "effect/Schema";
 import { runAgent } from "./agent.ts";
 import { type ConnectorConfig, optionValues } from "./config.ts";
 import { deriveThreadTitle } from "./discord/format.ts";
 import { DiscordRenderer, type RenderTarget } from "./discord/renderer.ts";
 import { route, selectPolicy } from "./route.ts";
 import { type Admission, Store } from "./store.ts";
+
+const Id = Schema.Number.check(Schema.isInt(), Schema.isBetween({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }));
 
 async function loadImages(
   attachments: readonly Pick<Attachment, "contentType" | "size" | "url">[],
@@ -72,15 +74,21 @@ export async function runConnector(options: { token: string; config: ConnectorCo
 
   const drain = () => {
     if (signal.aborted) return;
-    const admissions = store.open();
+    const admissions = store.open().filter((item) => {
+      if (item.input === null && !item.facts.started && !item.facts.abort_requested) {
+        store.event(item.id, "failure", { code: "TemporaryInputLost", stage: "admission" });
+        return false;
+      }
+      return true;
+    });
     const blocked = new Set(
-      admissions.filter((item) => store.last(item.id, "abort_requested"))
+      admissions.filter((item) => item.facts.abort_requested)
         .map((item) => JSON.stringify([item.context.policy, item.context.member, item.context.channel])),
     );
     const seen = new Set<string>();
     for (const admission of admissions) {
       const lane = JSON.stringify([admission.context.policy, admission.context.member, admission.context.channel]);
-      const abort = !!store.last(admission.id, "abort_requested");
+      const abort = !!admission.facts.abort_requested;
       const key = abort ? `${admission.id}:abort` : admission.id;
       if (abort) active.get(admission.id)?.controller.abort();
       if (active.has(key)) continue;
@@ -95,7 +103,7 @@ export async function runConnector(options: { token: string; config: ConnectorCo
           admission.source.interrupts?.some((id) => !store.last(id, "cancelled"))
         ) continue;
       }
-      if ((store.last<{ retryAt: number }>(admission.id, "detached")?.retryAt ?? 0) > Date.now()) continue;
+      if ((admission.facts.detached?.retryAt ?? 0) > Date.now()) continue;
       // Abort bypasses occupied observation slots; replacements wait for its durable acknowledgement.
       const controller = new AbortController();
       const lifetime = AbortSignal.timeout(abort ? config.limits.stopMs : config.limits.lifetimeMs);
@@ -124,18 +132,18 @@ export async function runConnector(options: { token: string; config: ConnectorCo
       const requests = store.open().filter((item) =>
         item.context.member === member && item.context.policy === selected.policy &&
         (item.context.channel === source.channelId ||
-          store.last<{ channel: string }>(item.id, "thread_ready")?.channel === source.channelId)
+          item.facts.thread_ready?.channel === source.channelId)
       );
       if (subcommand === "list") {
         await source.editReply(
           requests.length
             ? requests.map((item) =>
               `${item.id} · ${
-                store.last(item.id, "abort_requested")
+                item.facts.abort_requested
                   ? "interrupting"
                   : active.has(item.id)
                   ? "active"
-                  : store.last(item.id, "detached")
+                  : item.facts.detached
                   ? "detached"
                   : "queued"
               }`
@@ -147,7 +155,7 @@ export async function runConnector(options: { token: string; config: ConnectorCo
         const targets = requests.filter((item) =>
           id
             ? item.id === id
-            : item.source.interrupts !== undefined || active.has(item.id) || !!store.last(item.id, "thread_attempt")
+            : item.source.interrupts !== undefined || active.has(item.id) || !!item.facts.thread_attempt
         );
         if (id && !targets.length) throw new Error("Request is not in your queue.");
         for (const item of targets) store.event(item.id, "abort_requested", { member });
@@ -199,7 +207,7 @@ export async function runConnector(options: { token: string; config: ConnectorCo
         if (!["prompt", "image"].includes(option.name)) values[option.name] = option.value;
       }
     }
-    optionValues(policy, values);
+    const overrides = optionValues(policy, { ...sessions.get(session), ...values });
     if (command && action === "agent" && !request.input && !image) {
       for (const name of Object.keys(values)) {
         const field = policy.parameters.find((item) => item.name === name)!;
@@ -211,9 +219,7 @@ export async function runConnector(options: { token: string; config: ConnectorCo
       sessions.set(session, settings);
       await source.editReply(
         policy.parameters.map((field) =>
-          `${field.name}: ${
-            Object.hasOwn(settings, field.name) ? String(settings[field.name]) : String(policy.defaults[field.name])
-          }`
+          `${field.name}: ${Object.hasOwn(settings, field.name) ? String(settings[field.name]) : String(field.default)}`
         ).join("\n") + "\nApplies here · /reset restores defaults.",
       );
       return;
@@ -225,14 +231,13 @@ export async function runConnector(options: { token: string; config: ConnectorCo
     const open = store.open();
     if (
       open.filter((item) =>
-        !store.last(item.id, "started") &&
+        !item.facts.started &&
         !(action !== "queue" && item.source.interrupts !== undefined && item.context.policy === request.policy &&
           item.context.member === member && item.context.channel === source.channelId)
       ).length >= config.limits.pendingRequests
     ) {
       throw new Error("Queue capacity exceeded; request rejected.");
     }
-    const overrides = optionValues(policy, { ...sessions.get(session), ...values });
     let kind: Admission["source"]["kind"] = "text";
     let code: string | undefined;
     const opening = /^(`{3,})janet[ \t]*(?:\r?\n|$)/.exec(request.input);
@@ -382,47 +387,31 @@ async function autocomplete(
   const focused = interaction.options.getFocused(true);
   const field = policy.parameters.find((item) => item.name === focused.name);
   if (!field?.autocomplete) throw new Error("autocomplete option is not enabled");
+  const context = {
+    application: config.identity.application,
+    policy: selected.policy,
+    member: interaction.user.id,
+    channel: interaction.channelId,
+    guild: interaction.guildId ?? undefined,
+    message: interaction.id,
+  };
   const scope = store.grant({
-    context: {
-      application: config.identity.application,
-      policy: selected.policy,
-      memberId: interaction.user.id,
-      channelId: interaction.channelId,
-      parentChannelId: parent,
-      guildId: interaction.guildId ?? undefined,
-    },
+    context: { ...context, parent },
     models: [...policy.modelAccess],
     expires: Date.now() + 2000,
     maximumBytes: config.limits.rpcBytes,
     deployment: policy.deployment,
   });
   try {
-    const context = {
-      application: config.identity.application,
-      policy: selected.policy,
-      member: interaction.user.id,
-      channel: interaction.channelId,
-      guild: interaction.guildId ?? undefined,
-      message: interaction.id,
-    };
-    const output = await Effect.runPromise(
-      Stream.runFold(
-        runAgent({
-          agent: policy,
-          context,
-          entry: "models",
-          input: JSON.stringify({ role: field.autocomplete }),
-          override: {},
-          service: { directory: config.directory, scope, maximumBytes: config.limits.rpcBytes, timeoutMs: 2000 },
-        }),
-        () => "",
-        (text, event) =>
-          event.type === "result" ? new TextDecoder("utf-8", { fatal: true }).decode(event.output) : text,
-      ).pipe(Effect.timeout(2000)),
-      { signal },
-    );
     const catalog = Schema.decodeUnknownSync(Schema.Array(Schema.Struct({ ref: Schema.String, name: Schema.String })))(
-      JSON.parse(output),
+      await runAgent({
+        agent: policy,
+        context,
+        entry: "models",
+        input: JSON.stringify({ role: field.autocomplete }),
+        service: { directory: config.directory, scope, maximumBytes: config.limits.rpcBytes, timeoutMs: 2000 },
+        signal: AbortSignal.any([signal, AbortSignal.timeout(2000)]),
+      }),
     );
     const query = String(focused.value).toLowerCase();
     const matches = catalog.filter((model) => `${model.ref} ${model.name}`.toLowerCase().includes(query)).slice(0, 25);
@@ -446,12 +435,11 @@ async function execute(
   signal: AbortSignal,
   abort: boolean,
 ) {
-  const input = JSON.parse(admission.input);
   let stage = abort ? "request.abort" : "message.prepare";
   let branch: number | undefined;
   let context = {
     ...admission.context,
-    channel: store.last<{ channel: string }>(admission.id, "thread_ready")?.channel ?? admission.context.channel,
+    channel: admission.facts.thread_ready?.channel ?? admission.context.channel,
   };
   let typing: ReturnType<typeof setInterval> | undefined;
   let delivery: Promise<unknown> = Promise.resolve();
@@ -472,50 +460,34 @@ async function execute(
     if (policy.deployment !== admission.deployment) {
       throw new Error("Saved deployment changed; inspect the original request.");
     }
-    const decoder = new TextDecoder("utf-8", { fatal: true });
+    const invocation = {
+      agent: policy,
+      context,
+      override: admission.overrides,
+      view: admission.source.kind === "text" ? "agent" as const : "user" as const,
+      signal,
+    };
     if (abort) {
-      if (store.last(admission.id, "started")) {
-        const output = await Effect.runPromise(
-          Stream.runFold(
-            runAgent({
-              agent: policy,
-              context,
-              input: JSON.stringify({ request: admission.id, reason: "requested by the caller" }),
-              override: admission.overrides,
-              entry: "abort",
-              view: admission.source.kind === "text" ? "agent" : "user",
-            }),
-            () => "",
-            (text, event) => event.type === "result" ? decoder.decode(event.output) : text,
-          ),
-          { signal },
+      if (admission.facts.started) {
+        const receipt = Schema.decodeUnknownSync(
+          Schema.Struct({ run: Id, state: Schema.Literals(["cancelled", "completed"]) }),
+        )(
+          await runAgent({
+            ...invocation,
+            input: JSON.stringify({ request: admission.id, reason: "requested by the caller" }),
+            entry: "abort",
+          }),
         );
-        const receipt = JSON.parse(output);
-        if (!["cancelled", "completed"].includes(receipt.state) || !Number.isSafeInteger(receipt.run)) {
-          throw new Error("Invalid abort acknowledgement");
-        }
         store.event(admission.id, "cancelled", receipt);
       } else store.event(admission.id, "cancelled");
       return;
     }
-    if (!admission.persistent && store.last(admission.id, "started")) {
-      const output = await Effect.runPromise(
-        Stream.runFold(
-          runAgent({
-            agent: policy,
-            context,
-            input: JSON.stringify({ request: admission.id }),
-            override: admission.overrides,
-            entry: "pending",
-            view: admission.source.kind === "text" ? "agent" : "user",
-          }),
-          () => "",
-          (text, event) => event.type === "result" ? decoder.decode(event.output) : text,
-        ),
-        { signal },
+    if (!admission.persistent && admission.facts.started) {
+      const rows = Schema.decodeUnknownSync(
+        Schema.Array(Schema.Struct({ request: Schema.String, run: Id, state: Schema.String })),
+      )(
+        await runAgent({ ...invocation, input: JSON.stringify({ request: admission.id }), entry: "pending" }),
       );
-      const rows: unknown = JSON.parse(output);
-      if (!Array.isArray(rows)) throw new Error("Invalid temporary status receipt");
       const row = rows.find((item) => item?.request === admission.id);
       if (!row) throw new Error("Temporary acceptance is uncertain; inspect before replacement");
       if (row.state === "cancelled") store.event(admission.id, "cancelled", { run: row.run });
@@ -528,10 +500,12 @@ async function execute(
         });}
       return;
     }
+    if (admission.input === null) throw new Error("Temporary input is unavailable");
+    const input = JSON.parse(admission.input);
     if (admission.source.kind !== "text" && !policy.user?.members.includes(admission.context.member)) {
       throw new Error("Saved user authority revoked");
     }
-    if (admission.source.createThread && !store.last(admission.id, "thread_ready")) {
+    if (admission.source.createThread && !admission.facts.thread_ready) {
       let channel = admission.context.channel;
       const origin = await client.channels.fetch(channel);
       if (!origin?.isTextBased() || !("messages" in origin)) {
@@ -545,7 +519,7 @@ async function execute(
         }
         channel = thread.id;
       } else {
-        if (store.last(admission.id, "thread_attempt")) {
+        if (admission.facts.thread_attempt) {
           throw new Error("AMBIGUOUS thread creation: inspect before retrying.");
         }
         store.event(admission.id, "thread_attempt");
@@ -562,7 +536,7 @@ async function execute(
       const session = JSON.stringify([context.application, context.policy, context.member, context.channel]);
       if (!sessions.has(session)) sessions.set(session, { ...admission.source.preferences });
     }
-    if (admission.persistent && !store.last(admission.id, "started")) {
+    if (admission.persistent && !admission.facts.started) {
       const origin = await client.channels.fetch(admission.context.channel);
       if (!origin?.isTextBased() || !("messages" in origin)) throw new Error("History source is unavailable");
       const lane = JSON.stringify([context.policy, context.member, context.channel]);
@@ -590,19 +564,10 @@ async function execute(
         });
       }
       if (records.length) {
-        const output = await Effect.runPromise(
-          Stream.runFold(
-            runAgent({ agent: policy, context, entry: "record", input: JSON.stringify({ records }), override: {} }),
-            () => "",
-            (text, event) => event.type === "result" ? decoder.decode(event.output) : text,
-          ),
-          { signal },
+        const receipt = Schema.decodeUnknownSync(Schema.Struct({ events: Schema.Array(Id) }))(
+          await runAgent({ agent: policy, context, entry: "record", input: JSON.stringify({ records }), signal }),
         );
-        const receipt = JSON.parse(output);
-        if (
-          !Array.isArray(receipt.events) || receipt.events.length !== records.length ||
-          receipt.events.some((id: unknown) => !Number.isSafeInteger(id) || Number(id) < 1)
-        ) throw new Error("Invalid context receipt");
+        if (receipt.events.length !== records.length) throw new Error("Invalid context receipt");
       }
       const head = page.at(-1)?.id ?? context.message;
       store.advance(lane, BigInt(head) > BigInt(context.message) ? head : context.message);
@@ -618,14 +583,9 @@ async function execute(
       maximumBytes: config.limits.rpcBytes,
       deployment: policy.deployment,
       context: {
-        application: context.application,
-        policy: context.policy,
-        memberId: context.member,
-        channelId: context.channel,
-        guildId: context.guild,
-        parentChannelId: admission.source.createThread ? admission.context.channel : admission.source.parent,
-        messageId: admission.source.command ? undefined : context.message,
-        messageChannelId: admission.source.command ? undefined : admission.context.channel,
+        ...context,
+        parent: admission.source.createThread ? admission.context.channel : admission.source.parent,
+        messageChannel: admission.source.command ? undefined : admission.context.channel,
       },
     });
     stage = "request.ready";
@@ -654,57 +614,37 @@ async function execute(
       },
     };
     const renderer = new DiscordRenderer(target, config.limits.outputMessages);
-    let terminal: string | undefined;
     signal.throwIfAborted();
     if (store.last(admission.id, "abort_requested")) return;
     store.event(admission.id, "started");
     signal.throwIfAborted();
     if (store.last(admission.id, "abort_requested")) return;
-    await Effect.runPromise(
-      Stream.runForEach(
-        runAgent({
-          agent: policy,
-          context,
-          input: admission.input,
-          override: admission.overrides,
-          view: admission.source.kind === "text" ? "agent" : "user",
-          service: {
-            directory: config.directory,
-            scope,
-            maximumBytes: config.limits.rpcBytes,
-            timeoutMs: Math.min(remaining, config.limits.lifetimeMs),
-          },
-        }),
-        (event) =>
-          Effect.tryPromise({
-            try: async () => {
-              if (event.type === "log") {
-                if (event.stage.endsWith(".begin") || event.stage.endsWith(".end")) {
-                  stage = event.stage.slice(0, event.stage.lastIndexOf("."));
-                }
-              } else if (event.type === "traceback") {
-                traceback = event.message;
-              } else {
-                const text = decoder.decode(event.output);
-                if (event.type === "result") {
-                  terminal = text;
-                } else {
-                  if (event.type !== "emit") throw new Error("JSON events must use emit frames");
-                  delivery = renderer.event(text);
-                  const frame = await delivery as Awaited<ReturnType<DiscordRenderer["event"]>>;
-                  if (frame.type === "start" && frame.root && frame.persist) {
-                    branch = frame.branch;
-                    store.event(admission.id, "attached", { run: frame.run, branch });
-                  }
-                }
-              }
-            },
-            catch: (error) => error,
-          }),
-      ),
-      { signal },
-    );
-    if (terminal === undefined) throw new Error("agent has no terminal result");
+    const terminal = await runAgent({
+      ...invocation,
+      context,
+      input: admission.input,
+      service: {
+        directory: config.directory,
+        scope,
+        maximumBytes: config.limits.rpcBytes,
+        timeoutMs: Math.min(remaining, config.limits.lifetimeMs),
+      },
+      observe: async (event) => {
+        if (event.type === "log") {
+          if (event.stage.endsWith(".begin") || event.stage.endsWith(".end")) {
+            stage = event.stage.slice(0, event.stage.lastIndexOf("."));
+          }
+        } else if (event.type === "traceback") traceback = event.message;
+        else {
+          delivery = renderer.event(event.value);
+          const frame = await delivery as Awaited<ReturnType<DiscordRenderer["event"]>>;
+          if (frame.type === "start" && frame.root && frame.persist) {
+            branch = frame.branch;
+            store.event(admission.id, "attached", { run: frame.run, branch });
+          }
+        }
+      },
+    });
     delivery = renderer.result(terminal);
     await delivery;
     store.event(admission.id, "delivered");

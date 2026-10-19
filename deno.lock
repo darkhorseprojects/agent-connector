@@ -5,7 +5,9 @@
     "jsr:@std/path@1.1.6": "1.1.6",
     "jsr:@std/streams@1.2.0": "1.2.0",
     "jsr:@std/yaml@1.2.0": "1.2.0",
+    "npm:@discordjs/rest@2.6.3": "2.6.3",
     "npm:@napi-rs/keyring@2.1.0": "2.1.0",
+    "npm:discord-api-types@0.38.53": "0.38.53",
     "npm:discord.js@14.27.0": "14.27.0",
     "npm:effect@4.0.3": "4.0.3"
   },
@@ -247,16 +249,14 @@
       "jsr:@std/path@1.1.6",
       "jsr:@std/streams@1.2.0",
       "jsr:@std/yaml@1.2.0",
+      "npm:@discordjs/rest@2.6.3",
       "npm:@napi-rs/keyring@2.1.0",
+      "npm:discord-api-types@0.38.53",
       "npm:discord.js@14.27.0",
       "npm:effect@4.0.3"
     ],
     "links": {
-      "jsr:@darkhorseprojects/portable-agents@0.2.0": {
-        "dependencies": [
-          "npm:effect@4.0.3"
-        ]
-      }
+      "jsr:@darkhorseprojects/portable-agents@0.3.0": {}
     }
   }
 }

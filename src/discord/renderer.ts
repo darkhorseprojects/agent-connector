@@ -1,4 +1,4 @@
-import { Schema } from "effect";
+import * as Schema from "effect/Schema";
 import { splitDiscordMessages } from "./format.ts";
 
 const options = (content: string) => ({ content, allowedMentions: { parse: [] as never[] } });
@@ -10,7 +10,7 @@ const Coordinate = Schema.Number.check(
   Schema.isInt(),
   Schema.isBetween({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER }),
 );
-const nullableText = Schema.NullOr(Schema.String);
+const optionalText = Schema.optional(Schema.String);
 const status = Schema.Literals(["complete", "tools", "refused", "truncated", "blocked", "invalid"]);
 const identity = {
   run: Id,
@@ -21,21 +21,19 @@ const identity = {
   at: Schema.String,
   sequence: Id,
   world: Schema.Struct({
-    file: nullableText,
-    path: nullableText,
-    ref: nullableText,
-    base: nullableText,
-    revision: nullableText,
+    file: optionalText,
+    path: optionalText,
+    ref: optionalText,
+    base: optionalText,
+    revision: optionalText,
   }),
 };
 const committed = { ...identity, event: Schema.NullOr(Id) };
 const response = {
   text: Schema.String,
-  reasoning: nullableText,
-  details: Schema.Array(Schema.Unknown),
   status,
-  usage: Schema.Unknown,
-  message: Schema.Unknown,
+  usage: Schema.optional(Schema.Unknown),
+  message: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
 };
 export const decodeEvent = Schema.decodeUnknownSync(
   Schema.Union([
@@ -45,17 +43,13 @@ export const decodeEvent = Schema.decodeUnknownSync(
       ...committed,
       ...response,
       final: Schema.Boolean,
-      content: Schema.Unknown,
-      refusal: nullableText,
-      tools: Schema.Unknown,
-      finish_reason: nullableText,
     }),
     Schema.Struct({
       type: Schema.Literal("model"),
       ...committed,
       ...response,
       role: Schema.Literals(["chat", "rerank"]),
-      results: Schema.Unknown,
+      results: Schema.optional(Schema.Unknown),
     }),
     Schema.Struct({ type: Schema.Literal("tool"), call: Id, code: Schema.String, ...committed }),
     Schema.Struct({
@@ -71,7 +65,7 @@ export const decodeEvent = Schema.decodeUnknownSync(
       type: Schema.Literal("saved"),
       text: Schema.String,
       ref: Schema.String,
-      before: nullableText,
+      before: optionalText,
       after: Schema.String,
       pushed: Schema.Boolean,
       ...committed,
@@ -104,8 +98,8 @@ export class DiscordRenderer {
 
   constructor(readonly target: RenderTarget, readonly maximum: number) {}
 
-  async event(text: string) {
-    const event = decodeEvent(JSON.parse(text));
+  async event(value: unknown) {
+    const event = decodeEvent(value);
     if (event.type === "start") {
       if (event.root) {
         if (this.#root !== undefined && this.#root !== event.execution) throw new Error("root execution changed");
@@ -117,26 +111,30 @@ export class DiscordRenderer {
     if (this.#events.has(key)) return event;
     if (event.type === "turn" || event.type === "model") {
       const parts: string[] = [];
+      const message = event.message;
       const reasoning = [
         ...new Set([
-          event.reasoning,
-          ...event.details.map((item) =>
-            item && typeof item === "object" && "text" in item ? String(item.text) : JSON.stringify(item)
-          ),
+          message?.reasoning_content,
+          message?.reasoning,
+          ...(Array.isArray(message?.reasoning_details)
+            ? message.reasoning_details.map((item) =>
+              item && typeof item === "object" && "text" in item ? String(item.text) : JSON.stringify(item)
+            )
+            : []),
         ].filter((value): value is string => typeof value === "string" && !!value.trim())),
       ].join("\n");
       if (reasoning) parts.push(reasoning.trimEnd().replace(/\r\n?/g, "\n").replace(/^/gm, "> "));
       if (event.text.trim()) parts.push(event.text);
-      if (event.type === "turn" && Array.isArray(event.content)) {
-        const other = event.content.filter((part: { type?: unknown }) => part?.type !== "text");
+      if (Array.isArray(message?.content)) {
+        const other = message.content.filter((part: { type?: unknown }) => part?.type !== "text");
         if (other.length) parts.push(this.#code(JSON.stringify(other), "json"));
       }
-      if (event.type === "turn" && event.tools && ["invalid", "truncated"].includes(event.status)) {
-        parts.push(this.#code(JSON.stringify(event.tools), "json"));
+      if (message?.tool_calls && ["invalid", "truncated"].includes(event.status)) {
+        parts.push(this.#code(JSON.stringify(message.tool_calls), "json"));
       }
-      if (event.message && typeof event.message === "object") {
+      if (message) {
         const extra = Object.fromEntries(
-          Object.entries(event.message).filter(([key]) =>
+          Object.entries(message).filter(([key]) =>
             !["role", "content", "refusal", "tool_calls", "reasoning", "reasoning_content", "reasoning_details"]
               .includes(key)
           ),
@@ -167,8 +165,8 @@ export class DiscordRenderer {
     return event;
   }
 
-  async result(text: string): Promise<void> {
-    const result = decodeResult(JSON.parse(text));
+  async result(value: unknown): Promise<void> {
+    const result = decodeResult(value);
     if (this.#root !== undefined && result.execution !== this.#root) {
       throw new Error("terminal result has the wrong execution");
     }

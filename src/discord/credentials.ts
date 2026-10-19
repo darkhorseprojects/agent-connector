@@ -1,9 +1,8 @@
-import { Schema } from "effect";
-import { AsyncEntry } from "@napi-rs/keyring";
-import { OAuth2Scopes, PermissionFlagsBits, REST } from "discord.js";
+import * as Schema from "effect/Schema";
+import { keyring } from "../model/auth.ts";
+import { OAuth2Scopes, PermissionFlagsBits } from "discord-api-types/v10";
 import type { Agent } from "../config.ts";
 
-const SERVICE = "io.darkhorseprojects.agent-connector";
 const PERMISSIONS = (
   PermissionFlagsBits.ViewChannel | PermissionFlagsBits.SendMessages | PermissionFlagsBits.ReadMessageHistory |
   PermissionFlagsBits.CreatePublicThreads | PermissionFlagsBits.SendMessagesInThreads |
@@ -11,33 +10,28 @@ const PERMISSIONS = (
   PermissionFlagsBits.EmbedLinks | PermissionFlagsBits.AttachFiles
 ).toString();
 const encoder = new TextEncoder();
-const snowflake = /^\d{17,20}$/;
+const Id = Schema.String.check(Schema.isPattern(/^\d{17,20}$/));
 const credential = Schema.decodeUnknownSync(Schema.Struct({
   token: Schema.String.check(Schema.isMaxLength(8192), Schema.isPattern(/^[^\s\0]+$/)),
-  application: Schema.String.check(Schema.isPattern(snowflake)),
-  bot: Schema.String.check(Schema.isPattern(snowflake)),
+  application: Id,
+  bot: Id,
 }));
 
 export type DiscordCredential = Readonly<{ token: string; application: string; bot: string }>;
 
-async function keyring(directory: string): Promise<AsyncEntry> {
+async function discordKeyring(directory: string) {
   const digest = await crypto.subtle.digest("SHA-256", encoder.encode(await Deno.realPath(directory)));
-  const account = new Uint8Array(digest).toHex();
-  return new AsyncEntry(
-    SERVICE,
-    account,
-    Deno.build.os === "linux" ? { linux: { store: "secret-service" } } : undefined,
-  );
+  return keyring(new Uint8Array(digest).toHex());
 }
 
 export async function loadCredential(directory: string): Promise<DiscordCredential> {
-  const source = await (await keyring(directory)).getPassword();
+  const source = await (await discordKeyring(directory)).getPassword();
   if (source === undefined) throw new Error("no Discord credential; run 'agc connect' first");
   return credential(JSON.parse(source));
 }
 
 export async function saveCredential(directory: string, credential: DiscordCredential): Promise<void> {
-  await (await keyring(directory)).setPassword(JSON.stringify(credential));
+  await (await discordKeyring(directory)).setPassword(JSON.stringify(credential));
 }
 
 export async function readSecret(label: string): Promise<string> {
@@ -67,19 +61,15 @@ export async function readSecret(label: string): Promise<string> {
 }
 
 export async function validateToken(token: string) {
+  const { REST } = await import("@discordjs/rest");
   const rest = new REST({ version: "10" }).setToken(token);
-  const request = async (path: `/${string}`): Promise<Record<string, unknown>> => {
-    const value = await rest.get(path);
-    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`invalid Discord ${path} data`);
-    return value as Record<string, unknown>;
-  };
-  const [user, application] = await Promise.all([request("/users/@me"), request("/oauth2/applications/@me")]);
-  const bot = typeof user.id === "string" && snowflake.test(user.id) ? user.id : "";
-  const applicationId = typeof application.id === "string" && snowflake.test(application.id) ? application.id : "";
-  const name = user.username;
-  const botName = typeof name === "string" && name.trim() && !name.includes("\0") ? name : "";
-  if (!bot || !applicationId || !botName) throw new Error("Discord identity response is invalid");
-  return { bot, application: applicationId, botName };
+  const [user, application] = await Promise.all([rest.get("/users/@me"), rest.get("/oauth2/applications/@me")]);
+  const identity = Schema.decodeUnknownSync(Schema.Struct({
+    id: Id,
+    username: Schema.String.check(Schema.isPattern(/\S/), Schema.isPattern(/^[^\0]+$/)),
+  }))(user);
+  const app = Schema.decodeUnknownSync(Schema.Struct({ id: Id }))(application);
+  return { bot: identity.id, application: app.id, botName: identity.username };
 }
 
 export async function registerCommand(
@@ -87,6 +77,7 @@ export async function registerCommand(
   application: string,
   agents: Readonly<Record<string, Agent>>,
 ): Promise<void> {
+  const { REST } = await import("@discordjs/rest");
   const rest = new REST({ version: "10" }).setToken(token);
   const route = `/applications/${application}/commands` as const;
   const exposed = Object.values(agents);

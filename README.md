@@ -31,7 +31,7 @@ agc incident ID [DIRECTORY]
 ```
 
 `connect` registers commands and stores bot credentials in the platform keyring. `check` discovers the configured
-application's schema and validates deployments. `run` observes the Discord gateway. See
+application's inquiry contract and validates deployments. `run` observes the Discord gateway. See
 [examples/zinc.yaml](examples/zinc.yaml).
 
 `/agent` is flat. Routing selects the deployment; no named-agent subcommands. Only YAML-whitelisted options are
@@ -52,8 +52,8 @@ published from discovery metadata.
   program.
 
 User allowlists are independent of routing. Connector selects a human profile only for authenticated permitted callers.
-A schema field marked `profile: true` receives the normal application profile; Zinc handles human `self` requests
-internally under agent permissions.
+Discovery's `profile.field` receives the normal application profile; its optional `profile.inference` names the field
+that human profiles must disable. Zinc handles human `self` requests internally under agent permissions.
 
 ## Queue and catch-up
 
@@ -132,11 +132,11 @@ sources together. Embedded proxy libraries materialize only inside the deploymen
 
 ## Configuration
 
-Connector requires the durable JSON application contract: discovery advertises `input/output: json`, `durable: true` and
-`record: true`. Inputs are one frozen `{text|code, images?, request, author, at, ...input options}` envelope. Connector
-supplies the authenticated member ID and original Discord occurrence time, not ledger ingestion time; options cannot
-override them. Raw/non-durable targets and templated input remapping are unsupported; PA itself still accepts opaque
-bytes.
+Connector requires discovery to advertise `contract: inquiry-v1`, `input/output: json`, `durable: true` and
+`record: true`, with defaults for exposed parameters. It does not interpret the application's full schema. Inputs are
+one frozen `{text|code, images?, request, author, at, ...input options}` envelope. Connector supplies the authenticated
+member ID and original Discord occurrence time, not ledger ingestion time; options cannot override them. Raw/non-durable
+targets and templated input remapping are unsupported; PA itself still accepts opaque bytes.
 
 A deployment may supply an explicit environment, such as `JANET_PATH` for a nonstandard module tree. `user.config`
 overrides whole top-level configuration fields. An explicit user capability map replaces the agent's map; it does not
@@ -174,9 +174,9 @@ Private `.agc/requests.db` owns admissions, scopes, lifecycle diagnostics and de
 `agc incident ID DIRECTORY` reads failure/detachment details from that deployment ledger. Historical operator JSONL logs
 are not deleted, but new failures have one canonical receipt rather than a second log writer. Autocomplete failures are
 reported to stderr. Zinc owns conversation/history records, world files and retrieval assets separately. Both databases
-remain schema version 1. Stale layouts and persistent admissions missing author/source-time provenance are rejected;
-preserve those stores and explicitly provision a fresh deployment. There is no migration or synthesized historical
-timestamp. Incident details can contain private conversation data. The optional latency profiler remains removed.
+use schema version 2. Stale layouts are rejected; persistent input provenance is enforced by the ledger schema; preserve
+those stores and explicitly provision a fresh deployment. There is no migration or synthesized historical timestamp.
+Incident details can contain private conversation data. The optional latency profiler remains removed.
 
 The invoker owns OS isolation, aggregate quotas and termination. Protect runtime libraries, credentials, private storage
 and Git metadata. A scoped proxy is not protection against arbitrary hostile same-user code with access to its private

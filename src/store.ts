@@ -2,16 +2,19 @@ import { DatabaseSync } from "node:sqlite";
 import { join } from "@std/path";
 import type { InvocationContext } from "./config.ts";
 
-export type CapabilityContext = {
-  application: string;
-  policy: string;
-  memberId: string;
-  channelId: string;
-  parentChannelId?: string;
-  guildId?: string;
-  messageId?: string;
-  messageChannelId?: string;
+export type CapabilityContext = InvocationContext & { parent?: string; messageChannel?: string };
+type Facts = {
+  started?: object;
+  attached?: object;
+  abort_requested?: object;
+  cancelled?: object;
+  delivered?: object;
+  failure?: object;
+  thread_attempt?: object;
+  thread_ready?: { channel: string };
+  detached?: { retryAt?: number };
 };
+type RequestEvent = keyof Facts | "delivery_attempt" | "delivery_ack" | "owned";
 export type Authority = {
   request?: string;
   context: CapabilityContext;
@@ -22,12 +25,13 @@ export type Authority = {
 };
 
 export type Admission = {
+  facts: Facts;
   id: string;
   createdAt: string;
   deployment: string;
   grantExpiresAt: number;
   context: InvocationContext;
-  input: string;
+  input: string | null;
   persistent: boolean;
   overrides: Record<string, unknown>;
   source: {
@@ -49,26 +53,33 @@ export class Store {
     Deno.mkdirSync(state, { recursive: true, mode: 0o700 });
     const path = join(state, "requests.db");
     this.#db = new DatabaseSync(path);
-    if (Deno.build.os !== "windows") Deno.chmodSync(path, 0o600);
-    this.#db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000");
-    const version = this.#db.prepare("PRAGMA user_version").get()!.user_version;
-    if (![0, 1].includes(Number(version))) throw new Error("unsupported Connector ledger format");
-    if (Number(version) === 0) {
-      this.#db.exec("BEGIN IMMEDIATE");
-      try {
-        if (Number(this.#db.prepare("PRAGMA user_version").get()!.user_version) === 0) {
-          this.#db.exec(`
+    try {
+      if (Deno.build.os !== "windows") Deno.chmodSync(path, 0o600);
+      this.#db.exec(
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000",
+      );
+      const version = this.#db.prepare("PRAGMA user_version").get()!.user_version;
+      if (![0, 2].includes(Number(version))) {
+        throw new Error("incompatible Connector ledger; preserve it and provision a fresh deployment");
+      }
+      if (Number(version) === 0) {
+        this.#db.exec("BEGIN IMMEDIATE");
+        try {
+          if (Number(this.#db.prepare("PRAGMA user_version").get()!.user_version) === 0) {
+            this.#db.exec(`
       CREATE TABLE requests (
         id TEXT PRIMARY KEY, input_key TEXT NOT NULL UNIQUE,
         persistent INTEGER NOT NULL CHECK(persistent IN (0,1)),
-        context TEXT NOT NULL CHECK(json_valid(context)), input TEXT NOT NULL CHECK(json_valid(input)),
+        context TEXT NOT NULL CHECK(json_valid(context)), input TEXT CHECK(input IS NULL OR json_valid(input)),
         overrides TEXT NOT NULL CHECK(json_valid(overrides)), source TEXT NOT NULL CHECK(json_valid(source)),
         deployment TEXT NOT NULL, grant_expires_at INTEGER NOT NULL,
-        created_at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+        created_at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+        CHECK(persistent=1 OR input IS NULL),
+        CHECK(persistent=0 OR json_type(input,'$.author') IS 'text' AND json_type(input,'$.at') IS 'text')
       ) STRICT;
       CREATE TABLE request_events (
         id INTEGER PRIMARY KEY, request TEXT NOT NULL REFERENCES requests(id),
-        kind TEXT NOT NULL CHECK(kind IN ('prepared','started','attached','delivered','cancelled','rejected','failure',
+        kind TEXT NOT NULL CHECK(kind IN ('started','attached','delivered','cancelled','failure',
           'delivery_attempt','delivery_ack','owned','thread_attempt','thread_ready','detached','abort_requested')),
         data TEXT NOT NULL CHECK(json_valid(data)),
         created_at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now'))
@@ -76,33 +87,30 @@ export class Store {
       CREATE INDEX events_by_request ON request_events(request,kind,id);
       CREATE UNIQUE INDEX delivery_intent ON request_events(request,json_extract(data,'$.key')) WHERE kind='delivery_attempt';
       CREATE UNIQUE INDEX delivery_receipt ON request_events(request,json_extract(data,'$.key')) WHERE kind='delivery_ack';
-      CREATE VIEW admissions AS SELECT r.*,r.rowid sequence,
-        json_object('id',id,'createdAt',created_at,'deployment',deployment,'grantExpiresAt',grant_expires_at,
-          'context',json(context),'input',input,'persistent',json(iif(persistent,'true','false')),'overrides',json(overrides),'source',json(source)) record FROM requests r;
+      CREATE VIEW admissions AS WITH snapshot AS (
+        SELECT r.*,r.rowid sequence,(SELECT json_group_object(kind,json(data)) FROM (
+          SELECT kind,data FROM request_events WHERE request=r.id
+          AND kind NOT IN ('delivery_attempt','delivery_ack','owned') ORDER BY id)) facts FROM requests r
+      ) SELECT r.*,json_object('id',id,'createdAt',created_at,'deployment',deployment,'grantExpiresAt',grant_expires_at,
+        'context',json(context),'input',input,'persistent',json(iif(persistent,'true','false')),
+        'overrides',json(overrides),'source',json(source),'facts',json(facts)) record FROM snapshot r;
       CREATE TABLE cursors(source TEXT PRIMARY KEY,message TEXT NOT NULL) STRICT;
       CREATE TABLE capabilities (
         scope TEXT PRIMARY KEY,request TEXT UNIQUE REFERENCES requests(id),
         authority TEXT NOT NULL CHECK(json_valid(authority)),capacity TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(capacity))
       ) STRICT;
-      PRAGMA user_version=1;
+      PRAGMA user_version=2;
     `);
+          }
+          this.#db.exec("COMMIT");
+        } catch (error) {
+          this.#db.exec("ROLLBACK");
+          throw error;
         }
-        this.#db.exec("COMMIT");
-      } catch (error) {
-        this.#db.exec("ROLLBACK");
-        this.#db.close();
-        throw error;
       }
-    }
-    try {
-      if (
-        this.#db.prepare(
-          "SELECT 1 FROM requests WHERE persistent=1 AND (json_type(input,'$.author') IS NOT 'text' OR json_type(input,'$.at') IS NOT 'text') LIMIT 1",
-        ).get()
-      ) throw new Error("request provenance missing");
-    } catch {
+    } catch (error) {
       this.#db.close();
-      throw new Error("incompatible Connector ledger; preserve it and provision a fresh deployment");
+      throw error;
     }
   }
 
@@ -110,7 +118,11 @@ export class Store {
     this.#db.close();
   }
 
-  admit(value: Omit<Admission, "createdAt">, key: string, active?: string): Admission {
+  admit(
+    value: Omit<Admission, "createdAt" | "facts" | "input"> & { input: string },
+    key: string,
+    active?: string,
+  ): Admission {
     this.#db.exec("BEGIN IMMEDIATE");
     try {
       const candidates = value.source.interrupts === undefined
@@ -118,9 +130,9 @@ export class Store {
         : this.open().filter((item) =>
           item.context.policy === value.context.policy && item.context.member === value.context.member &&
           (item.context.channel === value.context.channel ||
-            this.last<{ channel: string }>(item.id, "thread_ready")?.channel === value.context.channel) &&
-          (item.source.interrupts !== undefined || item.id === active || this.last(item.id, "thread_attempt") ||
-            this.last(item.id, "started"))
+            item.facts.thread_ready?.channel === value.context.channel) &&
+          (item.source.interrupts !== undefined || item.id === active || item.facts.thread_attempt ||
+            item.facts.started)
         );
       const newer = candidates.find((item) =>
         item.source.interrupts !== undefined && BigInt(item.context.message) > BigInt(value.context.message)
@@ -138,13 +150,13 @@ export class Store {
         key,
         Number(value.persistent),
         JSON.stringify(value.context),
-        value.persistent ? value.input : JSON.stringify({ persist: false }),
+        value.persistent ? value.input : null,
         JSON.stringify(value.overrides),
         JSON.stringify({ ...value.source, interrupts }),
         value.deployment,
         value.grantExpiresAt,
       );
-      const row = this.#db.prepare("SELECT id,record FROM admissions WHERE input_key=?").get(key)!;
+      const row = this.#db.prepare("SELECT id FROM requests WHERE input_key=?").get(key)!;
       if (row.id === value.id) {
         for (const item of newer ? [value] : interrupted) {
           if (!this.last(item.id, "abort_requested")) {
@@ -152,8 +164,10 @@ export class Store {
           }
         }
       }
+      const admission: Admission = JSON.parse(
+        this.#db.prepare("SELECT record FROM admissions WHERE id=?").get(row.id as string)!.record as string,
+      );
       this.#db.exec("COMMIT");
-      const admission: Admission = JSON.parse(row.record as string);
       if (!value.persistent && row.id === value.id) this.#temporary.set(admission.id, value.input);
       return { ...admission, input: this.#temporary.get(admission.id) ?? admission.input };
     } catch (error) {
@@ -177,7 +191,7 @@ export class Store {
     const authority: Authority = JSON.parse(row.authority as string);
     if (
       authority.expires <= Date.now() || row.request && this.#db.prepare(
-          "SELECT id FROM request_events WHERE request=? AND kind IN ('abort_requested','cancelled','rejected') LIMIT 1",
+          "SELECT id FROM request_events WHERE request=? AND kind IN ('abort_requested','cancelled') LIMIT 1",
         ).get(row.request as string)
     ) throw new Error("Capability scope expired or revoked");
     return authority;
@@ -194,7 +208,7 @@ export class Store {
     this.#db.prepare("DELETE FROM capabilities WHERE scope=?").run(scope);
   }
 
-  event(request: string, kind: string, data: object = {}): void {
+  event(request: string, kind: RequestEvent, data: object = {}): void {
     if (
       this.#db.prepare("SELECT persistent FROM requests WHERE id=?").get(request)?.persistent === 0 ||
       (data as Record<string, unknown>).persistent === false
@@ -224,7 +238,7 @@ export class Store {
       kind,
       JSON.stringify(data),
     );
-    if (["delivered", "cancelled", "rejected", "failure"].includes(kind)) this.#temporary.delete(request);
+    if (["delivered", "cancelled", "failure"].includes(kind)) this.#temporary.delete(request);
   }
 
   last<T>(request: string, kind: string, key?: string): T | undefined {
@@ -243,24 +257,14 @@ export class Store {
 
   open(): Admission[] {
     return this.#db.prepare(`SELECT record FROM admissions r WHERE NOT EXISTS(
-      SELECT 1 FROM request_events e WHERE e.request=r.id AND e.kind IN ('cancelled','rejected'))
+      SELECT 1 FROM request_events e WHERE e.request=r.id AND e.kind='cancelled')
       AND (EXISTS(SELECT 1 FROM request_events e WHERE e.request=r.id AND e.kind='abort_requested')
         OR NOT EXISTS(SELECT 1 FROM request_events e WHERE e.request=r.id AND e.kind IN ('delivered','failure')))
       ORDER BY (json_type(r.source,'$.interrupts') IS 'array') DESC,
         length(json_extract(r.context,'$.message')),json_extract(r.context,'$.message'),r.sequence`)
-      .all().flatMap((row) => {
+      .all().map((row) => {
         const admission: Admission = JSON.parse(row.record as string);
-        const input = this.#temporary.get(admission.id);
-        if (!admission.persistent && input === undefined) {
-          if (!this.last(admission.id, "started")) {
-            this.event(admission.id, "failure", { code: "TemporaryInputLost", stage: "admission" });
-            return [];
-          }
-          if (!this.last(admission.id, "detached")) {
-            this.event(admission.id, "detached", { code: "TemporaryDetached", stage: "observation" });
-          }
-        }
-        return [{ ...admission, input: input ?? admission.input }];
+        return { ...admission, input: this.#temporary.get(admission.id) ?? admission.input };
       });
   }
 
@@ -270,7 +274,7 @@ export class Store {
         `WITH owned AS (SELECT r.id,json_extract(r.context,'$.message') message FROM requests r
           WHERE json_extract(r.context,'$.policy')=? AND json_extract(r.context,'$.member')=?
           AND coalesce((SELECT json_extract(e.data,'$.channel') FROM request_events e WHERE e.request=r.id AND e.kind='thread_ready' ORDER BY e.id DESC LIMIT 1),json_extract(r.context,'$.channel'))=?)
-        SELECT o.message FROM owned o WHERE o.message IN (SELECT value FROM json_each(?)) AND (EXISTS(SELECT 1 FROM request_events e WHERE e.request=o.id AND e.kind='attached') OR EXISTS(SELECT 1 FROM requests r WHERE r.id=o.id AND json_extract(r.input,'$.persist')=0))
+        SELECT o.message FROM owned o WHERE o.message IN (SELECT value FROM json_each(?)) AND (EXISTS(SELECT 1 FROM request_events e WHERE e.request=o.id AND e.kind='attached') OR EXISTS(SELECT 1 FROM requests r WHERE r.id=o.id AND r.persistent=0))
         UNION SELECT json_extract(e.data,'$.message') FROM request_events e JOIN owned o ON o.id=e.request WHERE e.kind IN ('owned','delivery_ack') AND json_extract(e.data,'$.message') IN (SELECT value FROM json_each(?))`,
       )
         .all(context.policy, context.member, context.channel, JSON.stringify(messages), JSON.stringify(messages)).map((
@@ -279,9 +283,9 @@ export class Store {
     );
   }
 
-  unattached(ids: string[]): Admission[] {
+  unattached(ids: string[]): (Admission & { input: string })[] {
     return this.#db.prepare(
-      `SELECT record FROM admissions r WHERE id IN (SELECT value FROM json_each(?)) AND json_extract(r.input,'$.persist') IS NOT 0 AND NOT EXISTS(SELECT 1 FROM request_events e WHERE e.request=r.id AND e.kind='attached')`,
+      `SELECT record FROM admissions r WHERE id IN (SELECT value FROM json_each(?)) AND persistent=1 AND NOT EXISTS(SELECT 1 FROM request_events e WHERE e.request=r.id AND e.kind='attached')`,
     )
       .all(JSON.stringify(ids)).map((row) => JSON.parse(row.record as string));
   }

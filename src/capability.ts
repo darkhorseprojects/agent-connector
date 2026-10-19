@@ -1,10 +1,7 @@
 import { join } from "@std/path";
-import { REST } from "discord.js";
 import { parseConfig } from "./config.ts";
-import { discord } from "./discord/capability.ts";
 import { loadCredential } from "./discord/credentials.ts";
 import { loadOpenRouterKey } from "./model/auth.ts";
-import { model } from "./model/capability.ts";
 import { selectPolicy } from "./route.ts";
 import { Store } from "./store.ts";
 
@@ -38,7 +35,7 @@ export async function capability(directory: string, kind: string): Promise<void>
     const policy = config.agents[context.policy];
     if (
       !policy || policy.deployment !== authority.deployment ||
-      selectPolicy(config, context.memberId, context.channelId, context.parentChannelId, context.guildId).policy !==
+      selectPolicy(config, context.member, context.channel, context.parent, context.guild).policy !==
         context.policy
     ) {
       throw new Error("capability authority changed");
@@ -60,6 +57,7 @@ export async function capability(directory: string, kind: string): Promise<void>
     }, 250);
     let value: unknown;
     if (kind === "discord" && policy.discord) {
+      const [{ REST }, { discord }] = await Promise.all([import("@discordjs/rest"), import("./discord/capability.ts")]);
       value = await discord(
         new REST({ version: "10" }).setToken(credential.token),
         authority,
@@ -68,6 +66,7 @@ export async function capability(directory: string, kind: string): Promise<void>
         signal,
       );
     } else if (kind === "model" && authority.models.length) {
+      const { model } = await import("./model/capability.ts");
       value = await model(await loadOpenRouterKey(), authority, request.scope, request.input, store, signal);
     } else throw new Error("capability is not permitted");
     store.authority(request.scope);

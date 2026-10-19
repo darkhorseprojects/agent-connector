@@ -1,5 +1,5 @@
-import { Schema } from "effect";
-import type { REST } from "discord.js";
+import * as Schema from "effect/Schema";
+import { RequestMethod, type REST } from "@discordjs/rest";
 import type { Authority, Store } from "../store.ts";
 
 const Id = Schema.String.check(Schema.isPattern(/^\d{17,20}$/));
@@ -33,10 +33,7 @@ export async function discord(
 ): Promise<unknown> {
   const request = decode(value);
   const context = authority.context;
-  const channel = `/channels/${context.channelId}` as const;
-  const owned = new Set(
-    authority.request ? store.facts<{ message: string }>(authority.request, "owned").map((item) => item.message) : [],
-  );
+  const channel = `/channels/${context.channel}` as const;
   switch (request.type) {
     case "context":
       return context;
@@ -81,28 +78,32 @@ export async function discord(
       store.event(authority.request, "owned", { message: result.id });
       return { id: result.id };
     }
-    case "editMessage":
-    case "deleteMessage": {
-      if (!owned.has(request.message)) throw new Error("message is outside this capability scope");
-      if (request.type === "editMessage") {
-        await rest.patch(`${channel}/messages/${request.message}`, {
-          signal,
-          body: { content: request.content, allowed_mentions: { parse: [] } },
-        });
-      } else await rest.delete(`${channel}/messages/${request.message}`, { signal });
-      return true;
-    }
-    case "addReaction":
-    case "removeReaction": {
-      if (request.message !== context.messageId && !owned.has(request.message)) {
-        throw new Error("message is outside this capability scope");
-      }
-      const target = request.message === context.messageId ? context.messageChannelId! : context.channelId;
-      const route = `/channels/${target}/messages/${request.message}/reactions/${
-        encodeURIComponent(request.emoji)
-      }/@me` as const;
-      if (request.type === "addReaction") await rest.put(route, { signal });
-      else await rest.delete(route, { signal });
+    default: {
+      const reaction = request.type === "addReaction" || request.type === "removeReaction";
+      const original = reaction && context.messageChannel !== undefined && request.message === context.message;
+      const owned = authority.request && store.facts<{ message: string }>(authority.request, "owned")
+        .some((item) => item.message === request.message);
+      if (!original && !owned) throw new Error("message is outside this capability scope");
+      const route = reaction
+        ? `/channels/${original ? context.messageChannel : context.channel}/messages/${request.message}/reactions/${
+          encodeURIComponent(request.emoji)
+        }/@me` as const
+        : `${channel}/messages/${request.message}` as const;
+      await rest.request({
+        fullRoute: route,
+        method: {
+          editMessage: RequestMethod.Patch,
+          deleteMessage: RequestMethod.Delete,
+          addReaction: RequestMethod.Put,
+          removeReaction: RequestMethod.Delete,
+        }[
+          request.type
+        ],
+        signal,
+        body: request.type === "editMessage"
+          ? { content: request.content, allowed_mentions: { parse: [] } }
+          : undefined,
+      });
       return true;
     }
   }

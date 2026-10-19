@@ -1,20 +1,10 @@
-import { dirname, fromFileUrl, join, resolve, toFileUrl } from "@std/path";
-import manifest from "../deno.json" with { type: "json" };
+import { dirname, fromFileUrl, join } from "@std/path";
+import { createRequire } from "node:module";
 
 const root = fromFileUrl(new URL("..", import.meta.url));
 const output = join(root, "dist", Deno.build.os === "windows" ? "agc.exe" : "agc");
-if (Deno.args.length > 1) throw new Error("usage: deno task compile [PA_SDK_PATH]");
-const imports = Deno.args[0]
-  ? [
-    "--import-map",
-    "data:application/json," + encodeURIComponent(JSON.stringify({
-      imports: {
-        ...manifest.imports,
-        "@darkhorseprojects/portable-agents": toFileUrl(resolve(root, Deno.args[0])).href,
-      },
-    })),
-  ]
-  : [];
+const effect = dirname(createRequire(import.meta.url).resolve("effect/package.json"));
+if (Deno.args.length) throw new Error("usage: deno task compile");
 
 await Deno.remove(join(root, "dist"), { recursive: true }).catch((error) => {
   if (!(error instanceof Deno.errors.NotFound)) throw error;
@@ -24,8 +14,9 @@ const status = await new Deno.Command(Deno.execPath(), {
   cwd: root,
   args: [
     "compile",
+    "--no-check",
     "--exclude-unused-npm",
-    ...imports,
+    ...["src", "ai-docs", "AGENTS.md", "CLAUDE.md"].flatMap((path) => ["--exclude", join(effect, path)]),
     "--frozen",
     "--allow-read",
     "--allow-write",
