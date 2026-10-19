@@ -43,7 +43,7 @@ async function main(): Promise<void> {
   if (command === "connect") await Deno.mkdir(directory, { recursive: true });
   const path = await Deno.realPath(directory);
   const configPath = join(path, "ac.yaml");
-  const { emptyConfig, parseConfig } = await import("./config.ts");
+  const { configureParameters, emptyConfig, parseConfig } = await import("./config.ts");
   const agents: Record<string, import("./config.ts").Agent> = {};
   let source: string;
   try {
@@ -54,12 +54,20 @@ async function main(): Promise<void> {
     await Deno.writeTextFile(configPath, source, { createNew: true, mode: 0o600 });
   }
   const config = parseConfig(source, path, command === "connect");
-  const { checkAgent, materializePackages } = await import("./agent.ts");
+  const { runAgent, materializePackages } = await import("./agent.ts");
   if (Object.values(config.agents).some((agent) => agent.discord || agent.models.length)) {
     await materializePackages(path);
   }
   for (const [name, agent] of Object.entries(config.agents)) {
-    agents[name] = await checkAgent(agent, config.limits);
+    agents[name] = configureParameters(
+      agent,
+      await runAgent({
+        agent,
+        entry: "describe",
+        input: "",
+        signal: AbortSignal.timeout(config.limits.lifetime_ms),
+      }),
+    );
     if (command === "check") console.log(`${name}: ${agent.program.sourceDir}#${agent.program.entryModule}`);
   }
   if (command === "check") return;

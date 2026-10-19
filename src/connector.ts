@@ -8,9 +8,10 @@ import {
   type Message,
   MessageFlags,
   Partials,
+  Status,
 } from "discord.js";
 import { ByteSliceStream } from "@std/streams/byte-slice-stream";
-import * as Schema from "effect/Schema";
+import { z } from "zod";
 import { runAgent } from "./agent.ts";
 import { type ConnectorConfig, optionValues } from "./config.ts";
 import { deriveThreadTitle } from "./discord/format.ts";
@@ -18,7 +19,7 @@ import { DiscordRenderer } from "./discord/renderer.ts";
 import { route, selectPolicy } from "./route.ts";
 import { type Admission, Store } from "./store.ts";
 
-const Id = Schema.Number.check(Schema.isInt(), Schema.isBetween({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }));
+const Id = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
 
 async function loadImages(
   attachments: readonly Pick<Attachment, "contentType" | "size" | "url">[],
@@ -41,7 +42,7 @@ async function loadImages(
     const response = await fetch(url, { redirect: "error", signal });
     if (!response.ok || !response.body) throw new Error(`image download failed: HTTP ${response.status}`);
     const data = new Uint8Array(
-      await new Response(response.body.pipeThrough(new ByteSliceStream(0, remaining))).arrayBuffer(),
+      await new Response(response.body.pipeThrough(new ByteSliceStream(0, remaining + 1))).arrayBuffer(),
     );
     if (!data.length || data.length > remaining) throw new Error("invalid image length");
     if (
@@ -73,7 +74,6 @@ export async function runConnector(options: { token: string; config: ConnectorCo
     done: Promise<void>;
   }>();
   const sessions = new Map<string, Record<string, unknown>>();
-  const live = new Set<number>();
 
   const drain = () => {
     if (signal.aborted) return;
@@ -143,9 +143,7 @@ export async function runConnector(options: { token: string; config: ConnectorCo
         if (!field?.autocomplete) throw new Error("autocomplete option is not enabled");
         const service = store.grant({ context: { ...context, parent }, deployment: policy.deployment });
         try {
-          const catalog = Schema.decodeUnknownSync(
-            Schema.Array(Schema.Struct({ ref: Schema.String, name: Schema.String })),
-          )(
+          const catalog = z.array(z.object({ ref: z.string(), name: z.string() })).parse(
             await runAgent({
               agent: policy,
               context,
@@ -178,12 +176,23 @@ export async function runConnector(options: { token: string; config: ConnectorCo
       return await done;
     }
     const shard = source.guildId ? source.guild?.shardId : 0;
-    if (signal.aborted || shard === undefined || !live.has(shard)) return;
+    if (signal.aborted || shard === undefined || client.ws.shards.get(shard)?.status !== Status.Ready) return;
     const action = command ? source.commandName : "message";
+    if (command && !["agent", "queue", "reset", "save", "abort"].includes(action)) return;
+    const request = command
+      ? selected.policy && {
+        input: ["agent", "queue"].includes(action) ? source.options.getString("prompt")?.trim() ?? "" : "",
+        createThread: false,
+      }
+      : route(config, source, selected);
+    if (!request) {
+      if (command) throw new Error("This command is not configured here.");
+      return;
+    }
+    if (command && !source.deferred) await source.deferReply({ flags: MessageFlags.Ephemeral });
+    const session = JSON.stringify([context.application, context.policy, member, context.channel]);
     const subcommand = command && action === "queue" ? source.options.getSubcommand() : undefined;
     if (command && (action === "abort" || action === "queue" && subcommand !== "add")) {
-      if (!selected.policy) throw new Error("This command is not configured here.");
-      if (!source.deferred) await source.deferReply({ flags: MessageFlags.Ephemeral });
       const requests = store.open(context);
       if (subcommand === "list") {
         await source.editReply(
@@ -215,20 +224,6 @@ export async function runConnector(options: { token: string; config: ConnectorCo
       }
       return;
     }
-    if (command && !["agent", "queue", "reset", "save"].includes(action)) return;
-    const request = command
-      ? selected.policy && {
-        policy: selected.policy,
-        input: ["agent", "queue"].includes(action) ? source.options.getString("prompt")?.trim() ?? "" : "",
-        createThread: false,
-      }
-      : route(config, source, selected);
-    if (!request) {
-      if (command) throw new Error("This command is not configured here.");
-      return;
-    }
-    if (command && !source.deferred) await source.deferReply({ flags: MessageFlags.Ephemeral });
-    const session = JSON.stringify([context.application, context.policy, member, context.channel]);
     if (command && action === "reset") {
       sessions.delete(session);
       await source.editReply("Restored ac.yaml defaults here. History and world files are unchanged.");
@@ -345,13 +340,8 @@ export async function runConnector(options: { token: string; config: ConnectorCo
     } else if (interaction.isAutocomplete()) void receive(interaction).catch(console.error);
   });
   client.on(Events.ClientReady, drain);
-  client.on(Events.ShardReady, (shard) => live.add(shard));
-  client.on(Events.ShardResume, (shard) => {
-    live.add(shard);
-    drain();
-  });
-  client.on(Events.ShardDisconnect, (_event, shard) => live.delete(shard));
-  client.on(Events.ShardReconnecting, (shard) => live.delete(shard));
+  client.on(Events.ShardReady, drain);
+  client.on(Events.ShardResume, drain);
   const tick = setInterval(drain, 30000);
   try {
     await client.login(options.token);
@@ -405,9 +395,7 @@ async function execute(
     };
     if (abort) {
       if (admission.facts.started) {
-        const receipt = Schema.decodeUnknownSync(
-          Schema.Struct({ run: Id, state: Schema.Literals(["cancelled", "completed"]) }),
-        )(
+        const receipt = z.object({ run: Id, state: z.enum(["cancelled", "completed"]) }).parse(
           await runAgent({
             ...invocation,
             input: JSON.stringify({ request: admission.id, reason: "requested by the caller" }),
@@ -419,9 +407,7 @@ async function execute(
       return;
     }
     if (!admission.persistent && admission.facts.started) {
-      const rows = Schema.decodeUnknownSync(
-        Schema.Array(Schema.Struct({ request: Schema.String, run: Id, state: Schema.String })),
-      )(
+      const rows = z.array(z.object({ request: z.string(), run: Id, state: z.string() })).parse(
         await runAgent({ ...invocation, input: JSON.stringify({ request: admission.id }), entry: "pending" }),
       );
       const row = rows.find((item) => item?.request === admission.id);
@@ -500,7 +486,7 @@ async function execute(
         });
       }
       if (records.length) {
-        const receipt = Schema.decodeUnknownSync(Schema.Struct({ events: Schema.Array(Id) }))(
+        const receipt = z.object({ events: z.array(Id) }).parse(
           await runAgent({ agent: policy, context, entry: "record", input: JSON.stringify({ records }), signal }),
         );
         if (receipt.events.length !== records.length) throw new Error("Invalid context receipt");
@@ -520,8 +506,6 @@ async function execute(
     signal.throwIfAborted();
     if (store.last(admission.id, "abort_requested")) return;
     store.event(admission.id, "started");
-    signal.throwIfAborted();
-    if (store.last(admission.id, "abort_requested")) return;
     await runAgent({
       ...invocation,
       context,

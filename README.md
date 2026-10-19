@@ -177,7 +177,7 @@ Private `.agc/requests.db` owns admissions, scopes, lifecycle diagnostics and de
 `agc incident ID DIRECTORY` reads failure/detachment details from that deployment ledger. Historical operator JSONL logs
 are not deleted, but new failures have one canonical receipt rather than a second log writer. Autocomplete failures are
 reported to stderr. Zinc owns conversation/history records, world files and retrieval assets separately. Both databases
-use schema version 4. Stale layouts are rejected; persistent input provenance is enforced by the ledger schema; preserve
+use schema version 5. Stale layouts are rejected; persistent input provenance is enforced by the ledger schema; preserve
 those stores and explicitly provision a fresh deployment. There is no migration or synthesized historical timestamp.
 Incident details can contain private conversation data. The optional latency profiler remains removed.
 

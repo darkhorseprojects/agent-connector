@@ -6,14 +6,14 @@ Their own license terms apply.
 ## Portable Agents SDK
 
 - Package: `@darkhorseprojects/portable-agents`
-- Source: sibling checkout selected at build time (package version 0.2.0)
+- Source: sibling checkout selected at build time (package version 0.3.0)
 - License: AGPL-3.0-only
 - Source: https://github.com/darkhorseprojects/portable-agents
 
 ## Deno standard library
 
-The `@std/fs`, `@std/internal`, `@std/path`, `@std/streams`, and `@std/yaml` packages are Copyright the Deno authors and
-licensed under MIT.
+The `@std/internal`, `@std/path`, `@std/streams`, and `@std/yaml` packages are Copyright the Deno authors and licensed
+under MIT.
 
 - Source: https://github.com/denoland/std
 - License: https://github.com/denoland/std/blob/main/LICENSE
@@ -49,11 +49,11 @@ distributions:
 
 Their exact versions and integrity hashes are recorded in `deno.lock`.
 
-## Effect
+## Zod
 
-- Packages: `effect`, `@effect/platform-node`, and `@effect/platform-node-shared`
+- Package: `zod`
 - License: MIT
-- Source: https://github.com/Effect-TS/effect
+- Source: https://github.com/colinhacks/zod
 
 ## keyring
 

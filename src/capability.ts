@@ -1,4 +1,6 @@
 import { join } from "@std/path";
+import { ByteSliceStream } from "@std/streams/byte-slice-stream";
+import { z } from "zod";
 import { parseConfig } from "./config.ts";
 import { loadCredential } from "./discord/credentials.ts";
 import { loadOpenRouterKey } from "./model/auth.ts";
@@ -14,25 +16,15 @@ export async function capability(directory: string, kind: string): Promise<void>
   let response: Uint8Array;
   let maximumBytes = config.limits.rpc_bytes;
   try {
-    const bytes = new Uint8Array(maximumBytes);
-    let used = 0;
-    while (used < bytes.length) {
-      const count = await Deno.stdin.read(bytes.subarray(used));
-      if (count === null) break;
-      used += count;
-    }
-    if (used === bytes.length && await Deno.stdin.read(new Uint8Array(1)) !== null) {
-      throw new Error("capability input exceeds byte limit");
-    }
-    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, used));
+    const bytes = new Uint8Array(
+      await new Response(
+        Deno.stdin.readable.pipeThrough(new ByteSliceStream(0, maximumBytes + 1)),
+      ).arrayBuffer(),
+    );
+    if (bytes.length > maximumBytes) throw new Error("capability input exceeds byte limit");
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
     if (!text.endsWith("\n") || text.indexOf("\n") !== text.length - 1) throw new Error("invalid capability input");
-    const request = JSON.parse(text);
-    if (
-      !request || typeof request.scope !== "string" || typeof request.input !== "string" ||
-      Object.keys(request).sort().join() !== "input,scope"
-    ) {
-      throw new Error("invalid capability input");
-    }
+    const request = z.strictObject({ scope: z.string(), input: z.json() }).parse(JSON.parse(text));
     const authority = store.authority(request.scope);
     const context = authority.context;
     const policy = config.agents[context.policy];
@@ -44,7 +36,6 @@ export async function capability(directory: string, kind: string): Promise<void>
     }
     const credential = await loadCredential(directory);
     if (credential.application !== context.application) throw new Error("capability application changed");
-    authority.models = authority.models.filter((name) => policy.models.includes(name));
     maximumBytes = authority.maximumBytes = Math.min(authority.maximumBytes, maximumBytes);
     const signal = AbortSignal.any([
       controller.signal,
@@ -57,23 +48,22 @@ export async function capability(directory: string, kind: string): Promise<void>
         controller.abort();
       }
     }, 250);
-    const input: unknown = JSON.parse(request.input);
     let value: unknown;
     if (kind === "discord" && policy.discord) {
       const [{ REST }, { discord }] = await Promise.all([import("@discordjs/rest"), import("./discord/capability.ts")]);
       value = await discord(
         new REST({ version: "10" }).setToken(credential.token),
         authority,
-        input,
+        request.input,
         store,
         signal,
       );
     } else if (kind === "model" && authority.models.length) {
       const { model } = await import("./model/capability.ts");
-      value = await model(await loadOpenRouterKey(), authority, request.scope, input, store, signal);
+      value = await model(await loadOpenRouterKey(), authority, request.scope, request.input, store, signal);
     } else throw new Error("capability is not permitted");
     store.authority(request.scope);
-    response = encoder.encode(JSON.stringify({ value: JSON.stringify(value) }) + "\n");
+    response = encoder.encode(JSON.stringify({ value }) + "\n");
     if (response.length > maximumBytes) throw new Error("capability output exceeds byte limit");
   } catch (error) {
     response = encoder.encode(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }) + "\n");

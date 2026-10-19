@@ -1,13 +1,6 @@
 import { type Event, spawn } from "@darkhorseprojects/portable-agents";
 import { join } from "node:path";
-import {
-  configureParameters,
-  type Deployment,
-  expandTemplate,
-  invocationConfig,
-  type InvocationContext,
-  type Limits,
-} from "./config.ts";
+import { type Deployment, expandTemplate, invocationConfig, type InvocationContext, type Overrides } from "./config.ts";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -18,31 +11,18 @@ export async function materializePackages(directory: string): Promise<void> {
   await Deno.mkdir(path, { recursive: true, mode: 0o700 });
   for (const name of ["discord", "model", "process"]) {
     const output = join(path, `${name}.janet`);
-    const source = await Deno.readFile(
+    const source = await Deno.readTextFile(
       new URL(`${Deno.build.standalone ? "./" : "../"}packages/${name}.janet`, import.meta.url),
     );
     try {
-      const current = await Deno.readFile(output);
-      if (source.length === current.length && source.every((byte, index) => byte === current[index])) continue;
+      if (source === await Deno.readTextFile(output)) continue;
     } catch (error) {
       if (!(error instanceof Deno.errors.NotFound)) throw error;
     }
     const staged = `${output}.${crypto.randomUUID()}`;
-    await Deno.writeFile(staged, source);
+    await Deno.writeTextFile(staged, source);
     await Deno.rename(staged, output);
   }
-}
-
-export async function checkAgent(agent: Deployment, limits: Limits) {
-  return configureParameters(
-    agent,
-    await runAgent({
-      agent,
-      entry: "describe",
-      input: "",
-      signal: AbortSignal.timeout(limits.lifetime_ms),
-    }),
-  );
 }
 
 export type Service = { directory: string; scope: string; maximumBytes: number; timeoutMs: number };
@@ -51,7 +31,7 @@ export async function runAgent(options: {
   agent: Deployment;
   context?: InvocationContext;
   input: string;
-  override?: Readonly<Record<string, unknown>>;
+  override?: Overrides;
   service?: Service;
   entry?: string;
   view?: "agent" | "user";

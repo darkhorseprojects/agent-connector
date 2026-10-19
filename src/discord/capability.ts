@@ -1,28 +1,24 @@
-import * as Schema from "effect/Schema";
+import { z } from "zod";
 import { RequestMethod, type REST } from "@discordjs/rest";
 import type { Authority, Store } from "../store.ts";
 
-const Id = Schema.String.check(Schema.isPattern(/^\d{17,20}$/));
-const Text = Schema.String.check(Schema.isMinLength(1), Schema.isPattern(/^[^\0]+$/));
-const Content = Text.check(Schema.isMaxLength(2000));
-const Request = Schema.Union([
-  Schema.Struct({ type: Schema.Literal("context") }),
-  Schema.Struct({
-    type: Schema.Literal("listMessages"),
-    limit: Schema.optional(Schema.Number.check(Schema.isInt(), Schema.isBetween({ minimum: 1, maximum: 50 }))),
-    before: Schema.optional(Id),
+const Id = z.string().regex(/^\d{17,20}$/);
+const Text = z.string().min(1).regex(/^[^\0]+$/);
+const Content = Text.max(2000);
+const Request = z.discriminatedUnion("type", [
+  z.strictObject({ type: z.literal("context") }),
+  z.strictObject({
+    type: z.literal("listMessages"),
+    limit: z.number().int().min(1).max(50).optional(),
+    before: Id.optional(),
   }),
-  Schema.Struct({ type: Schema.Literal("getMessage"), message: Id }),
-  Schema.Struct({
-    type: Schema.Literal("createMessage"),
-    content: Content,
-  }),
-  Schema.Struct({ type: Schema.Literal("editMessage"), message: Id, content: Content }),
-  Schema.Struct({ type: Schema.Literal("deleteMessage"), message: Id }),
-  Schema.Struct({ type: Schema.Literal("addReaction"), message: Id, emoji: Text }),
-  Schema.Struct({ type: Schema.Literal("removeReaction"), message: Id, emoji: Text }),
+  z.strictObject({ type: z.literal("getMessage"), message: Id }),
+  z.strictObject({ type: z.literal("createMessage"), content: Content }),
+  z.strictObject({ type: z.literal("editMessage"), message: Id, content: Content }),
+  z.strictObject({ type: z.literal("deleteMessage"), message: Id }),
+  z.strictObject({ type: z.literal("addReaction"), message: Id, emoji: Text }),
+  z.strictObject({ type: z.literal("removeReaction"), message: Id, emoji: Text }),
 ]);
-const decode = Schema.decodeUnknownSync(Request, { onExcessProperty: "error" });
 
 export async function discord(
   rest: REST,
@@ -31,7 +27,7 @@ export async function discord(
   store: Store,
   signal: AbortSignal,
 ): Promise<unknown> {
-  const request = decode(value);
+  const request = Request.parse(value);
   const context = authority.context;
   const channel = `/channels/${context.channel}` as const;
   switch (request.type) {
@@ -81,8 +77,7 @@ export async function discord(
     default: {
       const reaction = request.type === "addReaction" || request.type === "removeReaction";
       const original = reaction && context.messageChannel !== undefined && request.message === context.message;
-      const owned = authority.request && store.facts<{ message: string }>(authority.request, "owned")
-        .some((item) => item.message === request.message);
+      const owned = authority.request && store.last(authority.request, "owned", "message", request.message);
       if (!original && !owned) throw new Error("message is outside this capability scope");
       const route = reaction
         ? `/channels/${original ? context.messageChannel : context.channel}/messages/${request.message}/reactions/${

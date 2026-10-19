@@ -20,14 +20,18 @@ rewritten only when changed, and compilation uses the configured sibling PA SDK 
 
 Discovery returns completed deployments with indexed parameter paths. Scope-owned model catalog snapshots avoid repeated
 provider discovery and a second persisted capacity map. Compilation bundles JavaScript and explicitly includes the
-lazily loaded native keyring package; embedded Janet libraries are verified from the compiled executable.
+lazily loaded native keyring package and minifies the embedded JavaScript.
 
 Replacement edges own interruption ancestry, request-bound scopes derive authority from admissions, and one awaited
 delivery path handles emitted and terminal turns using the same receipt keys.
 
-The request ledger is schema version 4. Preserve old stores and provision a fresh deployment; there is no migration or
+Zod replaces Effect Schema. Configured parameters own their validators and parsed override paths. Private capability
+calls carry structured JSON directly, and bounded reads detect overflow instead of clipping responses. The ledger owns
+one immutable admission metadata envelope with separate input payloads and queries delivery receipts by key.
+
+The request ledger is schema version 5. Preserve old stores and provision a fresh deployment; there is no migration or
 compatibility adapter. Install matching PA, Connector libraries and Zinc sources.
 
-CI checks sources once and verifies admission ordering, cancellation and compiled native-addon loading. Ordinary changes
-build three platforms; tags and manual runs build all six. Dependencies are cached and packaging uses one cross-platform
-implementation. GitHub releases own CLI distribution.
+CI checks sources once and builds three platforms for ordinary changes; tags and manual runs build all six. Dependencies
+are cached. Release archives are assembled directly from the executable and repository assets without copied staging
+trees or a compile wrapper. GitHub releases own CLI distribution.

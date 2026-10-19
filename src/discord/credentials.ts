@@ -1,16 +1,11 @@
-import * as Schema from "effect/Schema";
+import { z } from "zod";
 import { keyring } from "../model/auth.ts";
 import type { Agent } from "../config.ts";
 
 const encoder = new TextEncoder();
-const Id = Schema.String.check(Schema.isPattern(/^\d{17,20}$/));
-const credential = Schema.decodeUnknownSync(Schema.Struct({
-  token: Schema.String.check(Schema.isMaxLength(8192), Schema.isPattern(/^[^\s\0]+$/)),
-  application: Id,
-  bot: Id,
-}));
-
-export type DiscordCredential = Readonly<{ token: string; application: string; bot: string }>;
+const Id = z.string().regex(/^\d{17,20}$/);
+const Credential = z.strictObject({ token: z.string().max(8192).regex(/^[^\s\0]+$/), application: Id, bot: Id });
+export type DiscordCredential = z.infer<typeof Credential>;
 
 async function discordKeyring(directory: string) {
   const digest = await crypto.subtle.digest("SHA-256", encoder.encode(await Deno.realPath(directory)));
@@ -20,7 +15,7 @@ async function discordKeyring(directory: string) {
 export async function loadCredential(directory: string): Promise<DiscordCredential> {
   const source = await (await discordKeyring(directory)).getPassword();
   if (source === undefined) throw new Error("no Discord credential; run 'agc connect' first");
-  return credential(JSON.parse(source));
+  return Credential.parse(JSON.parse(source));
 }
 
 export async function saveCredential(directory: string, credential: DiscordCredential): Promise<void> {
@@ -57,11 +52,8 @@ export async function validateToken(token: string) {
   const { REST } = await import("@discordjs/rest");
   const rest = new REST({ version: "10" }).setToken(token);
   const [user, application] = await Promise.all([rest.get("/users/@me"), rest.get("/oauth2/applications/@me")]);
-  const identity = Schema.decodeUnknownSync(Schema.Struct({
-    id: Id,
-    username: Schema.String.check(Schema.isPattern(/\S/), Schema.isPattern(/^[^\0]+$/)),
-  }))(user);
-  const app = Schema.decodeUnknownSync(Schema.Struct({ id: Id }))(application);
+  const identity = z.object({ id: Id, username: z.string().regex(/\S/).regex(/^[^\0]+$/) }).parse(user);
+  const app = z.object({ id: Id }).parse(application);
   return { bot: identity.id, application: app.id, botName: identity.username };
 }
 

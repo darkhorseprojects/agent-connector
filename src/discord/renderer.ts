@@ -1,22 +1,19 @@
-import * as Schema from "effect/Schema";
+import { z } from "zod";
 import { splitDiscordMessages } from "./format.ts";
 import type { Delivery } from "../store.ts";
-const Id = Schema.Number.check(Schema.isInt(), Schema.isBetween({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }));
-const Coordinate = Schema.Number.check(
-  Schema.isInt(),
-  Schema.isBetween({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER }),
-);
-const optionalText = Schema.optional(Schema.String);
-const status = Schema.Literals(["complete", "tools", "refused", "truncated", "blocked", "invalid"]);
-const identity = {
+const Coordinate = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
+const Id = Coordinate.min(1);
+const optionalText = z.string().optional();
+const committed = {
   run: Id,
   branch: Id,
-  execution: Schema.String,
-  persist: Schema.Boolean,
-  author: Schema.String,
-  at: Schema.String,
+  execution: z.string(),
+  persist: z.boolean(),
+  author: z.string(),
+  at: z.string(),
   sequence: Id,
-  world: Schema.Struct({
+  event: Id.nullable(),
+  world: z.strictObject({
     file: optionalText,
     path: optionalText,
     ref: optionalText,
@@ -24,66 +21,54 @@ const identity = {
     revision: optionalText,
   }),
 };
-const committed = { ...identity, event: Schema.NullOr(Id) };
 const response = {
-  text: Schema.String,
-  status,
-  usage: Schema.optional(Schema.Unknown),
-  message: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
+  text: z.string(),
+  status: z.enum(["complete", "tools", "refused", "truncated", "blocked", "invalid"]),
+  usage: z.unknown().optional(),
+  message: z.record(z.string(), z.unknown()).optional(),
 };
-const eventFields = {
-  start: { root: Schema.Boolean },
-  turn: { ...response, final: Schema.Boolean },
-  model: { ...response, role: Schema.Literals(["chat", "rerank"]), results: Schema.optional(Schema.Unknown) },
-  tool: { call: Id, code: Schema.String },
-  tool_result: { call: Id, ok: Schema.Boolean, text: Schema.String },
-  ambiguity: { call: Id, text: Schema.String },
-  error: { text: Schema.String },
-  saved: {
-    text: Schema.String,
-    ref: Schema.String,
-    before: optionalText,
-    after: Schema.String,
-    pushed: Schema.Boolean,
-  },
-};
-type Frame = {
-  [K in keyof typeof eventFields]:
-    & { type: K }
-    & Schema.Struct<typeof committed>["Type"]
-    & Schema.Struct<typeof eventFields[K]>["Type"];
-}[keyof typeof eventFields];
-export const decodeEvent = Schema.decodeUnknownSync(
-  Schema.Union(
-    Object.entries(eventFields).map(([type, fields]) =>
-      Schema.Struct({ type: Schema.Literal(type), ...committed, ...fields })
-    ),
-  ),
-  { onExcessProperty: "error" },
-) as (value: unknown) => Frame;
-const decodeResult = Schema.decodeUnknownSync(
-  Schema.Struct({
+const Turn = z.strictObject({ ...committed, ...response, type: z.literal("turn"), final: z.boolean() });
+const Event = z.discriminatedUnion("type", [
+  z.strictObject({ ...committed, type: z.literal("start"), root: z.boolean() }),
+  Turn,
+  z.strictObject({
     ...committed,
-    ...eventFields.turn,
-    type: Schema.Literal("turn"),
-    final: Schema.Literal(true),
-    start: Schema.NullOr(Id),
-    parent: Coordinate,
-    memory_range: Schema.Struct({ start: Coordinate, end: Coordinate }),
-    tool_usage: Coordinate,
-    context_unit: Schema.Literal("token-estimate"),
-    usage: Schema.Struct({ reported_total: Coordinate, unreported: Coordinate }),
+    ...response,
+    type: z.literal("model"),
+    role: z.enum(["chat", "rerank"]),
+    results: z.unknown().optional(),
   }),
-  { onExcessProperty: "error" },
-);
-type Anchor = Pick<Frame, "execution" | "sequence" | "event" | "persist" | "world" | "branch" | "author" | "at">;
+  z.strictObject({ ...committed, type: z.literal("tool"), call: Id, code: z.string() }),
+  z.strictObject({ ...committed, type: z.literal("tool_result"), call: Id, ok: z.boolean(), text: z.string() }),
+  z.strictObject({ ...committed, type: z.literal("ambiguity"), call: Id, text: z.string() }),
+  z.strictObject({ ...committed, type: z.literal("error"), text: z.string() }),
+  z.strictObject({
+    ...committed,
+    type: z.literal("saved"),
+    text: z.string(),
+    ref: z.string(),
+    before: optionalText,
+    after: z.string(),
+    pushed: z.boolean(),
+  }),
+]);
+const Result = Turn.extend({
+  final: z.literal(true),
+  start: Id.nullable(),
+  parent: Coordinate,
+  memory_range: z.strictObject({ start: Coordinate, end: Coordinate }),
+  tool_usage: Coordinate,
+  context_unit: z.literal("token-estimate"),
+  usage: z.strictObject({ reported_total: Coordinate, unreported: Coordinate }),
+});
+type Anchor = z.infer<z.ZodObject<typeof committed>>;
 
 export class DiscordRenderer {
   #root?: string;
 
   event(value: unknown, terminal = false) {
-    const result = terminal ? decodeResult(value) : undefined;
-    const event = result ?? decodeEvent(value);
+    const result = terminal ? Result.parse(value) : undefined;
+    const event = result ?? Event.parse(value);
     if (result && this.#root !== undefined && result.execution !== this.#root) {
       throw new Error("terminal result has the wrong execution");
     }
