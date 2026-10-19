@@ -17,6 +17,9 @@ const identity = {
   branch: Id,
   execution: Schema.String,
   persist: Schema.Boolean,
+  author: Schema.String,
+  at: Schema.String,
+  sequence: Id,
   world: Schema.Struct({
     file: nullableText,
     path: nullableText,
@@ -25,7 +28,7 @@ const identity = {
     revision: nullableText,
   }),
 };
-const committed = { ...identity, sequence: Id, event: Schema.NullOr(Id), created_at: Schema.String };
+const committed = { ...identity, event: Schema.NullOr(Id) };
 const response = {
   text: Schema.String,
   reasoning: nullableText,
@@ -78,14 +81,12 @@ export const decodeEvent = Schema.decodeUnknownSync(
 );
 const decodeResult = Schema.decodeUnknownSync(
   Schema.Struct({
-    ...identity,
+    ...committed,
     text: Schema.String,
     status,
     start: Schema.NullOr(Id),
-    event: Schema.NullOr(Id),
     parent: Coordinate,
     memory_range: Schema.Struct({ start: Coordinate, end: Coordinate }),
-    created_at: Schema.String,
     tool_usage: Coordinate,
     context_unit: Schema.Literal("token-estimate"),
     usage: Schema.Struct({ reported_total: Coordinate, unreported: Coordinate }),
@@ -93,7 +94,7 @@ const decodeResult = Schema.decodeUnknownSync(
   { onExcessProperty: "error" },
 );
 type Frame = ReturnType<typeof decodeEvent>;
-type Anchor = Pick<Frame, "execution" | "sequence" | "persist" | "world" | "branch">;
+type Anchor = Pick<Frame, "execution" | "sequence" | "event" | "persist" | "world" | "branch" | "author" | "at">;
 
 export class DiscordRenderer {
   #root?: string;
@@ -171,15 +172,14 @@ export class DiscordRenderer {
     if (this.#root !== undefined && result.execution !== this.#root) {
       throw new Error("terminal result has the wrong execution");
     }
-    const anchor = { ...result, sequence: result.event ?? 0 };
-    if (!this.#final.has(result.execution)) await this.#send(result.text, anchor, "result");
+    if (!this.#final.has(result.execution)) await this.#send(result.text, result, "result");
     await this.#send(
       result.persist
         ? `-# result #${result.event} · start #${result.start} · parent ${
           result.parent || "none"
-        } · memory [${result.memory_range.start},${result.memory_range.end}] · ${result.created_at}`
+        } · memory [${result.memory_range.start},${result.memory_range.end}]`
         : "-# temporary result · no durable history",
-      anchor,
+      result,
       "coordinates",
     );
   }
@@ -194,10 +194,12 @@ export class DiscordRenderer {
   async #send(text: string, event: Anchor, part: string): Promise<void> {
     if (!text.trim()) return;
     const world = event.world;
-    const footer = `-# self ${event.branch}:${event.execution.slice(0, 6)}${event.persist ? "" : " · temporary"}${
+    const footer = `-# ${event.event === null ? `${event.execution}:${event.sequence}` : `#${event.event}`} · author=${
+      JSON.stringify(event.author)
+    } · ${event.at} · self ${event.branch}:${event.execution.slice(0, 6)}${event.persist ? "" : " · temporary"}${
       world.ref ? ` · ${world.ref}` : ""
     }${world.revision ? ` @ ${world.revision.slice(0, 7)}` : " · unsaved"}`;
-    const messages = splitDiscordMessages(`${text}\n\n${footer}`);
+    const messages = splitDiscordMessages(text, 2000 - footer.length - 2).map((message) => `${message}\n\n${footer}`);
     if (this.#sent + messages.length > this.maximum) throw new Error("agent output exceeds configured message limit");
     for (const [index, message] of messages.entries()) {
       await this.target.send(options(message), `${event.execution}:${event.sequence}:${part}:${index}`, event.persist);

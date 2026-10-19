@@ -275,6 +275,8 @@ export async function runConnector(options: { token: string; config: ConnectorCo
         ),
       }),
       request: id,
+      author: member,
+      at: source.createdAt.toISOString(),
     });
     signal.throwIfAborted();
     const admission = store.admit(
@@ -583,7 +585,7 @@ async function execute(
         records.push({
           key: `request:${item.id}`,
           author: item.context.member,
-          at: item.createdAt,
+          at: JSON.parse(item.input).at,
           text: `[Interrupted input; not proof of execution]\n${item.input}`,
         });
       }

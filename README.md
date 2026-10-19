@@ -133,8 +133,10 @@ sources together. Embedded proxy libraries materialize only inside the deploymen
 ## Configuration
 
 Connector requires the durable JSON application contract: discovery advertises `input/output: json`, `durable: true` and
-`record: true`. Inputs are one frozen `{text|code, images?, request, ...input options}` envelope. Raw/non-durable
-targets and templated input remapping are no longer supported; PA itself still accepts opaque bytes.
+`record: true`. Inputs are one frozen `{text|code, images?, request, author, at, ...input options}` envelope. Connector
+supplies the authenticated member ID and original Discord occurrence time, not ledger ingestion time; options cannot
+override them. Raw/non-durable targets and templated input remapping are unsupported; PA itself still accepts opaque
+bytes.
 
 A deployment may supply an explicit environment, such as `JANET_PATH` for a nonstandard module tree. `user.config`
 overrides whole top-level configuration fields. An explicit user capability map replaces the agent's map; it does not
@@ -158,9 +160,10 @@ invoker-protected immutable view. Changed deployment definitions stop automatic 
 ## Delivery and safety
 
 Complete model rounds render as they arrive: quoted reasoning, fenced source/results, refusal/truncation/filter status,
-structured content and auxiliary outcomes. Parallel selves are included, with source/ref/revision footers. Delivery keys
-are execution-qualified; temporary content is never written into delivery intents. Terminal output does not repeat an
-already delivered answer. Reattachment replays committed pages while reusing durable delivery acknowledgments.
+structured content and auxiliary outcomes. Parallel selves are included. Every delivered item carries its ID, author,
+occurrence timestamp and source/ref/revision footer. Temporary IDs and delivery keys are execution-qualified; temporary
+content is never written into delivery intents. Terminal output does not repeat an already delivered answer.
+Reattachment replays committed pages while reusing durable delivery acknowledgments.
 
 A send intent without acknowledgment is ambiguous and is not blindly resent. Arbitrary capability mutations have no
 general exactly-once guarantee; inspect receipts before deliberate repetition. Controlled observer cleanup stops new
@@ -171,8 +174,9 @@ Private `.agc/requests.db` owns admissions, scopes, lifecycle diagnostics and de
 `agc incident ID DIRECTORY` reads failure/detachment details from that deployment ledger. Historical operator JSONL logs
 are not deleted, but new failures have one canonical receipt rather than a second log writer. Autocomplete failures are
 reported to stderr. Zinc owns conversation/history records, world files and retrieval assets separately. Both databases
-use fresh schema version 1; stale layouts require a fresh deployment, not migration. Incident details can contain
-private conversation data. The optional latency profiler remains removed.
+remain schema version 1. Stale layouts and persistent admissions missing author/source-time provenance are rejected;
+preserve those stores and explicitly provision a fresh deployment. There is no migration or synthesized historical
+timestamp. Incident details can contain private conversation data. The optional latency profiler remains removed.
 
 The invoker owns OS isolation, aggregate quotas and termination. Protect runtime libraries, credentials, private storage
 and Git metadata. A scoped proxy is not protection against arbitrary hostile same-user code with access to its private

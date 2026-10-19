@@ -95,7 +95,11 @@ export class Store {
       }
     }
     try {
-      this.#db.prepare("SELECT persistent FROM requests LIMIT 0").all();
+      if (
+        this.#db.prepare(
+          "SELECT 1 FROM requests WHERE persistent=1 AND (json_type(input,'$.author') IS NOT 'text' OR json_type(input,'$.at') IS NOT 'text') LIMIT 1",
+        ).get()
+      ) throw new Error("request provenance missing");
     } catch {
       this.#db.close();
       throw new Error("incompatible Connector ledger; preserve it and provision a fresh deployment");

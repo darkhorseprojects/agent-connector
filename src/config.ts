@@ -143,7 +143,16 @@ export function emptyConfig(): string {
 
 export function configureParameters(agent: Agent, source: unknown): void {
   const description = decodeDescription(source);
-  for (const [name, type] of Object.entries({ text: "string", code: "string", request: "string", images: "array" })) {
+  for (
+    const [name, type] of Object.entries({
+      text: "string",
+      code: "string",
+      request: "string",
+      images: "array",
+      author: "string",
+      at: "string",
+    })
+  ) {
     if ((description.schema.input[name] as { type?: unknown })?.type !== type) {
       throw new TypeError(`application lacks inquiry field: ${name}`);
     }
