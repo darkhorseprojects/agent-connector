@@ -38,10 +38,76 @@ jobs:
       - name: Check sources
         if: matrix.id == 'linux-x86_64'
         working-directory: agent-connector
-        run: deno task check
+        run: |
+          deno task check
+          deno eval '
+          import assert from "node:assert/strict";
+          import {DatabaseSync} from "node:sqlite";
+          import {Store} from "./src/store.ts";
+          import {splitDiscordMessages} from "./src/discord/format.ts";
+          import {parseConfig,configureParameters,optionValues,invocationConfig} from "./src/config.ts";
+          const directory=Deno.makeTempDirSync({dir:".",prefix:".verify-"});
+          const limits={pending_requests:32,lifetime_ms:60000,stop_ms:100,rpc_bytes:8192,output_messages:3,grant_lifetime_ms:60000};
+          let store=new Store({directory,limits});
+          try {
+            const context={application:"111111111111111111",policy:"test",member:"222222222222222222",channel:"333333333333333333",message:"444444444444444444"};
+            const base={deployment:JSON.stringify({models:[]}),grantExpiresAt:Date.now()+60000,context,
+              input:JSON.stringify({author:context.member,at:"2026-01-01T00:00:00.000Z",text:"hello"}),persistent:true,overrides:{},
+              source:{command:false,view:"agent",replace:true,createThread:false}};
+            const a=store.admit({...base,id:"a"},"a");
+            assert.equal(store.admit({...base,id:"ignored"},"a").id,"a");
+            store.event(a.id,"invocation_attempted");
+            const grant=store.grant(a.id);assert.equal(store.grant(a.id).scope,grant.scope);
+            store.catalog(grant.scope,"text",{data:[1]});assert.deepEqual(store.catalog(grant.scope,"text",{data:[2]}),{data:[1]});
+            const b=store.admit({...base,id:"b",context:{...context,message:"444444444444444445"}},"b");
+            assert.equal(store.open().find(r=>r.id===b.id).ready,false);assert.throws(()=>store.authority(grant.scope));
+            store.event(a.id,"failure",{code:"known"},{message:"retained"});
+            assert.equal(store.open().find(r=>r.id===b.id).ready,false);
+            store.event(a.id,"cancelled");assert.equal(store.open().find(r=>r.id===b.id).ready,true);
+            const messages=[{key:"one",persistent:true,content:"answer"}];const signal=new AbortController().signal;
+            assert.equal(store.deliveries(b.id,messages,context.channel,signal).next().value.content,"answer");
+            assert.throws(()=>[...store.deliveries(b.id,messages,context.channel,signal)],/AMBIGUOUS/);
+            store.event(b.id,"delivery_ack",{key:"one",message:"555555555555555555"});
+            assert.deepEqual([...store.deliveries(b.id,messages,context.channel,signal)],[]);store.event(b.id,"delivered");
+            store.admit({...base,id:"c",source:{...base.source,replace:false}},"c");
+            assert.throws(()=>store.deliveries("c",Array.from({length:4},(_,i)=>({key:String(i),persistent:true,content:"x"})),context.channel,signal).next(),/message limit/);
+            assert.equal(store.last("c","delivery_attempt"),undefined);
+            const batch=store.deliveries("c",[{key:"first",persistent:true,content:"x"},{key:"second",persistent:true,content:"y"}],context.channel,signal);
+            batch.next();const concurrent=new Store({directory,limits});
+            try {assert.throws(()=>concurrent.deliveries("c",[{key:"first",persistent:true,content:"x"}],context.channel,signal).next(),/AMBIGUOUS/)} finally {concurrent.close()}
+            store.event("c","delivery_ack",{key:"first"});store.event("c","abort_requested");
+            assert.throws(()=>batch.next(),/interrupted/);assert.equal(store.last("c","delivery_attempt","key","second"),undefined);
+            store.admit({...base,id:"temporary",persistent:false,input:JSON.stringify({text:"PRIVATE_INPUT"})},"private");
+            store.deliveries("temporary",[{key:"private",persistent:false,content:"PRIVATE_OUTPUT"}],context.channel,signal).next();
+            store.event("temporary","detached",{code:"timeout"},{message:"PRIVATE_ERROR",detail:"PRIVATE_TRACE"});
+            store.close();store=new Store({directory,limits});store.recover();
+            const db=new DatabaseSync(`${directory}/.agc/requests.db`,{readOnly:true});
+            assert(!JSON.stringify(db.prepare("SELECT * FROM request_events").all()).includes("PRIVATE_"));
+            assert.equal(db.prepare("SELECT input FROM requests WHERE id=?").get("temporary").input,null);
+            assert.equal(db.prepare("PRAGMA integrity_check").get().integrity_check,"ok");db.close();
+            const deployment=parseConfig(JSON.stringify({version:1,limits,policies:{},agents:{test:{program:{sourceDir:".",entryModule:"x",entry:"self"},
+              limits:{frameBytes:8192,depth:32,admissionSeconds:2},config:{output:10},options:["config.output","input.persist"]}}}),directory).agents.test;
+            const agent=configureParameters(deployment,{input:"json",output:"json",durable:true,record:true,contract:"inquiry-v2",parameters:[
+              {name:"output",path:"config.output",type:"integer",minimum:1,maximum:10,default:10,description:"Output"},
+              {name:"persist",path:"input.persist",type:"boolean",default:true,description:"Persistence"}]});
+            const options=optionValues(agent,{output:4,persist:false});
+            assert.equal(invocationConfig(agent,{},options).output,4);
+            assert.equal(invocationConfig(agent,{},options,"agent","input").persist,false);assert.equal(agent.config.output,10);
+            assert.throws(()=>optionValues(agent,{output:11}));
+            for(const maximum of [16,32,64,127,2000]) for(const text of ["😀".repeat(5000),"> "+"quoted ".repeat(1000),"```js\n"+"code\n".repeat(1000)+"```","~~~\n"+"word ".repeat(1000),"a\n\n".repeat(1000)]) {
+              assert(splitDiscordMessages(text,maximum).every(part=>part.length<=maximum&&part.isWellFormed()));
+            }
+          } finally {store.close();Deno.removeSync(directory,{recursive:true});}
+          '
       - name: Compile
         working-directory: agent-connector
         run: deno task compile
+      - name: Check compiled executable
+        working-directory: agent-connector
+        shell: python
+        run: |
+          import os, subprocess
+          subprocess.run(["dist/agc.exe" if os.name == "nt" else "dist/agc", "--version"], check=True)
       - name: Package
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         working-directory: agent-connector

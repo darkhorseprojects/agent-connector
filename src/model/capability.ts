@@ -92,6 +92,5 @@ export async function model(
   const data = Catalog.parse(JSON.parse(text)).data.filter((model) => allowed.has(`openrouter:${model.id}`));
   if (modality === "text") z.array(TextModel).parse(data);
   store.authority(scope);
-  store.catalog(scope, modality, { data });
-  return { status: 200, body: JSON.stringify({ data }) };
+  return { status: 200, body: JSON.stringify(store.catalog(scope, modality, { data })) };
 }

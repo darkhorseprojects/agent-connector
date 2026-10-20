@@ -13,11 +13,11 @@ import {
 import { ByteSliceStream } from "@std/streams/byte-slice-stream";
 import { z } from "zod";
 import { runAgent } from "./agent.ts";
-import { type ConnectorConfig, optionValues } from "./config.ts";
+import { type ConnectorConfig, invocationConfig, optionValues } from "./config.ts";
 import { deriveThreadTitle } from "./discord/format.ts";
 import { DiscordRenderer } from "./discord/renderer.ts";
 import { route, selectPolicy } from "./route.ts";
-import { type Admission, Store } from "./store.ts";
+import { type Request, Store } from "./store.ts";
 
 const Id = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
 
@@ -96,7 +96,7 @@ export async function runConnector(options: { token: string; config: ConnectorCo
       ]);
       if (!abort) {
         occupied++;
-        store.event(admission.id, "observing");
+        store.event(admission.id, "preparation_started");
       }
       const done = execute(admission, config, client, store, sessions, observing, abort)
         .catch(console.error).finally(() => {
@@ -213,7 +213,7 @@ export async function runConnector(options: { token: string; config: ConnectorCo
       } else {
         const id = action === "queue" ? source.options.getString("request", true) : undefined;
         const targets = requests.filter((item) =>
-          id ? item.id === id : item.source.replace || !!item.facts.observing || !!item.facts.thread_attempt
+          id ? item.id === id : item.source.replace || !!item.facts.preparation_started || !!item.facts.thread_attempt
         );
         if (id && !targets.length) throw new Error("Request is not in your queue.");
         for (const item of targets) store.event(item.id, "abort_requested", { member });
@@ -244,6 +244,7 @@ export async function runConnector(options: { token: string; config: ConnectorCo
     }
     const preferences = { ...sessions.get(session) };
     const overrides = optionValues(policy, { ...preferences, ...values });
+    const inputOptions = invocationConfig(policy, {}, overrides, "agent", "input");
     if (command && action === "agent" && !request.input && !image) {
       for (const name of Object.keys(values)) {
         const field = policy.parameters[name];
@@ -263,33 +264,33 @@ export async function runConnector(options: { token: string; config: ConnectorCo
     if (command && action === "queue" && !request.input && !image) {
       throw new Error("Provide a prompt or image to queue.");
     }
-    let kind: Admission["source"]["kind"] = "text";
+    let view: Request["source"]["view"] = "agent";
     let code: string | undefined;
     const opening = /^(`{3,})janet[ \t]*(?:\r?\n|$)/.exec(request.input);
     const closing = opening && new RegExp("^[ \\t]*`{" + opening[1].length + ",}[ \\t]*$", "m");
     const fenced = /^(`{3,})janet[ \t]*\r?\n([\s\S]*?)\r?\n\1[ \t]*$/.exec(request.input);
     if (fenced && !closing!.test(fenced[2])) {
       if (!fenced[2].trim()) throw new Error("The Janet block is empty.");
-      kind = "code";
+      view = "user";
       code = fenced[2];
     } else if (opening && !closing!.test(request.input.slice(opening[0].length))) {
       throw new Error("Close the standalone Janet block before sending it.");
     }
     if (command && action === "save") {
-      kind = "save";
+      view = "user";
       const settings = source.options.data.filter((item) => ["call", "branch", "merge", "push"].includes(item.name))
         .map((item) => `:${item.name} ${JSON.stringify(item.value)}`);
       code = `(save ${JSON.stringify(source.options.getString("message", true))} {${settings.join(" ")}})`;
     }
-    if (kind !== "text") {
+    if (view === "user") {
       if (!policy.user?.members.includes(member)) throw new Error("Direct execution is not granted to you here.");
       if (attachments.length) throw new Error("Direct execution does not accept images.");
     }
     const prompt = request.input || "Describe the attached image.";
     const id = crypto.randomUUID();
     const input = JSON.stringify({
-      ...overrides.input,
-      ...(kind !== "text" ? { code } : {
+      ...inputOptions,
+      ...(view === "user" ? { code } : {
         text: prompt,
         images: await loadImages(
           attachments,
@@ -308,13 +309,15 @@ export async function runConnector(options: { token: string; config: ConnectorCo
         grantExpiresAt: Date.now() + config.limits.grant_lifetime_ms,
         context,
         input,
-        persistent: overrides.input.persist !== false,
-        overrides: overrides.config,
+        persistent: inputOptions.persist !== false,
+        overrides: Object.fromEntries(
+          Object.entries(overrides).filter(([name]) => policy.parameters[name].path[0] === "config"),
+        ),
         source: {
           command,
-          kind,
+          view,
           replace: action !== "queue",
-          preferences,
+          preferences: request.createThread ? preferences : undefined,
           parent,
           createThread: request.createThread,
         },
@@ -359,7 +362,7 @@ export async function runConnector(options: { token: string; config: ConnectorCo
 }
 
 async function execute(
-  admission: Admission,
+  admission: Request,
   config: ConnectorConfig,
   client: Client,
   store: Store,
@@ -390,11 +393,11 @@ async function execute(
       agent: policy,
       context,
       override: admission.overrides,
-      view: admission.source.kind === "text" ? "agent" as const : "user" as const,
+      view: admission.source.view,
       signal,
     };
     if (abort) {
-      if (admission.facts.started) {
+      if (admission.facts.invocation_attempted) {
         const receipt = z.object({ run: Id, state: z.enum(["cancelled", "completed"]) }).parse(
           await runAgent({
             ...invocation,
@@ -406,7 +409,7 @@ async function execute(
       } else store.event(admission.id, "cancelled");
       return;
     }
-    if (!admission.persistent && admission.facts.started) {
+    if (!admission.persistent && admission.facts.invocation_attempted) {
       const rows = z.array(z.object({ request: z.string(), run: Id, state: z.string() })).parse(
         await runAgent({ ...invocation, input: JSON.stringify({ request: admission.id }), entry: "pending" }),
       );
@@ -424,7 +427,7 @@ async function execute(
     }
     if (admission.input === null) throw new Error("Temporary input is unavailable");
     const input = JSON.parse(admission.input);
-    if (admission.source.kind !== "text" && !policy.user?.members.includes(admission.context.member)) {
+    if (admission.source.view === "user" && !policy.user?.members.includes(admission.context.member)) {
       throw new Error("Saved user authority revoked");
     }
     if (admission.source.createThread && !admission.facts.thread_ready) {
@@ -458,7 +461,7 @@ async function execute(
       const session = JSON.stringify([context.application, context.policy, context.member, context.channel]);
       if (!sessions.has(session)) sessions.set(session, { ...admission.source.preferences });
     }
-    if (admission.persistent && !admission.facts.started) {
+    if (admission.persistent && !admission.facts.invocation_attempted) {
       const origin = await client.channels.fetch(admission.context.channel);
       if (!origin?.isTextBased() || !("messages" in origin)) throw new Error("History source is unavailable");
       const lane = JSON.stringify([context.policy, context.member, context.channel]);
@@ -505,7 +508,7 @@ async function execute(
     const renderer = new DiscordRenderer();
     signal.throwIfAborted();
     if (store.last(admission.id, "abort_requested")) return;
-    store.event(admission.id, "started");
+    store.event(admission.id, "invocation_attempted");
     await runAgent({
       ...invocation,
       context,
@@ -521,12 +524,9 @@ async function execute(
           const { frame, messages } = renderer.event(event.value, event.type === "result");
           if (frame.type === "start" && frame.root && frame.persist) {
             branch = frame.branch;
-            store.event(admission.id, "attached", { run: frame.run, branch });
+            store.event(admission.id, "application_accepted", { run: frame.run, branch });
           }
-          for (const message of store.deliveries(admission.id, messages)) {
-            signal.throwIfAborted();
-            if (store.last(admission.id, "abort_requested")) throw new Error("Observation interrupted before delivery");
-            store.event(admission.id, "delivery_attempt", { ...message, channel: context.channel });
+          for (const message of store.deliveries(admission.id, messages, context.channel, signal)) {
             const sent = await destination.send({ content: message.content, allowedMentions: { parse: [] } });
             store.event(admission.id, "delivery_ack", { key: message.key, message: sent.id });
           }
@@ -541,13 +541,11 @@ async function execute(
     store.event(
       admission.id,
       abort ||
-        timeout && policy && store.last(admission.id, "started") && Date.now() < admission.grantExpiresAt
+        timeout && policy && store.last(admission.id, "invocation_attempted") && Date.now() < admission.grantExpiresAt
         ? "detached"
         : "failure",
       {
         stage,
-        message: String(error),
-        detail: traceback,
         branch,
         code: abort
           ? "AbortUnconfirmed"
@@ -556,6 +554,7 @@ async function execute(
           : "UnknownFailure",
         retryAt: Date.now() + 30000,
       },
+      { message: String(error), detail: traceback },
     );
     console.error(`[${admission.id}] ${error}\nInspect with: agc incident ${admission.id}`);
     if (!abort) {

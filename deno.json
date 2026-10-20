@@ -10,7 +10,6 @@
     "@discordjs/rest": "npm:@discordjs/rest@2.6.3",
     "discord-api-types/v10": "npm:discord-api-types@0.38.53/v10",
     "@napi-rs/keyring": "npm:@napi-rs/keyring@2.1.0",
-    "@std/path": "jsr:@std/path@1.1.6",
     "@std/streams/byte-slice-stream": "jsr:@std/streams@1.2.0/byte-slice-stream",
     "@std/yaml": "jsr:@std/yaml@1.2.0",
     "discord.js": "npm:discord.js@14.27.0",

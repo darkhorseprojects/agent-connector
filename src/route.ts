@@ -2,7 +2,6 @@ import type { Message } from "discord.js";
 import type { ConnectorConfig, InvocationContext } from "./config.ts";
 
 export type RoutedRequest = Readonly<{
-  policy: string;
   input: string;
   createThread: boolean;
 }>;
@@ -33,6 +32,6 @@ export function route(
   return selected.policy &&
       (input || config.agents[selected.policy].images &&
           message.attachments.some((attachment) => attachment.contentType?.startsWith("image/")))
-    ? { policy: selected.policy, input, createThread: selected.channel && parent === undefined }
+    ? { input, createThread: selected.channel && parent === undefined }
     : null;
 }

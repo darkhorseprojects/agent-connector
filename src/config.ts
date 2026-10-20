@@ -1,4 +1,4 @@
-import { isAbsolute, resolve } from "@std/path";
+import { isAbsolute, resolve } from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
 import { z } from "zod";
 
@@ -83,7 +83,7 @@ const Description = z.strictObject({
 export type Deployment = ReturnType<typeof parseConfig>["agents"][string];
 export type Agent = ReturnType<typeof configureParameters>;
 export type Limits = z.infer<typeof Root>["limits"];
-export type Overrides = readonly (readonly [readonly string[], unknown])[];
+export type Overrides = Readonly<Record<string, unknown>>;
 export type ConnectorConfig = Omit<ReturnType<typeof parseConfig>, "agents"> & {
   agents: Record<string, Agent>;
   identity: { application: string; bot: string };
@@ -185,22 +185,14 @@ export function configureParameters(agent: Deployment, source: unknown) {
   return { ...agent, parameters, profileField: profile?.field };
 }
 
-export function optionValues(agent: Agent, values: Readonly<Record<string, unknown>>) {
-  const input: Record<string, unknown> = Object.create(null);
-  const config: [string[], unknown][] = [];
-  for (const [name, supplied] of Object.entries(values)) {
-    const field = agent.parameters[name];
-    if (!field) throw new TypeError(`unknown option: ${name}`);
-    const value = field.schema.parse(supplied);
-    const [target, ...path] = field.path;
-    if (target === "config") config.push([path, value]);
-    else {
-      let object = input;
-      for (const key of path.slice(0, -1)) object = (object[key] ??= Object.create(null)) as Record<string, unknown>;
-      object[path.at(-1)!] = value;
-    }
-  }
-  return { input, config };
+export function optionValues(agent: Agent, values: Overrides): Overrides {
+  return Object.fromEntries(
+    Object.entries(values).map(([name, value]) => {
+      const field = agent.parameters[name];
+      if (!field) throw new TypeError(`unknown option: ${name}`);
+      return [name, field.schema.parse(value)];
+    }),
+  );
 }
 
 export function expandTemplate(value: unknown, variables: Readonly<Record<string, unknown>>): unknown {
@@ -225,17 +217,26 @@ export function expandTemplate(value: unknown, variables: Readonly<Record<string
 }
 
 export function invocationConfig(
-  agent: Deployment & { profileField?: string },
+  agent: Deployment & { profileField?: string; parameters?: Agent["parameters"] },
   variables: Readonly<Record<string, unknown>>,
-  override: Overrides = [],
+  override: Overrides = {},
   view: "agent" | "user" = "agent",
+  target: "input" | "config" = "config",
 ): Record<string, unknown> {
-  const config = expandTemplate((view === "user" ? agent.user! : agent).config, variables) as Record<string, unknown>;
-  for (const [path, value] of override) {
+  const config = target === "input"
+    ? Object.create(null)
+    : expandTemplate((view === "user" ? agent.user! : agent).config, variables) as Record<string, unknown>;
+  for (const [name, supplied] of Object.entries(override)) {
+    const field = agent.parameters?.[name];
+    if (!field) throw new TypeError(`unknown option: ${name}`);
+    const [destination, ...path] = field.path;
+    if (destination !== target) continue;
     let object = config;
     for (const key of path.slice(0, -1)) object = (object[key] ??= Object.create(null)) as Record<string, unknown>;
-    object[path.at(-1)!] = value;
+    object[path.at(-1)!] = field.schema.parse(supplied);
   }
-  if (view === "user" && agent.profileField) config[agent.profileField] = invocationConfig(agent, variables, override);
+  if (target === "config" && view === "user" && agent.profileField) {
+    config[agent.profileField] = invocationConfig(agent, variables, override);
+  }
   return config;
 }

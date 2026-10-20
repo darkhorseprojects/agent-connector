@@ -25,11 +25,17 @@ lazily loaded native keyring package and minifies the embedded JavaScript.
 Replacement edges own interruption ancestry, request-bound scopes derive authority from admissions, and one awaited
 delivery path handles emitted and terminal turns using the same receipt keys.
 
-Zod replaces Effect Schema. Configured parameters own their validators and parsed override paths. Private capability
-calls carry structured JSON directly, and bounded reads detect overflow instead of clipping responses. The ledger owns
-one immutable admission metadata envelope with separate input payloads and queries delivery receipts by key.
+Zod replaces Effect Schema. Configured parameters own their validators and paths. Validated named options are retained
+directly and materialized through one path implementation. Private capability calls carry structured JSON directly, and
+bounded reads detect overflow instead of clipping responses. The ledger owns one immutable admission metadata envelope
+with separate input payloads and queries delivery receipts by key.
 
-The request ledger is schema version 5. Preserve old stores and provision a fresh deployment; there is no migration or
+Delivery batch preflight and per-send atomic intent reservation belong to the store. Typed control receipts carry
+optional private payloads, which are discarded wholesale for temporary requests. Lifecycle facts distinguish
+preparation, invocation attempts and application acceptance. Capability opens no longer acquire a schema write lock on
+an initialized ledger. Discord formatting uses one forward cursor with bounded fence and quote continuation state.
+
+The request ledger is schema version 6. Preserve old stores and provision a fresh deployment; there is no migration or
 compatibility adapter. Install matching PA, Connector libraries and Zinc sources.
 
 CI checks sources once and builds three platforms for ordinary changes; tags and manual runs build all six. Dependencies

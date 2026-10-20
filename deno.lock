@@ -1,8 +1,6 @@
 {
   "version": "5",
   "specifiers": {
-    "jsr:@std/internal@^1.0.14": "1.0.14",
-    "jsr:@std/path@1.1.6": "1.1.6",
     "jsr:@std/streams@1.2.0": "1.2.0",
     "jsr:@std/yaml@1.2.0": "1.2.0",
     "npm:@discordjs/rest@2.6.3": "2.6.3",
@@ -12,15 +10,6 @@
     "npm:zod@4.6.7": "4.6.7"
   },
   "jsr": {
-    "@std/internal@1.0.14": {
-      "integrity": "291516b3d4c35024d6ffbc0a9df5bf4c64116e05b50012cf846710152d2ffdf7"
-    },
-    "@std/path@1.1.6": {
-      "integrity": "c68485c2a4dfbb5ae3cc74fae4e8c4e5d874cf8a8ed12927917235c758b46cbe",
-      "dependencies": [
-        "jsr:@std/internal"
-      ]
-    },
     "@std/streams@1.2.0": {
       "integrity": "256b934254778f2bf45f5713b934209ff29e9b4b7fd4ec095219966813758c5f"
     },
@@ -246,7 +235,6 @@
   },
   "workspace": {
     "dependencies": [
-      "jsr:@std/path@1.1.6",
       "jsr:@std/streams@1.2.0",
       "jsr:@std/yaml@1.2.0",
       "npm:@discordjs/rest@2.6.3",

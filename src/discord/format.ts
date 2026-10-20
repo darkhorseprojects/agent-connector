@@ -3,81 +3,67 @@ type Fence = Readonly<{ marker: string; opening: string }>;
 export function splitDiscordMessages(text: string, maximum = 2000): string[] {
   if (!Number.isSafeInteger(maximum) || maximum < 16) throw new RangeError("maximum must be an integer of at least 16");
   const messages: string[] = [];
-  const markers: { start: number; end: number; complete: boolean; fence?: Fence }[] = [];
   let fence: Fence | undefined;
-  for (const match of text.matchAll(/(?:^|(?<=\n)) {0,3}(`{3,}|~{3,})([^\r\n]*)(?:\r?\n|$)/g)) {
-    const [line, marker, info] = match;
-    if (fence) {
-      if (marker[0] !== fence.marker[0] || marker.length < fence.marker.length || !/^[ \t]*$/.test(info)) continue;
-      fence = undefined;
-    } else {
-      if (marker[0] === "`" && info.includes("`")) continue;
-      const opening = line.replace(/\r?\n$/, "");
-      if (opening.length + 2 * marker.length + 4 <= maximum) fence = { marker, opening };
-    }
-    markers.push({ start: match.index, end: match.index + line.length, complete: line.endsWith("\n"), fence });
-  }
-  const finalFence = fence;
-  fence = undefined;
-  let offset = 0;
-  let markerIndex = 0;
   let quote = "";
-  while (text.trim()) {
+  let offset = 0;
+  let lineEnd = 0;
+  while (offset < text.length) {
     if (fence) {
-      const closing = text.match(/^(?:[ \t]*\r?\n)* {0,3}(`+|~+)[ \t]*(?:\r?\n[ \t]*)*$/);
+      const closing = text.slice(offset).match(/^(?:[ \t]*\r?\n)* {0,3}(`+|~+)[ \t]*(?:\r?\n[ \t]*)*$/);
       if (closing && closing[1][0] === fence.marker[0] && closing[1].length >= fence.marker.length) break;
     }
     const prefix = fence ? `${fence.opening}\n` : quote;
-    const preview = prefix + text;
-    const final = preview + (finalFence ? `${preview.endsWith("\n") ? "" : "\n"}${finalFence.marker}` : "");
-    if (final.length <= maximum) {
-      messages.push(final);
+    let chunk = "";
+    while (offset < text.length) {
+      const start = offset === 0 || text[offset - 1] === "\n";
+      if (offset >= lineEnd) {
+        const newline = text.indexOf("\n", offset);
+        lineEnd = newline < 0 ? text.length : newline + 1;
+      }
+      const line = text.slice(offset, lineEnd);
+      const marker = start && /^ {0,3}(`{3,}|~{3,})([^\r\n]*)(?:\r?\n|$)$/.exec(line);
+      let next = fence;
+      if (marker) {
+        if (fence) {
+          if (
+            marker[1][0] === fence.marker[0] && marker[1].length >= fence.marker.length && /^[ \t]*$/.test(marker[2])
+          ) next = undefined;
+        } else if (
+          !(marker[1][0] === "`" && marker[2].includes("`")) &&
+          line.trimEnd().length + 2 * marker[1].length + 4 <= maximum
+        ) {
+          next = { marker: marker[1], opening: line.replace(/\r?\n$/, "") };
+        }
+      }
+      const budget = maximum - prefix.length - chunk.length - (next ? next.marker.length + 1 : 0);
+      if (line.length <= budget) {
+        chunk += line;
+        offset = lineEnd;
+        fence = next;
+        quote = "";
+        if (
+          /^\r?\n$/.test(line) && chunk.length >= maximum / 2 &&
+          text.length - offset > maximum - prefix.length - chunk.length
+        ) break;
+        continue;
+      }
+      if (chunk && (chunk.length >= maximum / 2 || budget < 1 || marker && next !== fence)) break;
+      if (marker && next !== fence) throw new Error("code fence exceeds Discord message limit");
+      if (budget < 1) throw new Error("continuation exceeds Discord message limit");
+      const portion = line.slice(0, budget);
+      let cut = Math.max(portion.lastIndexOf(" "), portion.lastIndexOf("\t")) + 1;
+      if (cut < budget / 2) cut = budget;
+      if (lowSurrogate(line.charCodeAt(cut))) cut--;
+      if (!cut && chunk) break;
+      if (!cut) throw new Error("continuation exceeds Discord message limit");
+      if (start && !fence) quote = line.match(/^ {0,3}(?:>[ \t]?)+/)?.[0] ?? "";
+      chunk += line.slice(0, cut);
+      offset += cut;
       break;
     }
-    let budget = maximum - prefix.length - 1;
-    let cut = 0;
-    let content = "";
-    let next = markerIndex;
-    let nextFence: Fence | undefined = fence;
-    do {
-      if (budget < 1) throw new Error("code fence exceeds Discord message limit");
-      const portion = text.slice(0, budget);
-      const paragraph = [...portion.matchAll(/\r?\n[ \t]*\r?\n/g)].at(-1);
-      cut = paragraph ? paragraph.index + paragraph[0].length : 0;
-      if (cut < budget / 2) cut = portion.lastIndexOf("\n") + 1;
-      if (cut < budget / 2) {
-        const whitespace = [...portion.matchAll(/[ \t]+/g)].at(-1);
-        cut = whitespace ? whitespace.index + whitespace[0].length : 0;
-      }
-      if (cut < budget / 2) cut = budget;
-      next = markerIndex;
-      nextFence = fence;
-      while (next < markers.length && markers[next].start < offset + cut) {
-        const marker = markers[next];
-        if (marker.end > offset + cut) {
-          cut = marker.start - offset;
-          break;
-        }
-        if (!marker.complete) break;
-        nextFence = marker.fence;
-        next++;
-      }
-      if (lowSurrogate(text.charCodeAt(cut))) cut--;
-      if (!cut) throw new Error("code fence exceeds Discord message limit");
-      const raw = text.slice(0, cut);
-      content = prefix + raw + (nextFence ? `${raw.endsWith("\n") ? "" : "\n"}${nextFence.marker}` : "");
-      budget -= content.length - maximum;
-    } while (content.length > maximum);
+    if (!chunk) throw new Error("code fence exceeds Discord message limit");
+    const content = prefix + chunk + (fence ? `${chunk.endsWith("\n") ? "" : "\n"}${fence.marker}` : "");
     if (content.trim()) messages.push(content);
-    const raw = text.slice(0, cut);
-    const line = raw.slice(raw.lastIndexOf("\n") + 1);
-    quote = !nextFence && !raw.endsWith("\n")
-      ? ((raw.includes("\n") ? "" : quote) + line).match(/^ {0,3}(?:>[ \t]?)+/)?.[0] ?? ""
-      : "";
-    text = text.slice(cut);
-    offset += cut;
-    markerIndex = next;
-    fence = nextFence;
   }
   return messages;
 }

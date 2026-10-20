@@ -13,36 +13,29 @@ const committed = {
   at: z.string(),
   sequence: Id,
   event: Id.nullable(),
-  world: z.strictObject({
-    file: optionalText,
-    path: optionalText,
-    ref: optionalText,
-    base: optionalText,
-    revision: optionalText,
-  }),
+  world: z.object({ ref: optionalText, revision: optionalText }),
 };
 const response = {
   text: z.string(),
   status: z.enum(["complete", "tools", "refused", "truncated", "blocked", "invalid"]),
-  usage: z.unknown().optional(),
   message: z.record(z.string(), z.unknown()).optional(),
 };
-const Turn = z.strictObject({ ...committed, ...response, type: z.literal("turn"), final: z.boolean() });
+const Turn = z.object({ ...committed, ...response, type: z.literal("turn"), final: z.boolean() });
 const Event = z.discriminatedUnion("type", [
-  z.strictObject({ ...committed, type: z.literal("start"), root: z.boolean() }),
+  z.object({ ...committed, type: z.literal("start"), root: z.boolean() }),
   Turn,
-  z.strictObject({
+  z.object({
     ...committed,
     ...response,
     type: z.literal("model"),
     role: z.enum(["chat", "rerank"]),
     results: z.unknown().optional(),
   }),
-  z.strictObject({ ...committed, type: z.literal("tool"), call: Id, code: z.string() }),
-  z.strictObject({ ...committed, type: z.literal("tool_result"), call: Id, ok: z.boolean(), text: z.string() }),
-  z.strictObject({ ...committed, type: z.literal("ambiguity"), call: Id, text: z.string() }),
-  z.strictObject({ ...committed, type: z.literal("error"), text: z.string() }),
-  z.strictObject({
+  z.object({ ...committed, type: z.literal("tool"), call: Id, code: z.string() }),
+  z.object({ ...committed, type: z.literal("tool_result"), call: Id, ok: z.boolean(), text: z.string() }),
+  z.object({ ...committed, type: z.literal("ambiguity"), call: Id, text: z.string() }),
+  z.object({ ...committed, type: z.literal("error"), text: z.string() }),
+  z.object({
     ...committed,
     type: z.literal("saved"),
     text: z.string(),
@@ -56,10 +49,7 @@ const Result = Turn.extend({
   final: z.literal(true),
   start: Id.nullable(),
   parent: Coordinate,
-  memory_range: z.strictObject({ start: Coordinate, end: Coordinate }),
-  tool_usage: Coordinate,
-  context_unit: z.literal("token-estimate"),
-  usage: z.strictObject({ reported_total: Coordinate, unreported: Coordinate }),
+  memory_range: z.object({ start: Coordinate, end: Coordinate }),
 });
 type Anchor = z.infer<z.ZodObject<typeof committed>>;
 
