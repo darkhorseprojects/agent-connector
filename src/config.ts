@@ -1,4 +1,4 @@
-import { isAbsolute, resolve } from "node:path";
+import { resolve } from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
 import { z } from "zod";
 
@@ -9,10 +9,7 @@ const Routes = z.record(Id, Text).default({});
 const ObjectSource = z.record(z.string(), z.unknown());
 const ProgramSource = z.strictObject({
   sourceDir: Text,
-  entryModule: Text.refine((entry) =>
-    !isAbsolute(entry) && !entry.includes("\\") &&
-    entry.split("/").every((part) => part && part !== "." && part !== "..")
-  ),
+  entryModule: Text,
   entry: Text,
   dependencies: z.record(Text.regex(/^[^/]+$/), Text).default({}),
   command: z.array(Text).min(1).optional(),
@@ -23,7 +20,6 @@ const AgentSource = z.strictObject({
   program: ProgramSource,
   limits: z.strictObject({
     frameBytes: Positive.max(2147483647),
-    depth: Positive.min(2).max(2147483647),
     admissionSeconds: z.number().positive(),
   }),
   discord: z.boolean().default(false),
@@ -63,20 +59,9 @@ const Parameter = z.strictObject({
   autocomplete: Text.optional(),
   choices: z.array(Text.max(100)).min(1).max(25)
     .refine((items) => new Set(items).size === items.length).optional(),
-}).refine((field) => {
-  const bounds = [field.minimum, field.maximum].filter((value) => value !== undefined);
-  return !(field.autocomplete && field.type !== "string" ||
-    field.choices && (field.type !== "string" || field.autocomplete) ||
-    bounds.length && !["integer", "number"].includes(field.type) ||
-    field.type === "integer" && bounds.some((value) => !Number.isSafeInteger(value)) ||
-    field.minimum !== undefined && field.maximum !== undefined && field.minimum > field.maximum);
-}, "invalid parameter constraints");
+});
 const Description = z.strictObject({
-  input: z.literal("json"),
-  output: z.literal("json"),
-  durable: z.literal(true),
-  record: z.literal(true),
-  contract: z.literal("inquiry-v2"),
+  contract: z.literal("inquiry-v3"),
   profile: z.strictObject({ field: ProfileField, inference: ProfileField.optional() }).optional(),
   parameters: z.array(Parameter),
 });

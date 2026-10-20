@@ -126,19 +126,19 @@ command lines. It verifies application identity, current routing/deployment, abs
 and message ownership. Bot/provider credentials remain keyring-owned. Accepted execution does not depend on a live
 gateway's in-memory grant registry.
 
-OpenRouter transports retain a bounded catalog snapshot per scope and modality, filter it to granted models and bound
-requests by that advertised capacity. They request and return complete JSON responses; the private executable protocol
-has one outcome, not chunk frames. The application uses the provided generic transport library, not a loopback gateway
-URL. Install matching Connector libraries and Zinc sources together. Embedded proxy libraries materialize only inside
-the deployment's `.agc/libraries` directory.
+OpenRouter transports retain a bounded catalog snapshot per scope and modality and filter it to granted models. Zinc and
+the provider own model capacity accounting; Connector enforces endpoints, model grants and byte bounds. They request and
+return complete JSON responses; the private executable protocol has one outcome, not chunk frames. The application uses
+the provided generic transport library, not a loopback gateway URL. Install matching Connector libraries and Zinc
+sources together. Embedded proxy libraries materialize only inside the deployment's `.agc/libraries` directory.
 
 ## Configuration
 
-Connector requires discovery to advertise `contract: inquiry-v2`, `input/output: json`, `durable: true` and
-`record: true`, with defaults for exposed parameters. It does not interpret the application's full schema. Inputs are
-one frozen `{text|code, images?, request, author, at, ...input options}` envelope. Connector supplies the authenticated
-member ID and original Discord occurrence time, not ledger ingestion time; options cannot override them. Raw/non-durable
-targets and templated input remapping are unsupported; PA itself still accepts opaque bytes.
+Connector requires discovery to advertise `contract: inquiry-v3`, with defaults for exposed parameters. It does not
+interpret the application's full schema. Inputs are one frozen
+`{text|code, images?, request, author, at, ...input options}` envelope. Connector supplies the authenticated member ID
+and original Discord occurrence time, not ledger ingestion time; options cannot override them. Raw/non-durable targets
+and templated input remapping are unsupported; PA itself still accepts opaque bytes.
 
 A deployment may supply an explicit environment, such as `JANET_PATH` for a nonstandard module tree. `user.config`
 overrides whole top-level configuration fields. An explicit user capability map replaces the agent's map; it does not
@@ -146,7 +146,7 @@ silently inherit grants. Omitted fields retain the agent defaults.
 
 Version 1 declares deployments in `agents` and authenticated assignments in `policies.members/channels/guilds`. Programs
 explicitly select `sourceDir`, `entryModule`, `entry`, dependencies and optional trusted Janet launcher arguments. PA
-limits are frame bytes, JSON depth and admission time.
+limits are frame bytes and admission time; matching PA protocol-2 binaries and SDKs are required.
 
 `lifetime_ms` bounds observation; `grant_lifetime_ms` is anchored to admission. Neither changing defaults nor increasing
 the configured grant lifetime extends existing authority. `stop_ms` bounds cooperative abort observation. SDK cleanup
@@ -164,14 +164,16 @@ invoker-protected immutable view. Changed deployment definitions stop automatic 
 Complete model rounds render as they arrive: quoted reasoning, fenced source/results, refusal/truncation/filter status,
 structured content and auxiliary outcomes. Parallel selves are included. Every delivered item carries its ID, author,
 occurrence timestamp and source/ref/revision footer. Temporary IDs and delivery keys are execution-qualified; temporary
-content is never written into delivery intents. Terminal output contains the same completed turn and delivery keys as
-the event stream; ledger acknowledgments prevent a repeated answer. Reattachment replays committed pages while reusing
+content is never written into delivery intents. Zinc owns display bodies; Connector handles generic presentation
+envelopes and Discord framing. Terminal output retains semantic results and coordinates; only emitted display bodies
+deliver answers. Ledger acknowledgments prevent a repeated answer. Reattachment replays committed pages while reusing
 durable delivery acknowledgments.
 
-A send intent without acknowledgment is ambiguous and is not blindly resent. Arbitrary capability mutations have no
-general exactly-once guarantee; inspect receipts before deliberate repetition. Controlled observer cleanup stops new
-sends and waits for in-flight delivery to settle. Process termination, including CLI Ctrl+C, can leave a send intent
-without acknowledgement; it must remain ambiguous rather than being automatically resent.
+Each send reserves its own durable intent before network delivery. A batch can deliver its permitted prefix before
+hitting the message quota. A send intent without acknowledgment is ambiguous and is not blindly resent. Arbitrary
+capability mutations have no general exactly-once guarantee; inspect receipts before deliberate repetition. Controlled
+observer cleanup stops new sends and waits for in-flight delivery to settle. Process termination, including CLI Ctrl+C,
+can leave a send intent without acknowledgement; it must remain ambiguous rather than being automatically resent.
 
 Private `.agc/requests.db` owns admissions, scopes, lifecycle diagnostics and delivery receipts.
 `agc incident ID DIRECTORY` reads failure/detachment details from that deployment ledger. Historical operator JSONL logs

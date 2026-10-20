@@ -16,7 +16,7 @@ agents:
       entry: self
       dependencies:
         library: zinc/jpm_tree/lib
-    limits: { frameBytes: 16777216, depth: 64, admissionSeconds: 10 }
+    limits: { frameBytes: 16777216, admissionSeconds: 10 }
     discord: true
     images: true
     options: [config.chat, config.rerank, config.thinking, config.rounds, input.parent, input.persist]

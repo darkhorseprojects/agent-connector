@@ -1,35 +1,36 @@
+import { API } from "@discordjs/core/http-only";
+import { REST } from "@discordjs/rest";
+import { WebSocketManager, WebSocketShardEvents, WebSocketShardStatus } from "@discordjs/ws";
+import { DiscordSnowflake } from "@sapphire/snowflake";
 import {
-  type Attachment,
-  type AutocompleteInteraction,
-  type ChatInputCommandInteraction,
-  Client,
-  Events,
+  type APIApplicationCommandAutocompleteInteraction,
+  type APIAttachment,
+  type APIChatInputApplicationCommandInteraction,
+  ApplicationCommandType,
+  ChannelType,
+  GatewayDispatchEvents,
   GatewayIntentBits,
-  type Message,
+  type GatewayMessageCreateDispatchData,
+  InteractionType,
   MessageFlags,
-  Partials,
-  Status,
-} from "discord.js";
+} from "discord-api-types/v10";
 import { ByteSliceStream } from "@std/streams/byte-slice-stream";
 import { z } from "zod";
 import { runAgent } from "./agent.ts";
 import { type ConnectorConfig, invocationConfig, optionValues } from "./config.ts";
 import { deriveThreadTitle } from "./discord/format.ts";
-import { DiscordRenderer } from "./discord/renderer.ts";
+import { render } from "./discord/renderer.ts";
 import { route, selectPolicy } from "./route.ts";
 import { type Request, Store } from "./store.ts";
 
 const Id = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
 
-async function loadImages(
-  attachments: readonly Pick<Attachment, "contentType" | "size" | "url">[],
-  signal: AbortSignal,
-) {
+async function loadImages(attachments: readonly APIAttachment[], signal: AbortSignal) {
   if (attachments.length > 4) throw new Error("too many image attachments");
   const images: { type: string; data: string }[] = [];
   let total = 0;
   for (const attachment of attachments) {
-    const type = attachment.contentType;
+    const type = attachment.content_type;
     if (!["image/png", "image/jpeg", "image/webp"].includes(type ?? "")) {
       throw new Error("unsupported image attachment");
     }
@@ -45,39 +46,27 @@ async function loadImages(
       await new Response(response.body.pipeThrough(new ByteSliceStream(0, remaining + 1))).arrayBuffer(),
     );
     if (!data.length || data.length > remaining) throw new Error("invalid image length");
-    if (
-      type === "image/png" && data.subarray(0, 8).toHex() !== "89504e470d0a1a0a" ||
-      type === "image/jpeg" && (data[0] !== 0xff || data[1] !== 0xd8 || data[2] !== 0xff) ||
-      type === "image/webp" &&
-        (new TextDecoder().decode(data.slice(0, 4)) !== "RIFF" ||
-          new TextDecoder().decode(data.slice(8, 12)) !== "WEBP")
-    ) throw new Error("invalid image signature");
     total += data.length;
     images.push({ type: type!, data: data.toBase64() });
   }
   return images;
 }
 
-export async function runConnector(options: { token: string; config: ConnectorConfig }, external: AbortSignal) {
-  const stop = new AbortController();
-  const signal = AbortSignal.any([external, stop.signal]);
-  const config = options.config;
+export async function runConnector({ token, config }: { token: string; config: ConnectorConfig }) {
   const store = new Store(config);
-  const client = new Client({
+  const rest = new REST({ version: "10" }).setToken(token);
+  const api = new API(rest);
+  const gateway = new WebSocketManager({
+    token,
+    rest,
     intents: GatewayIntentBits.Guilds | GatewayIntentBits.GuildMessages | GatewayIntentBits.DirectMessages |
       GatewayIntentBits.MessageContent,
-    partials: [Partials.Channel],
   });
-  const observations = new Map<string, {
-    kind: "request" | "abort" | "catalog";
-    controller: AbortController;
-    done: Promise<void>;
-  }>();
+  const parents = new Map<string, string | null>();
+  const observations = new Map<string, { kind: "request" | "abort" | "catalog"; controller: AbortController }>();
   const sessions = new Map<string, Record<string, unknown>>();
 
   const drain = () => {
-    if (signal.aborted) return;
-    store.recover();
     let occupied =
       [...observations.values()].filter((item) => item.kind !== "abort" && !item.controller.signal.aborted).length;
     for (const admission of store.open()) {
@@ -90,7 +79,6 @@ export async function runConnector(options: { token: string; config: ConnectorCo
       if (!admission.ready || observations.has(key) || !abort && occupied >= config.concurrency) continue;
       const controller = new AbortController();
       const observing = AbortSignal.any([
-        signal,
         controller.signal,
         AbortSignal.timeout(abort ? config.limits.stop_ms : config.limits.lifetime_ms),
       ]);
@@ -98,31 +86,55 @@ export async function runConnector(options: { token: string; config: ConnectorCo
         occupied++;
         store.event(admission.id, "preparation_started");
       }
-      const done = execute(admission, config, client, store, sessions, observing, abort)
-        .catch(console.error).finally(() => {
-          observations.delete(key);
-          drain();
-        });
-      observations.set(key, { kind: abort ? "abort" : "request", controller, done });
+      observations.set(key, { kind: abort ? "abort" : "request", controller });
+      void execute(admission, config, api, store, sessions, observing, abort).catch(console.error).finally(() => {
+        observations.delete(key);
+        drain();
+      });
     }
   };
 
-  const receive = async (source: Message | ChatInputCommandInteraction | AutocompleteInteraction) => {
-    const command = "commandName" in source;
-    const parent = source.channel?.isThread() ? source.channel.parentId ?? undefined : undefined;
-    const member = command ? source.user.id : source.author.id;
-    const principal = { member, channel: source.channelId, guild: source.guildId ?? undefined };
-    const selected = selectPolicy(config, { ...principal, parent });
+  const receive = async (
+    source:
+      | GatewayMessageCreateDispatchData
+      | APIChatInputApplicationCommandInteraction
+      | APIApplicationCommandAutocompleteInteraction,
+    shardId: number,
+  ): Promise<string | void> => {
+    const command = "token" in source;
+    if (!command && (source.author.bot || source.webhook_id !== undefined)) return;
+    if ((await gateway.fetchStatus()).get(shardId) !== WebSocketShardStatus.Ready) return;
+    const channelId = command ? source.channel?.id : source.channel_id;
+    if (!channelId) throw new Error("This command requires a channel.");
+    if (source.guild_id && !parents.has(channelId)) {
+      const channel = await api.channels.get(channelId);
+      const thread = channel.type === ChannelType.AnnouncementThread || channel.type === ChannelType.PublicThread ||
+        channel.type === ChannelType.PrivateThread;
+      if (thread && !channel.parent_id) throw new Error("Thread parent is unavailable.");
+      parents.set(channelId, thread ? channel.parent_id! : null);
+    }
+    const parent = parents.get(channelId) ?? undefined;
+    const member = command ? (source.member?.user ?? source.user!).id : source.author.id;
     const context = {
-      ...principal,
+      member,
+      channel: channelId,
+      guild: source.guild_id,
       application: config.identity.application,
-      policy: selected.policy!,
+      policy: "",
       message: source.id,
     };
+    const selected = selectPolicy(config, { ...context, parent });
+    context.policy = selected.policy!;
     const policy = config.agents[context.policy];
-    if (command && source.isAutocomplete()) {
-      if (signal.aborted || !policy || !["agent", "queue"].includes(source.commandName)) {
-        return await source.respond([]);
+    const fields = command
+      ? (source.data.options ?? []).flatMap((item) => "options" in item ? item.options ?? [] : [item])
+      : [];
+    const args = Object.fromEntries(fields.flatMap((item) => "value" in item ? [[item.name, item.value]] : []));
+    const action = command ? source.data.name : "message";
+    if (command && source.type === InteractionType.ApplicationCommandAutocomplete) {
+      if (!policy || !["agent", "queue"].includes(action)) {
+        await api.interactions.createAutocompleteResponse(source.id, source.token, { choices: [] });
+        return;
       }
       const key = `catalog:${member}:${context.channel}`;
       const previous = observations.get(key);
@@ -132,239 +144,236 @@ export async function runConnector(options: { token: string; config: ConnectorCo
         [...observations.values()].filter((item) => item.kind !== "abort" && !item.controller.signal.aborted).length >=
           config.concurrency
       ) {
-        return await source.respond([]);
+        await api.interactions.createAutocompleteResponse(source.id, source.token, { choices: [] });
+        return;
       }
       const controller = new AbortController();
-      const observing = AbortSignal.any([signal, controller.signal, AbortSignal.timeout(2000)]);
-      const done = (previous?.done ?? Promise.resolve()).then(async () => {
-        observing.throwIfAborted();
-        const focused = source.options.getFocused(true);
-        const field = policy.parameters[focused.name];
+      const observing = AbortSignal.any([controller.signal, AbortSignal.timeout(2000)]);
+      const service = store.grant({ context: { ...context, parent }, deployment: policy.deployment });
+      observations.set(key, { kind: "catalog", controller });
+      try {
+        const focused = fields.find((item) => "focused" in item && item.focused);
+        const field = focused && policy.parameters[focused.name];
         if (!field?.autocomplete) throw new Error("autocomplete option is not enabled");
-        const service = store.grant({ context: { ...context, parent }, deployment: policy.deployment });
-        try {
-          const catalog = z.array(z.object({ ref: z.string(), name: z.string() })).parse(
-            await runAgent({
-              agent: policy,
-              context,
-              entry: "models",
-              input: JSON.stringify({ role: field.autocomplete }),
-              service,
-              signal: observing,
-            }),
-          );
-          const query = String(focused.value).toLowerCase();
-          const matches = catalog.filter((model) => `${model.ref} ${model.name}`.toLowerCase().includes(query)).slice(
-            0,
-            25,
-          );
-          if (matches.some((model) => model.ref.length > 100)) throw new Error("model reference exceeds Discord limit");
-          observing.throwIfAborted();
-          await source.respond(matches.map((model) => ({ name: model.ref, value: model.ref })));
-        } finally {
-          store.revoke(service.scope);
+        const catalog = z.array(z.object({ ref: z.string(), name: z.string() })).parse(
+          await runAgent({
+            agent: policy,
+            context,
+            entry: "models",
+            input: JSON.stringify({ role: field.autocomplete }),
+            service,
+            signal: observing,
+          }),
+        );
+        const query = String(args[focused!.name]).toLowerCase();
+        const matches = catalog.filter((model) => `${model.ref} ${model.name}`.toLowerCase().includes(query)).slice(
+          0,
+          25,
+        );
+        if (matches.some((model) => model.ref.length > 100)) throw new Error("model reference exceeds Discord limit");
+        observing.throwIfAborted();
+        await api.interactions.createAutocompleteResponse(source.id, source.token, {
+          choices: matches.map((model) => ({ name: model.ref, value: model.ref })),
+        });
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          console.error(`Autocomplete failed: ${error}`);
+          await api.interactions.createAutocompleteResponse(source.id, source.token, { choices: [] });
         }
-      }).catch(async (error) => {
-        if (signal.aborted || controller.signal.aborted) return;
-        console.error(`Autocomplete failed: ${error}`);
-        await source.respond([]);
-      }).finally(() => {
+      } finally {
+        store.revoke(service.scope);
         if (observations.get(key)?.controller === controller) observations.delete(key);
         drain();
-      });
-      observations.set(key, { kind: "catalog", controller, done });
-      return await done;
-    }
-    const shard = source.guildId ? source.guild?.shardId : 0;
-    if (signal.aborted || shard === undefined || client.ws.shards.get(shard)?.status !== Status.Ready) return;
-    const action = command ? source.commandName : "message";
-    if (command && !["agent", "queue", "reset", "save", "abort"].includes(action)) return;
-    const request = command
-      ? selected.policy && {
-        input: ["agent", "queue"].includes(action) ? source.options.getString("prompt")?.trim() ?? "" : "",
-        createThread: false,
       }
-      : route(config, source, selected);
+      return;
+    }
+    const request = command
+      ? selected.policy &&
+        { input: ["agent", "queue"].includes(action) ? String(args.prompt ?? "").trim() : "", createThread: false }
+      : route(config, source, selected, parent);
     if (!request) {
       if (command) throw new Error("This command is not configured here.");
       return;
     }
-    if (command && !source.deferred) await source.deferReply({ flags: MessageFlags.Ephemeral });
     const session = JSON.stringify([context.application, context.policy, member, context.channel]);
-    const subcommand = command && action === "queue" ? source.options.getSubcommand() : undefined;
-    if (command && (action === "abort" || action === "queue" && subcommand !== "add")) {
+    const subcommand = command && action === "queue" ? source.data.options?.[0]?.name : undefined;
+    if (action === "abort" || action === "queue" && subcommand !== "add") {
       const requests = store.open(context);
       if (subcommand === "list") {
-        await source.editReply(
-          requests.length
-            ? requests.map((item) =>
-              `${item.id} · ${
-                item.abort
-                  ? "interrupting"
-                  : observations.has(item.id)
-                  ? "active"
-                  : item.facts.detached
-                  ? "detached"
-                  : "queued"
-              }`
-            ).join("\n").slice(0, 2000)
-            : "Queue is empty.",
-        );
-      } else {
-        const id = action === "queue" ? source.options.getString("request", true) : undefined;
-        const targets = requests.filter((item) =>
-          id ? item.id === id : item.source.replace || !!item.facts.preparation_started || !!item.facts.thread_attempt
-        );
-        if (id && !targets.length) throw new Error("Request is not in your queue.");
-        for (const item of targets) store.event(item.id, "abort_requested", { member });
-        await source.editReply(
-          targets.length ? "Interruption requested. Performed effects are not rolled back." : "Nothing running here.",
-        );
-        drain();
+        return requests.length
+          ? requests.map((item) => {
+            const state = item.abort
+              ? "interrupting"
+              : observations.has(item.id)
+              ? "active"
+              : item.facts.detached
+              ? "detached"
+              : "queued";
+            return `${item.id} · ${state}`;
+          }).join("\n").slice(0, 2000)
+          : "Queue is empty.";
       }
-      return;
+      const id = action === "queue" ? args.request : undefined;
+      const targets = requests.filter((item) =>
+        id ? item.id === id : item.source.replace || !!item.facts.preparation_started || !!item.facts.thread_attempt
+      );
+      if (id && !targets.length) throw new Error("Request is not in your queue.");
+      for (const item of targets) store.event(item.id, "abort_requested", { member });
+      drain();
+      return targets.length
+        ? "Interruption requested. Performed effects are not rolled back."
+        : "Nothing running here.";
     }
-    if (command && action === "reset") {
+    if (action === "reset") {
       sessions.delete(session);
-      await source.editReply("Restored ac.yaml defaults here. History and world files are unchanged.");
-      return;
+      return "Restored ac.yaml defaults here. History and world files are unchanged.";
     }
-    const image = command ? source.options.getAttachment("image") : undefined;
+    const image = command && typeof args.image === "string"
+      ? source.data.resolved?.attachments?.[args.image]
+      : undefined;
     if (image && !policy.images) throw new Error("This agent does not accept images.");
     const attachments = command
       ? image ? [image] : []
       : policy.images
-      ? [...source.attachments.values()].filter((item) => item.contentType?.startsWith("image/"))
+      ? source.attachments.filter((item) => item.content_type?.startsWith("image/"))
       : [];
-    const values: Record<string, unknown> = {};
-    if (command && ["agent", "queue"].includes(action)) {
-      for (const option of source.options.data.flatMap((item) => item.options ?? [item])) {
-        if (!["prompt", "image"].includes(option.name)) values[option.name] = option.value;
-      }
-    }
-    const preferences = { ...sessions.get(session) };
+    const values = command && ["agent", "queue"].includes(action)
+      ? Object.fromEntries(Object.entries(args).filter(([name]) => !["prompt", "image"].includes(name)))
+      : {};
+    const preferences = sessions.get(session);
     const overrides = optionValues(policy, { ...preferences, ...values });
     const inputOptions = invocationConfig(policy, {}, overrides, "agent", "input");
-    if (command && action === "agent" && !request.input && !image) {
+    if (action === "agent" && !request.input && !image) {
       for (const name of Object.keys(values)) {
         const field = policy.parameters[name];
         if (field.path[0] !== "config" && field.path.join(".") !== "input.persist") {
           throw new Error(`${name} requires an inquiry.`);
         }
       }
-      const settings = { ...preferences, ...values };
-      sessions.set(session, settings);
-      await source.editReply(
-        Object.values(policy.parameters).map((field) =>
-          `${field.name}: ${Object.hasOwn(settings, field.name) ? String(settings[field.name]) : String(field.default)}`
-        ).join("\n") + "\nApplies here · /reset restores defaults.",
-      );
-      return;
+      sessions.set(session, overrides);
+      return Object.values(policy.parameters).map((field) =>
+        `${field.name}: ${Object.hasOwn(overrides, field.name) ? String(overrides[field.name]) : String(field.default)}`
+      ).join("\n") + "\nApplies here · /reset restores defaults.";
     }
-    if (command && action === "queue" && !request.input && !image) {
-      throw new Error("Provide a prompt or image to queue.");
-    }
+    if (action === "queue" && !request.input && !image) throw new Error("Provide a prompt or image to queue.");
     let view: Request["source"]["view"] = "agent";
     let code: string | undefined;
     const opening = /^(`{3,})janet[ \t]*(?:\r?\n|$)/.exec(request.input);
-    const closing = opening && new RegExp("^[ \\t]*`{" + opening[1].length + ",}[ \\t]*$", "m");
-    const fenced = /^(`{3,})janet[ \t]*\r?\n([\s\S]*?)\r?\n\1[ \t]*$/.exec(request.input);
-    if (fenced && !closing!.test(fenced[2])) {
-      if (!fenced[2].trim()) throw new Error("The Janet block is empty.");
-      view = "user";
-      code = fenced[2];
-    } else if (opening && !closing!.test(request.input.slice(opening[0].length))) {
-      throw new Error("Close the standalone Janet block before sending it.");
+    if (opening) {
+      const body = request.input.slice(opening[0].length);
+      const closing = new RegExp("^[ \\t]*`{" + opening[1].length + ",}[ \\t]*(?:\\r?\\n|$)", "m").exec(body);
+      if (!closing) throw new Error("Close the standalone Janet block before sending it.");
+      if (!body.slice(closing.index + closing[0].length).trim()) {
+        code = body.slice(0, closing.index);
+        if (!code.trim()) throw new Error("The Janet block is empty.");
+        view = "user";
+      }
     }
-    if (command && action === "save") {
+    if (action === "save") {
       view = "user";
-      const settings = source.options.data.filter((item) => ["call", "branch", "merge", "push"].includes(item.name))
-        .map((item) => `:${item.name} ${JSON.stringify(item.value)}`);
-      code = `(save ${JSON.stringify(source.options.getString("message", true))} {${settings.join(" ")}})`;
+      const settings = Object.entries(args).filter(([name]) => ["call", "branch", "merge", "push"].includes(name))
+        .map(([name, value]) => `:${name} ${JSON.stringify(value)}`);
+      code = `(save ${JSON.stringify(args.message)} {${settings.join(" ")}})`;
     }
     if (view === "user") {
       if (!policy.user?.members.includes(member)) throw new Error("Direct execution is not granted to you here.");
       if (attachments.length) throw new Error("Direct execution does not accept images.");
     }
-    const prompt = request.input || "Describe the attached image.";
     const id = crypto.randomUUID();
     const input = JSON.stringify({
       ...inputOptions,
       ...(view === "user" ? { code } : {
-        text: prompt,
-        images: await loadImages(
-          attachments,
-          AbortSignal.any([signal, AbortSignal.timeout(config.limits.lifetime_ms)]),
-        ),
+        text: request.input || "Describe the attached image.",
+        images: await loadImages(attachments, AbortSignal.timeout(config.limits.lifetime_ms)),
       }),
       request: id,
       author: member,
-      at: source.createdAt.toISOString(),
+      at: new Date(command ? DiscordSnowflake.timestampFrom(source.id) : source.timestamp).toISOString(),
     });
-    signal.throwIfAborted();
-    const admission = store.admit(
-      {
-        id,
-        deployment: policy.deployment,
-        grantExpiresAt: Date.now() + config.limits.grant_lifetime_ms,
-        context,
-        input,
-        persistent: inputOptions.persist !== false,
-        overrides: Object.fromEntries(
-          Object.entries(overrides).filter(([name]) => policy.parameters[name].path[0] === "config"),
-        ),
-        source: {
-          command,
-          view,
-          replace: action !== "queue",
-          preferences: request.createThread ? preferences : undefined,
-          parent,
-          createThread: request.createThread,
-        },
+    const admitted = store.admit({
+      id,
+      deployment: policy.deployment,
+      grantExpiresAt: Date.now() + config.limits.grant_lifetime_ms,
+      context,
+      input,
+      persistent: inputOptions.persist !== false,
+      overrides: Object.fromEntries(
+        Object.entries(overrides).filter(([name]) => policy.parameters[name].path[0] === "config"),
+      ),
+      source: {
+        command,
+        view,
+        replace: action !== "queue",
+        preferences: request.createThread ? preferences : undefined,
+        parent,
+        createThread: request.createThread,
       },
-      `${command ? "interaction" : "message"}:${config.identity.application}:${source.id}`,
-    );
+    }, `${command ? "interaction" : "message"}:${config.identity.application}:${source.id}`);
     drain();
-    if (command) {
-      await source.editReply(`${action === "queue" ? "Queued" : "Accepted"} ${admission.id}. Results are posted here.`);
-    }
+    if (command) return `${action === "queue" ? "Queued" : "Accepted"} ${admitted}. Results are posted here.`;
   };
 
-  client.on(Events.MessageCreate, (message) => {
-    void receive(message).catch(console.error);
-  });
-  client.on(Events.InteractionCreate, (interaction) => {
-    if (interaction.isChatInputCommand()) {
-      void receive(interaction).catch(async (error) => {
-        const content = String(error).slice(0, 2000);
-        if (interaction.deferred) await interaction.editReply(content);
-        else await interaction.reply({ content, flags: MessageFlags.Ephemeral });
-      }).catch(console.error);
-    } else if (interaction.isAutocomplete()) void receive(interaction).catch(console.error);
-  });
-  client.on(Events.ClientReady, drain);
-  client.on(Events.ShardReady, drain);
-  client.on(Events.ShardResume, drain);
-  const tick = setInterval(drain, 30000);
-  try {
-    await client.login(options.token);
-    console.log(`Connected as ${client.user!.username}`);
-    if (!signal.aborted) {
-      await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+  gateway.on(WebSocketShardEvents.Dispatch, async (packet, shardId) => {
+    try {
+      switch (packet.t) {
+        case GatewayDispatchEvents.GuildCreate:
+          for (const channel of packet.d.channels) parents.set(channel.id, null);
+          for (const thread of packet.d.threads ?? []) if (thread.parent_id) parents.set(thread.id, thread.parent_id);
+          break;
+        case GatewayDispatchEvents.ThreadCreate:
+        case GatewayDispatchEvents.ThreadUpdate:
+          if (packet.d.parent_id) parents.set(packet.d.id, packet.d.parent_id);
+          else parents.delete(packet.d.id);
+          break;
+        case GatewayDispatchEvents.ChannelUpdate:
+        case GatewayDispatchEvents.ChannelDelete:
+        case GatewayDispatchEvents.ThreadDelete:
+          parents.delete(packet.d.id);
+          break;
+        case GatewayDispatchEvents.GuildDelete:
+        case GatewayDispatchEvents.ThreadListSync:
+          parents.clear();
+          break;
+        case GatewayDispatchEvents.MessageCreate:
+          await receive(packet.d, shardId);
+          break;
+        case GatewayDispatchEvents.InteractionCreate: {
+          const source = packet.d;
+          if (source.type === InteractionType.ApplicationCommandAutocomplete) await receive(source, shardId);
+          else if (
+            source.type === InteractionType.ApplicationCommand &&
+            source.data.type === ApplicationCommandType.ChatInput &&
+            ["agent", "queue", "reset", "save", "abort"].includes(source.data.name)
+          ) {
+            await api.interactions.defer(source.id, source.token, { flags: MessageFlags.Ephemeral });
+            let content;
+            try {
+              content = await receive(source as APIChatInputApplicationCommandInteraction, shardId);
+            } catch (error) {
+              content = String(error).slice(0, 2000);
+            }
+            if (content) await api.interactions.editReply(source.application_id, source.token, { content });
+          }
+        }
+      }
+    } catch (error) {
+      console.error(error);
     }
-  } finally {
-    stop.abort();
-    clearInterval(tick);
-    client.removeAllListeners();
-    await Promise.allSettled([client.destroy(), ...[...observations.values()].map((item) => item.done)]);
-    store.close();
-  }
+  });
+  gateway.on(WebSocketShardEvents.Error, console.error);
+  gateway.on(WebSocketShardEvents.Ready, (data) => {
+    console.log(`Connected as ${data.user.username}`);
+    drain();
+  });
+  gateway.on(WebSocketShardEvents.Resumed, drain);
+  setInterval(drain, 30000);
+  await gateway.connect();
 }
 
 async function execute(
   admission: Request,
   config: ConnectorConfig,
-  client: Client,
+  api: API,
   store: Store,
   sessions: Map<string, Record<string, unknown>>,
   signal: AbortSignal,
@@ -372,30 +381,23 @@ async function execute(
 ) {
   let stage = abort ? "request.abort" : "message.prepare";
   let branch: number | undefined;
-  let context = {
-    ...admission.context,
-    channel: admission.facts.thread_ready?.channel ?? admission.context.channel,
-  };
+  const context = { ...admission.context, channel: admission.facts.thread_ready?.channel ?? admission.context.channel };
+  const policy = config.agents[admission.context.policy];
   let typing: ReturnType<typeof setInterval> | undefined;
   let traceback: string | undefined;
   try {
     signal.throwIfAborted();
-    const policy = config.agents[admission.context.policy];
     if (
       !policy ||
       selectPolicy(config, { ...admission.context, parent: admission.source.parent }).policy !==
         admission.context.policy
-    ) throw new Error("Saved request is no longer authorized here.");
+    ) {
+      throw new Error("Saved request is no longer authorized here.");
+    }
     if (policy.deployment !== admission.deployment) {
       throw new Error("Saved deployment changed; inspect the original request.");
     }
-    const invocation = {
-      agent: policy,
-      context,
-      override: admission.overrides,
-      view: admission.source.view,
-      signal,
-    };
+    const invocation = { agent: policy, context, override: admission.overrides, view: admission.source.view, signal };
     if (abort) {
       if (admission.facts.invocation_attempted) {
         const receipt = z.object({ run: Id, state: z.enum(["cancelled", "completed"]) }).parse(
@@ -413,7 +415,7 @@ async function execute(
       const rows = z.array(z.object({ request: z.string(), run: Id, state: z.string() })).parse(
         await runAgent({ ...invocation, input: JSON.stringify({ request: admission.id }), entry: "pending" }),
       );
-      const row = rows.find((item) => item?.request === admission.id);
+      const row = rows.find((item) => item.request === admission.id);
       if (!row) throw new Error("Temporary acceptance is uncertain; inspect before replacement");
       if (row.state === "cancelled") store.event(admission.id, "cancelled", { run: row.run });
       else if (["done", "failed"].includes(row.state)) {
@@ -427,59 +429,55 @@ async function execute(
     }
     if (admission.input === null) throw new Error("Temporary input is unavailable");
     const input = JSON.parse(admission.input);
-    if (admission.source.view === "user" && !policy.user?.members.includes(admission.context.member)) {
+    if (admission.source.view === "user" && !policy.user?.members.includes(context.member)) {
       throw new Error("Saved user authority revoked");
     }
     if (admission.source.createThread && !admission.facts.thread_ready) {
-      let channel = admission.context.channel;
-      const origin = await client.channels.fetch(channel);
-      if (!origin?.isTextBased() || !("messages" in origin)) {
-        throw new Error("Thread source channel is unavailable.");
-      }
-      const source = await origin.messages.fetch(admission.context.message);
-      if (source.hasThread) {
-        const thread = await client.channels.fetch(source.id);
-        if (!thread?.isThread() || thread.parentId !== admission.context.channel) {
+      const source = await api.channels.getMessage(admission.context.channel, admission.context.message);
+      if (source.flags && source.flags & MessageFlags.HasThread) {
+        const thread = await api.channels.get(source.id);
+        if (!("parent_id" in thread) || thread.parent_id !== admission.context.channel) {
           throw new Error("Existing message thread is unavailable.");
         }
-        channel = thread.id;
+        context.channel = thread.id;
       } else {
-        if (admission.facts.thread_attempt) {
-          throw new Error("AMBIGUOUS thread creation: inspect before retrying.");
-        }
+        if (admission.facts.thread_attempt) throw new Error("AMBIGUOUS thread creation: inspect before retrying.");
         store.event(admission.id, "thread_attempt");
-        channel = (await source.startThread({
-          name: deriveThreadTitle(input.text ?? input.code),
-          autoArchiveDuration: 60,
-          reason: "Agent Connector request",
-        })).id;
+        context.channel = (await api.channels.createThread(
+          admission.context.channel,
+          {
+            name: deriveThreadTitle(input.text ?? input.code),
+            auto_archive_duration: 60,
+          },
+          source.id,
+          { reason: "Agent Connector request", signal },
+        )).id;
       }
-      store.event(admission.id, "thread_ready", { channel });
-      context = { ...admission.context, channel };
+      store.event(admission.id, "thread_ready", { channel: context.channel });
     }
     if (admission.source.createThread) {
       const session = JSON.stringify([context.application, context.policy, context.member, context.channel]);
       if (!sessions.has(session)) sessions.set(session, { ...admission.source.preferences });
     }
     if (admission.persistent && !admission.facts.invocation_attempted) {
-      const origin = await client.channels.fetch(admission.context.channel);
-      if (!origin?.isTextBased() || !("messages" in origin)) throw new Error("History source is unavailable");
       const lane = JSON.stringify([context.policy, context.member, context.channel]);
       const cursor = store.cursor(lane);
-      const page = [...(await origin.messages.fetch({ limit: Math.min(100, config.limits.pending_requests) })).values()]
+      const page = (await api.channels.getMessages(admission.context.channel, {
+        limit: Math.min(100, config.limits.pending_requests),
+      }, { signal }))
         .sort((a, b) => BigInt(a.id) < BigInt(b.id) ? -1 : 1);
       const known = store.known(page.map((message) => message.id), context);
       const records = page.filter((message) =>
-        message.id !== context.message && cursor !== undefined && BigInt(message.id) > BigInt(cursor) &&
-        !known.has(message.id) &&
-        message.content
-      )
-        .map((message) => ({
-          key: `message:${context.application}:${message.id}:${message.editedTimestamp ?? 0}`,
-          author: message.author.id,
-          at: (message.editedAt ?? message.createdAt).toISOString(),
-          text: message.content,
-        }));
+        message.id !== context.message && cursor !== undefined &&
+        BigInt(message.id) > BigInt(cursor) && !known.has(message.id) && message.content
+      ).map((message) => ({
+        key: `message:${context.application}:${message.id}:${
+          message.edited_timestamp ? Date.parse(message.edited_timestamp) : 0
+        }`,
+        author: message.author.id,
+        at: new Date(message.edited_timestamp ?? message.timestamp).toISOString(),
+        text: message.content,
+      }));
       for (const item of store.unattached(admission.id)) {
         records.push({
           key: `request:${item.id}`,
@@ -490,28 +488,30 @@ async function execute(
       }
       if (records.length) {
         const receipt = z.object({ events: z.array(Id) }).parse(
-          await runAgent({ agent: policy, context, entry: "record", input: JSON.stringify({ records }), signal }),
+          await runAgent({
+            agent: policy,
+            context,
+            entry: "record",
+            input: JSON.stringify({ records }),
+            signal,
+          }),
         );
         if (receipt.events.length !== records.length) throw new Error("Invalid context receipt");
       }
       const head = page.at(-1)?.id ?? context.message;
       store.advance(lane, BigInt(head) > BigInt(context.message) ? head : context.message);
     }
-    const destination = await client.channels.fetch(context.channel);
-    if (!destination?.isSendable()) throw new Error("Saved output channel is unavailable.");
     const service = store.grant(admission.id);
     stage = "request.ready";
     typing = setInterval(() => {
-      if (!signal.aborted) void destination.sendTyping().catch(() => {});
+      if (!signal.aborted) void api.channels.showTyping(context.channel).catch(() => {});
     }, 8000);
-    void destination.sendTyping().catch(() => {});
-    const renderer = new DiscordRenderer();
+    void api.channels.showTyping(context.channel).catch(() => {});
     signal.throwIfAborted();
     if (store.last(admission.id, "abort_requested")) return;
     store.event(admission.id, "invocation_attempted");
     await runAgent({
       ...invocation,
-      context,
       input: admission.input,
       service,
       observe: async (event) => {
@@ -519,15 +519,25 @@ async function execute(
           if (event.stage.endsWith(".begin") || event.stage.endsWith(".end")) {
             stage = event.stage.slice(0, event.stage.lastIndexOf("."));
           }
-        } else if (event.type === "traceback") traceback = event.message;
-        else {
-          const { frame, messages } = renderer.event(event.value, event.type === "result");
-          if (frame.type === "start" && frame.root && frame.persist) {
+        } else if (event.type === "traceback") {
+          traceback = event.message;
+        } else {
+          const { frame, messages } = render(event.value, event.type === "result");
+          if (frame.type === "start" && frame.root) {
+            if (
+              branch !== undefined && branch !== frame.branch || frame.execution !== `${admission.id}/${frame.branch}`
+            ) throw new Error("root execution changed");
             branch = frame.branch;
-            store.event(admission.id, "application_accepted", { run: frame.run, branch });
+            if (frame.persist) store.event(admission.id, "application_accepted", { run: frame.run, branch });
           }
+          if (
+            event.type === "result" && branch !== undefined && frame.execution !== `${admission.id}/${branch}`
+          ) throw new Error("terminal result has the wrong execution");
           for (const message of store.deliveries(admission.id, messages, context.channel, signal)) {
-            const sent = await destination.send({ content: message.content, allowedMentions: { parse: [] } });
+            const sent = await api.channels.createMessage(context.channel, {
+              content: message.content,
+              allowed_mentions: { parse: [] },
+            });
             store.event(admission.id, "delivery_ack", { key: message.key, message: sent.id });
           }
         }
@@ -537,7 +547,6 @@ async function execute(
   } catch (error) {
     const timeout = signal.aborted && signal.reason?.name === "TimeoutError";
     if (signal.aborted && !timeout || !abort && store.last(admission.id, "abort_requested")) return;
-    const policy = config.agents[admission.context.policy];
     store.event(
       admission.id,
       abort ||
@@ -547,24 +556,21 @@ async function execute(
       {
         stage,
         branch,
+        retryAt: Date.now() + 30000,
         code: abort
           ? "AbortUnconfirmed"
           : error instanceof Error
           ? "code" in error ? String(error.code) : error.name
           : "UnknownFailure",
-        retryAt: Date.now() + 30000,
       },
       { message: String(error), detail: traceback },
     );
     console.error(`[${admission.id}] ${error}\nInspect with: agc incident ${admission.id}`);
     if (!abort) {
-      const channel = await client.channels.fetch(context.channel).catch(() => null);
-      if (channel?.isSendable()) {
-        await channel.send({
-          content: `Request interrupted. Incident: ${admission.id}`,
-          allowedMentions: { parse: [] },
-        }).catch(console.error);
-      }
+      await api.channels.createMessage(context.channel, {
+        content: `Request interrupted. Incident: ${admission.id}`,
+        allowed_mentions: { parse: [] },
+      }).catch(console.error);
     }
   } finally {
     clearInterval(typing);

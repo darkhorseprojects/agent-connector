@@ -1,10 +1,11 @@
 import { z } from "zod";
 import { splitDiscordMessages } from "./format.ts";
 import type { Delivery } from "../store.ts";
+
 const Coordinate = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 const Id = Coordinate.min(1);
-const optionalText = z.string().optional();
-const committed = {
+const Frame = z.object({
+  type: z.enum(["start", "display", "result"]),
   run: Id,
   branch: Id,
   execution: z.string(),
@@ -13,140 +14,55 @@ const committed = {
   at: z.string(),
   sequence: Id,
   event: Id.nullable(),
-  world: z.object({ ref: optionalText, revision: optionalText }),
-};
-const response = {
-  text: z.string(),
-  status: z.enum(["complete", "tools", "refused", "truncated", "blocked", "invalid"]),
-  message: z.record(z.string(), z.unknown()).optional(),
-};
-const Turn = z.object({ ...committed, ...response, type: z.literal("turn"), final: z.boolean() });
-const Event = z.discriminatedUnion("type", [
-  z.object({ ...committed, type: z.literal("start"), root: z.boolean() }),
-  Turn,
-  z.object({
-    ...committed,
-    ...response,
-    type: z.literal("model"),
-    role: z.enum(["chat", "rerank"]),
-    results: z.unknown().optional(),
-  }),
-  z.object({ ...committed, type: z.literal("tool"), call: Id, code: z.string() }),
-  z.object({ ...committed, type: z.literal("tool_result"), call: Id, ok: z.boolean(), text: z.string() }),
-  z.object({ ...committed, type: z.literal("ambiguity"), call: Id, text: z.string() }),
-  z.object({ ...committed, type: z.literal("error"), text: z.string() }),
-  z.object({
-    ...committed,
-    type: z.literal("saved"),
-    text: z.string(),
-    ref: z.string(),
-    before: optionalText,
-    after: z.string(),
-    pushed: z.boolean(),
-  }),
-]);
-const Result = Turn.extend({
+  world: z.object({ ref: z.string().nullish(), revision: z.string().nullish() }),
+  root: z.boolean(),
+  body: z.string().nullish(),
+  language: z.string().regex(/^[a-z0-9_+-]+$/).nullish(),
+});
+const Result = Frame.extend({
+  type: z.literal("result"),
   final: z.literal(true),
   start: Id.nullable(),
   parent: Coordinate,
   memory_range: z.object({ start: Coordinate, end: Coordinate }),
 });
-type Anchor = z.infer<z.ZodObject<typeof committed>>;
 
-export class DiscordRenderer {
-  #root?: string;
-
-  event(value: unknown, terminal = false) {
-    const result = terminal ? Result.parse(value) : undefined;
-    const event = result ?? Event.parse(value);
-    if (result && this.#root !== undefined && result.execution !== this.#root) {
-      throw new Error("terminal result has the wrong execution");
-    }
-    if (event.type === "start") {
-      if (event.root) {
-        if (this.#root !== undefined && this.#root !== event.execution) throw new Error("root execution changed");
-        this.#root = event.execution;
-      }
-      return { frame: event, messages: [] };
-    }
-    let text: string;
-    let part: string = event.type;
-    if (event.type === "turn" || event.type === "model") {
-      const parts: string[] = [];
-      const message = event.message;
-      const reasoning = [
-        ...new Set([
-          message?.reasoning_content,
-          message?.reasoning,
-          ...(Array.isArray(message?.reasoning_details)
-            ? message.reasoning_details.map((item) =>
-              item && typeof item === "object" && "text" in item ? String(item.text) : JSON.stringify(item)
-            )
-            : []),
-        ].filter((value): value is string => typeof value === "string" && !!value.trim())),
-      ].join("\n");
-      if (reasoning) parts.push(reasoning.trimEnd().replace(/\r\n?/g, "\n").replace(/^/gm, "> "));
-      if (event.text.trim()) parts.push(event.text);
-      if (Array.isArray(message?.content)) {
-        const other = message.content.filter((part: { type?: unknown }) => part?.type !== "text");
-        if (other.length) parts.push(this.#code(JSON.stringify(other), "json"));
-      }
-      if (message?.tool_calls && ["invalid", "truncated"].includes(event.status)) {
-        parts.push(this.#code(JSON.stringify(message.tool_calls), "json"));
-      }
-      if (message) {
-        const extra = Object.fromEntries(
-          Object.entries(message).filter(([key]) =>
-            !["role", "content", "refusal", "tool_calls", "reasoning", "reasoning_content", "reasoning_details"]
-              .includes(key)
-          ),
-        );
-        if (Object.keys(extra).length) parts.push(this.#code(JSON.stringify(extra), "json"));
-      }
-      if (event.status !== "complete" && event.status !== "tools") parts.push(`[${event.status}]`);
-      if (!parts.length) parts.push("[empty model response]");
-      if (event.type === "model") parts.unshift(`**${event.role} model outcome**`);
-      text = parts.join("\n\n");
-      part = "response";
-    } else if (event.type === "tool" || event.type === "tool_result") {
-      text = this.#code(event.type === "tool" ? event.code : event.text, event.type === "tool" ? "janet" : "text");
-    } else if (event.type === "saved") {
-      text = `Saved ${event.ref} @ ${event.after.slice(0, 7)}${event.pushed ? " · pushed" : ""}\n${event.text}`;
-    } else text = event.text;
-    const messages = this.#messages(text, event, part);
-    if (result) {
-      messages.push(...this.#messages(
-        result.persist
-          ? `-# result #${result.event} · start #${result.start} · parent ${
-            result.parent || "none"
-          } · memory [${result.memory_range.start},${result.memory_range.end}]`
-          : "-# temporary result · no durable history",
-        result,
-        "coordinates",
-      ));
-    }
-    return { frame: event, messages };
-  }
-
-  #code(text: string, language: string): string {
+export function render(value: unknown, terminal = false): { frame: z.infer<typeof Frame>; messages: Delivery[] } {
+  const result = terminal ? Result.parse(value) : undefined;
+  const frame = result ?? Frame.parse(value);
+  if (!terminal && frame.type === "result") throw new Error("result requires terminal delivery");
+  let body = frame.body ?? "";
+  if (frame.language) {
     let length = 3;
-    for (const [ticks] of text.matchAll(/`+/g)) length = Math.max(length, ticks.length + 1);
+    for (const [ticks] of body.matchAll(/`+/g)) length = Math.max(length, ticks.length + 1);
     const fence = "`".repeat(length);
-    return `${fence}${language}\n${text}\n${fence}`;
+    body = `${fence}${frame.language}\n${body}\n${fence}`;
   }
-
-  #messages(text: string, event: Anchor, part: string): Delivery[] {
-    if (!text.trim()) return [];
-    const world = event.world;
-    const footer = `-# ${event.event === null ? `${event.execution}:${event.sequence}` : `#${event.event}`} · author=${
-      JSON.stringify(event.author)
-    } · ${event.at} · self ${event.branch}:${event.execution.slice(0, 6)}${event.persist ? "" : " · temporary"}${
-      world.ref ? ` · ${world.ref}` : ""
-    }${world.revision ? ` @ ${world.revision.slice(0, 7)}` : " · unsaved"}`;
-    return splitDiscordMessages(text, 2000 - footer.length - 2).map((message, index) => ({
-      content: `${message}\n\n${footer}`,
-      key: `${event.execution}:${event.sequence}:${part}:${index}`,
-      persistent: event.persist,
-    }));
-  }
+  const parts = result
+    ? [{
+      key: "coordinates",
+      text: result.persist
+        ? `-# result #${result.event} · start #${result.start} · parent ${
+          result.parent || "none"
+        } · memory [${result.memory_range.start},${result.memory_range.end}]`
+        : "-# temporary result · no durable history",
+    }]
+    : frame.type === "display" && body.trim()
+    ? [{ key: "body", text: body }]
+    : [];
+  const footer = `-# ${frame.event === null ? `${frame.execution}:${frame.sequence}` : `#${frame.event}`} · author=${
+    JSON.stringify(frame.author)
+  } · ${frame.at} · self ${frame.branch}:${frame.execution.slice(0, 6)}${frame.persist ? "" : " · temporary"}${
+    frame.world.ref ? ` · ${frame.world.ref}` : ""
+  }${frame.world.revision ? ` @ ${frame.world.revision.slice(0, 7)}` : " · unsaved"}`;
+  return {
+    frame,
+    messages: parts.flatMap(({ key, text }) =>
+      splitDiscordMessages(text, 2000 - footer.length - 2).map((content, index) => ({
+        content: `${content}\n\n${footer}`,
+        key: `${frame.execution}:${frame.sequence}:${key}:${index}`,
+        persistent: frame.persist,
+      }))
+    ),
+  };
 }

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { RequestMethod, type REST } from "@discordjs/rest";
+import type { API } from "@discordjs/core/http-only";
 import type { Authority, Store } from "../store.ts";
 
 const Id = z.string().regex(/^\d{17,20}$/);
@@ -21,7 +21,7 @@ const Request = z.discriminatedUnion("type", [
 ]);
 
 export async function discord(
-  rest: REST,
+  api: API,
   authority: Authority,
   value: unknown,
   store: Store,
@@ -29,22 +29,15 @@ export async function discord(
 ): Promise<unknown> {
   const request = Request.parse(value);
   const context = authority.context;
-  const channel = `/channels/${context.channel}` as const;
   switch (request.type) {
     case "context":
       return context;
     case "listMessages": {
-      const query = new URLSearchParams({ limit: String(request.limit ?? 20) });
-      if (request.before) query.set("before", request.before);
-      const messages = await rest.get(`${channel}/messages`, { query, signal });
-      if (!Array.isArray(messages)) throw new Error("Discord list response is invalid");
+      const messages = await api.channels.getMessages(context.channel, {
+        limit: request.limit ?? 20,
+        before: request.before,
+      }, { signal });
       return messages.map((item) => {
-        if (
-          typeof item?.id !== "string" || typeof item.content !== "string" || typeof item.author?.id !== "string" ||
-          typeof item.author.username !== "string"
-        ) {
-          throw new Error("Discord message is invalid");
-        }
         const content = item.content.slice(0, 300);
         return {
           id: item.id,
@@ -55,22 +48,13 @@ export async function discord(
       });
     }
     case "getMessage":
-      return await rest.get(`${channel}/messages/${request.message}`, { signal });
+      return await api.channels.getMessage(context.channel, request.message, { signal });
     case "createMessage": {
       if (!authority.request) throw new Error("message creation requires an admitted request");
-      const result = await rest.post(`${channel}/messages`, {
-        signal,
-        body: {
-          content: request.content,
-          allowed_mentions: { parse: [] },
-        },
-      });
-      if (
-        !result || typeof result !== "object" || !("id" in result) || typeof result.id !== "string" ||
-        !/^\d{17,20}$/.test(result.id)
-      ) {
-        throw new Error("Discord create response has no message id");
-      }
+      const result = await api.channels.createMessage(context.channel, {
+        content: request.content,
+        allowed_mentions: { parse: [] },
+      }, { signal });
       store.event(authority.request, "owned", { message: result.id });
       return { id: result.id };
     }
@@ -79,26 +63,23 @@ export async function discord(
       const original = reaction && context.messageChannel !== undefined && request.message === context.message;
       const owned = authority.request && store.last(authority.request, "owned", "message", request.message);
       if (!original && !owned) throw new Error("message is outside this capability scope");
-      const route = reaction
-        ? `/channels/${original ? context.messageChannel : context.channel}/messages/${request.message}/reactions/${
-          encodeURIComponent(request.emoji)
-        }/@me` as const
-        : `${channel}/messages/${request.message}` as const;
-      await rest.request({
-        fullRoute: route,
-        method: {
-          editMessage: RequestMethod.Patch,
-          deleteMessage: RequestMethod.Delete,
-          addReaction: RequestMethod.Put,
-          removeReaction: RequestMethod.Delete,
-        }[
-          request.type
-        ],
-        signal,
-        body: request.type === "editMessage"
-          ? { content: request.content, allowed_mentions: { parse: [] } }
-          : undefined,
-      });
+      const channel = original ? context.messageChannel! : context.channel;
+      switch (request.type) {
+        case "editMessage":
+          await api.channels.editMessage(channel, request.message, {
+            content: request.content,
+            allowed_mentions: { parse: [] },
+          }, { signal });
+          break;
+        case "deleteMessage":
+          await api.channels.deleteMessage(channel, request.message, { signal });
+          break;
+        case "addReaction":
+          await api.channels.addMessageReaction(channel, request.message, request.emoji, { signal });
+          break;
+        case "removeReaction":
+          await api.channels.deleteOwnMessageReaction(channel, request.message, request.emoji, { signal });
+      }
       return true;
     }
   }

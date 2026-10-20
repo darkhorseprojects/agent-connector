@@ -1,5 +1,4 @@
 (import portable-agents/src/protocol :as wire)
-(import spork/json :as json)
 
 (defn spawn [value]
   (def config (dyn :capability/config))
@@ -11,20 +10,15 @@
     (with-dyns [:pa/limits (merge (dyn :pa/limits)
       {"frameBytes" (min ((dyn :pa/limits) "frameBytes") (config :maximumBytes))})]
       (ev/with-deadline (/ (config :timeoutMs) 1000)
-        (def input (string (json/encode {:scope (config :scope) :input value}) "\n"))
-        (assert (<= (+ 1 (length input)) ((dyn :pa/limits) "frameBytes")) "TransportLimit")
-        (wire/json input true)
-        (ev/write (child :in) input)
+        (wire/send (child :in) {:scope (config :scope) :input value})
         (ev/close (child :in))
         (def frame (wire/receive reader))
         (assert frame "capability closed without an outcome")
-        (when (has-key? frame "error")
-          (wire/record frame ["error"] [])
-          (error (frame "error")))
-        (wire/record frame ["value"] [])
+        (when (has-key? frame "error") (error (frame "error")))
+        (assert (has-key? frame "value") "capability sent no value")
         (assert (not (wire/receive reader)) "capability sent trailing output")
         (ev/take exited)
         (assert (= 0 (child :return-code)) "capability failed; effects may have happened")
         (postwalk (fn [value]
-          (cond (= value :json-null) nil (dictionary? value) (tabseq [[key item] :in (pairs value)] (keyword key) item) value))
+          (cond (= value :null) nil (dictionary? value) (tabseq [[key item] :in (pairs value)] (keyword key) item) value))
           (frame "value"))))))

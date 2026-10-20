@@ -49,12 +49,13 @@ export async function readSecret(label: string): Promise<string> {
 }
 
 export async function validateToken(token: string) {
-  const { REST } = await import("@discordjs/rest");
-  const rest = new REST({ version: "10" }).setToken(token);
-  const [user, application] = await Promise.all([rest.get("/users/@me"), rest.get("/oauth2/applications/@me")]);
-  const identity = z.object({ id: Id, username: z.string().regex(/\S/).regex(/^[^\0]+$/) }).parse(user);
-  const app = z.object({ id: Id }).parse(application);
-  return { bot: identity.id, application: app.id, botName: identity.username };
+  const [{ REST }, { API }] = await Promise.all([import("@discordjs/rest"), import("@discordjs/core/http-only")]);
+  const api = new API(new REST({ version: "10" }).setToken(token));
+  const [user, application] = await Promise.all([
+    api.users.getCurrent(),
+    api.oauth2.getCurrentBotApplicationInformation(),
+  ]);
+  return { bot: user.id, application: application.id, botName: user.username };
 }
 
 export async function registerCommand(

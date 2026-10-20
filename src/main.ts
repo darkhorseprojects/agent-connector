@@ -89,7 +89,7 @@ async function main(): Promise<void> {
     await runConnector({
       token: credential.token,
       config: { ...config, agents, identity: { application: credential.application, bot: credential.bot } },
-    }, new AbortController().signal);
+    });
   }
 }
 

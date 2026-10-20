@@ -3,41 +3,25 @@ import { join } from "node:path";
 import type { ConnectorConfig, InvocationContext, Overrides } from "./config.ts";
 
 export type CapabilityContext = InvocationContext & { parent?: string; messageChannel?: string };
-const events = [
-  "preparation_started",
-  "invocation_attempted",
-  "application_accepted",
-  "abort_requested",
-  "cancelled",
-  "delivered",
-  "failure",
-  "thread_attempt",
-  "thread_ready",
-  "detached",
-  "delivery_attempt",
-  "delivery_ack",
-  "owned",
-] as const;
-type RequestEvent = typeof events[number];
-type Control = {
-  key?: string;
-  channel?: string;
-  run?: number;
-  branch?: number;
-  stage?: string;
-  code?: string;
-  retryAt?: number;
-  replacement?: string;
-  member?: string;
-  state?: string;
-  persistent?: boolean;
-  message?: string;
-};
-type Facts = Partial<Record<RequestEvent, Control>>;
+type Incident = { stage?: string; branch?: number; code?: string; retryAt?: number };
+type Facts = Partial<{
+  preparation_started: Record<string, never>;
+  invocation_attempted: Record<string, never>;
+  application_accepted: { run: number; branch: number };
+  abort_requested: { replacement?: string; member?: string };
+  cancelled: { run?: number; state?: "cancelled" | "completed" };
+  delivered: Record<string, never>;
+  failure: Incident;
+  thread_attempt: Record<string, never>;
+  thread_ready: { channel: string };
+  detached: Incident;
+  delivery_attempt: { key: string; channel: string; persistent: boolean };
+  delivery_ack: { key: string; message?: string };
+  owned: { message: string };
+}>;
 export type Authority = {
   request?: string;
   context: CapabilityContext;
-  models: string[];
   expires: number;
   maximumBytes: number;
   deployment: string;
@@ -103,7 +87,7 @@ export class Store {
       CREATE INDEX requests_open ON requests(is_open);
       CREATE TABLE request_events (
         id INTEGER PRIMARY KEY, request TEXT NOT NULL REFERENCES requests(id),
-        kind TEXT NOT NULL CHECK(kind IN (${events.map((kind) => `'${kind}'`).join(",")})),
+        kind TEXT NOT NULL,
         data TEXT NOT NULL CHECK(json_valid(data)),
         created_at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now'))
       ) STRICT;
@@ -183,55 +167,40 @@ export class Store {
     this.#db.close();
   }
 
-  admit(value: Omit<Request, "facts" | "input"> & { input: string }, key: string): Request {
-    this.#db.exec("BEGIN IMMEDIATE");
-    try {
-      if (
-        !this.#db.prepare("SELECT id FROM requests WHERE input_key=?").get(key) && Number(
-            this.#db.prepare(`
-        SELECT count(*) n FROM request_rows WHERE is_open AND json_type(facts,'$.invocation_attempted') IS NULL
-          AND NOT (:replace AND replacing AND policy=:policy AND member=:member AND channel=:channel)`)
-              .get({
-                replace: Number(value.source.replace),
-                policy: value.context.policy,
-                member: value.context.member,
-                channel: value.context.channel,
-              })!.n,
-          ) >= this.config.limits.pending_requests
-      ) {
-        throw new Error("Queue capacity exceeded; request rejected.");
-      }
-      const { id, input, ...snapshot } = value;
-      const inserted = this.#db.prepare(
-        "INSERT INTO requests(id,input_key,admission,input) VALUES(?,?,?,?) ON CONFLICT(input_key) DO NOTHING",
-      ).run(id, key, JSON.stringify(snapshot), value.persistent ? input : null);
-      const request: Request = JSON.parse(
-        this.#db.prepare("SELECT record FROM request_rows WHERE input_key=?").get(key)!.record as string,
+  admit(value: Omit<Request, "facts" | "input"> & { input: string }, key: string): string {
+    const { id, input, ...snapshot } = value;
+    const inserted = this.#db.prepare(`INSERT INTO requests(id,input_key,admission,input)
+      SELECT ?,?,?,? WHERE (SELECT count(*) FROM request_rows WHERE is_open
+      AND json_type(facts,'$.invocation_attempted') IS NULL
+      AND NOT (? AND replacing AND policy=? AND member=? AND channel=?))<?
+      ON CONFLICT(input_key) DO NOTHING RETURNING id`)
+      .get(
+        id,
+        key,
+        JSON.stringify(snapshot),
+        value.persistent ? input : null,
+        Number(value.source.replace),
+        value.context.policy,
+        value.context.member,
+        value.context.channel,
+        this.config.limits.pending_requests,
       );
-      this.#db.exec("COMMIT");
-      if (!value.persistent && inserted.changes) this.#temporary.set(request.id, input);
-      return { ...request, input: this.#temporary.get(request.id) ?? request.input };
-    } catch (error) {
-      this.#db.exec("ROLLBACK");
-      throw error;
-    }
+    const admitted = inserted?.id ?? this.#db.prepare("SELECT id FROM requests WHERE input_key=?").get(key)?.id;
+    if (typeof admitted !== "string") throw new Error("Queue capacity exceeded; request rejected.");
+    if (!value.persistent && inserted) this.#temporary.set(admitted, input);
+    return admitted;
   }
 
   grant(request: string | Pick<Authority, "context" | "deployment">) {
-    let scope = crypto.getRandomValues(new Uint8Array(32)).toHex();
     const admitted = typeof request === "string";
-    this.#db.prepare(
-      "INSERT INTO capabilities(scope,request,authority,maximum_bytes) VALUES(?,?,?,?) ON CONFLICT(request) DO NOTHING",
-    )
-      .run(
-        scope,
-        admitted ? request : null,
-        admitted ? null : JSON.stringify({ ...request, expires: Date.now() + 2000 }),
-        this.config.limits.rpc_bytes,
-      );
-    if (admitted) {
-      scope = this.#db.prepare("SELECT scope FROM capabilities WHERE request=?").get(request)!.scope as string;
-    }
+    const scope = this.#db.prepare(
+      "INSERT INTO capabilities(scope,request,authority,maximum_bytes) VALUES(?,?,?,?) ON CONFLICT(request) DO UPDATE SET request=excluded.request RETURNING scope",
+    ).get(
+      crypto.getRandomValues(new Uint8Array(32)).toHex(),
+      admitted ? request : null,
+      admitted ? null : JSON.stringify({ ...request, expires: Date.now() + 2000 }),
+      this.config.limits.rpc_bytes,
+    )!.scope as string;
     const authority = this.authority(scope);
     return {
       directory: this.config.directory,
@@ -242,15 +211,11 @@ export class Store {
   }
 
   authority(scope: string): Authority {
-    const row = this.#db.prepare("SELECT authority,maximum_bytes FROM authorities WHERE scope=?").get(scope);
-    if (!row) throw new Error("Capability scope unknown or revoked");
-    const authority: Authority = JSON.parse(row.authority as string);
-    if (authority.expires <= Date.now()) throw new Error("Capability scope expired");
-    return {
-      ...authority,
-      maximumBytes: Math.min(Number(row.maximum_bytes), this.config.limits.rpc_bytes),
-      models: JSON.parse(authority.deployment).models,
-    };
+    const row = this.#db.prepare(
+      "SELECT json_set(authority,'$.maximumBytes',min(maximum_bytes,?)) authority FROM authorities WHERE scope=? AND json_extract(authority,'$.expires')>?",
+    ).get(this.config.limits.rpc_bytes, scope, Date.now());
+    if (!row) throw new Error("Capability scope expired or revoked");
+    return JSON.parse(row.authority as string);
   }
 
   catalog(scope: string, modality: string, value?: unknown): unknown {
@@ -271,18 +236,18 @@ export class Store {
     this.#db.prepare("DELETE FROM capabilities WHERE scope=?").run(scope);
   }
 
-  event(
+  event<K extends keyof Facts>(
     request: string,
-    kind: RequestEvent,
-    data: Control = {},
+    kind: K,
+    data?: NonNullable<Facts[K]>,
     payload?: { content?: string; message?: string; detail?: string },
   ): void {
-    const persistent = data.persistent !== false &&
+    const persistent = !(data && "persistent" in data && data.persistent === false) &&
       this.#db.prepare("SELECT persistent FROM requests WHERE id=?").get(request)?.persistent === 1;
     this.#db.prepare("INSERT INTO request_events(request,kind,data) VALUES(?,?,?)").run(
       request,
       kind,
-      JSON.stringify(persistent ? { ...data, ...payload } : data),
+      JSON.stringify(persistent ? { ...data, ...payload } : data ?? {}),
     );
     if (["delivered", "cancelled", "failure"].includes(kind)) this.#temporary.delete(request);
   }
@@ -297,23 +262,7 @@ export class Store {
   }
 
   *deliveries(request: string, messages: Delivery[], channel: string, signal: AbortSignal): Generator<Delivery> {
-    const rows = this.#db.prepare(`WITH receipts AS (
-      SELECT json_extract(data,'$.key') key,max(kind='delivery_attempt') attempted,max(kind='delivery_ack') acknowledged
-      FROM request_events WHERE request=? AND kind IN ('delivery_attempt','delivery_ack') GROUP BY key
-    ) SELECT CAST(i.key AS INTEGER) position,coalesce(r.attempted,0) attempted,
-      (SELECT count(*) FROM receipts WHERE attempted)+count(*) FILTER(WHERE r.attempted IS NOT 1) OVER() total
-      FROM json_each(?) i LEFT JOIN receipts r ON r.key=i.value WHERE r.acknowledged IS NOT 1 ORDER BY position`)
-      .all(request, JSON.stringify(messages.map((item) => item.key)));
-    for (const row of rows) {
-      if (row.attempted) {
-        throw new Error(`AMBIGUOUS delivery ${messages[Number(row.position)].key}; refusing automatic resend`);
-      }
-      if (Number(row.total) > this.config.limits.output_messages) {
-        throw new Error("agent output exceeds configured message limit");
-      }
-    }
-    for (const row of rows) {
-      const message = messages[Number(row.position)];
+    for (const message of messages) {
       this.#db.exec("BEGIN IMMEDIATE");
       try {
         signal.throwIfAborted();
@@ -346,20 +295,14 @@ export class Store {
     }
   }
 
-  recover(): void {
-    for (
-      const row of this.#db.prepare(`SELECT id FROM requests WHERE is_open AND persistent=0
-      AND json_type(facts,'$.invocation_attempted') IS NULL AND json_type(facts,'$.abort_requested') IS NULL`).all()
-    ) {
-      if (!this.#temporary.has(row.id as string)) {
-        this.event(row.id as string, "failure", { code: "TemporaryInputLost", stage: "admission" });
-      }
-    }
-  }
-
   open(
     context?: Pick<InvocationContext, "policy" | "member" | "channel">,
   ): (Request & { ready: boolean; abort: boolean; observationKey: string })[] {
+    this.#db.prepare(`INSERT INTO request_events(request,kind,data)
+      SELECT id,'failure',json_object('code','TemporaryInputLost','stage','admission') FROM requests
+      WHERE is_open AND persistent=0 AND json_type(facts,'$.invocation_attempted') IS NULL
+      AND json_type(facts,'$.abort_requested') IS NULL AND id NOT IN (SELECT value FROM json_each(?))`)
+      .run(JSON.stringify([...this.#temporary.keys()]));
     return this.#db.prepare(`SELECT record,ready,abort,observation_key FROM queue
       WHERE :policy IS NULL OR policy=:policy AND member=:member AND (channel=:channel OR destination=:channel)
       ORDER BY replacing DESC,length(message),message,sequence`)

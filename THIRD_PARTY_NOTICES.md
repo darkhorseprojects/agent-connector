@@ -18,10 +18,9 @@ under MIT.
 - Source: https://github.com/denoland/std
 - License: https://github.com/denoland/std/blob/main/LICENSE
 
-## discord.js
+## Discord APIs
 
-`discord.js` and the pinned `@discordjs/*` packages are Copyright the discord.js contributors and licensed under
-Apache-2.0.
+The pinned `@discordjs/*` packages are Copyright the discord.js contributors and licensed under Apache-2.0.
 
 - Source: https://github.com/discordjs/discord.js
 - License: https://github.com/discordjs/discord.js/blob/main/LICENSE
@@ -32,17 +31,12 @@ The following pinned packages are licensed under MIT. Copyright and attribution 
 distributions:
 
 - `@sapphire/async-queue`
-- `@sapphire/shapeshift` (discord.js transitive dependency)
 - `@sapphire/snowflake`
 - `@types/node`
 - `@types/ws`
 - `@vladfrangu/async_event_emitter`
 - `discord-api-types`
-- `fast-deep-equal`
-- `lodash`
-- `lodash.snakecase`
 - `magic-bytes.js`
-- `ts-mixer`
 - `undici`
 - `undici-types`
 - `ws`

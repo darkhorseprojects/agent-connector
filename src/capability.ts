@@ -50,17 +50,29 @@ export async function capability(directory: string, kind: string): Promise<void>
     }, 250);
     let value: unknown;
     if (kind === "discord" && policy.discord) {
-      const [{ REST }, { discord }] = await Promise.all([import("@discordjs/rest"), import("./discord/capability.ts")]);
+      const [{ REST }, { API }, { discord }] = await Promise.all([
+        import("@discordjs/rest"),
+        import("@discordjs/core/http-only"),
+        import("./discord/capability.ts"),
+      ]);
       value = await discord(
-        new REST({ version: "10" }).setToken(credential.token),
+        new API(new REST({ version: "10" }).setToken(credential.token)),
         authority,
         request.input,
         store,
         signal,
       );
-    } else if (kind === "model" && authority.models.length) {
+    } else if (kind === "model" && policy.models.length) {
       const { model } = await import("./model/capability.ts");
-      value = await model(await loadOpenRouterKey(), authority, request.scope, request.input, store, signal);
+      value = await model(
+        await loadOpenRouterKey(),
+        policy.models,
+        maximumBytes,
+        request.scope,
+        request.input,
+        store,
+        signal,
+      );
     } else throw new Error("capability is not permitted");
     store.authority(request.scope);
     response = encoder.encode(JSON.stringify({ value }) + "\n");
