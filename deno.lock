@@ -454,7 +454,7 @@
       "npm:zod@4.6.7"
     ],
     "links": {
-      "jsr:@darkhorseprojects/portable-agents@0.3.0": {}
+      "jsr:@darkhorseprojects/portable-agents@0.2.0": {}
     }
   }
 }

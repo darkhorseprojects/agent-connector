@@ -18,8 +18,9 @@ agents:
         library: zinc/jpm_tree/lib
     limits: { frameBytes: 16777216, admissionSeconds: 10 }
     discord: true
+    inspect: true
     images: true
-    options: [config.chat, config.rerank, config.thinking, config.rounds, input.parent, input.persist]
+    options: [config.chat, config.rerank, config.score, config.thinking, config.rounds, input.parent, input.persist]
     models: [openrouter:YOUR_MODEL]
     user:
       members: ["000000000000000000"]

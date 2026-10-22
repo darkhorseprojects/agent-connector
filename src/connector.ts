@@ -1,4 +1,5 @@
 import { API } from "@discordjs/core/http-only";
+import { AgentError } from "@darkhorseprojects/portable-agents";
 import { REST } from "@discordjs/rest";
 import { WebSocketManager, WebSocketShardEvents, WebSocketShardStatus } from "@discordjs/ws";
 import { DiscordSnowflake } from "@sapphire/snowflake";
@@ -63,7 +64,10 @@ export async function runConnector({ token, config }: { token: string; config: C
       GatewayIntentBits.MessageContent,
   });
   const parents = new Map<string, string | null>();
-  const observations = new Map<string, { kind: "request" | "abort" | "catalog"; controller: AbortController }>();
+  const observations = new Map<
+    string,
+    { kind: "request" | "abort" | "catalog" | "inspect"; controller: AbortController }
+  >();
   const sessions = new Map<string, Record<string, unknown>>();
 
   const drain = () => {
@@ -202,6 +206,43 @@ export async function runConnector({ token, config }: { token: string; config: C
       if (command) throw new Error("This command is not configured here.");
       return;
     }
+    if (command && ["views", "render"].includes(action)) {
+      if (!policy.inspect) throw new Error("Prompt inspection is not granted here.");
+      if ([...observations.values()].filter((item) => item.kind !== "abort").length >= config.concurrency) {
+        throw new Error("All observation slots are occupied; retry shortly.");
+      }
+      const point = Id.parse(args.point);
+      const controller = new AbortController();
+      observations.set(source.id, { kind: "inspect", controller });
+      try {
+        const value = await runAgent({
+          agent: policy,
+          context,
+          entry: action,
+          input: JSON.stringify({ event: point }),
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(config.limits.lifetime_ms)]),
+        });
+        const result = z.object({
+          event: Id,
+          request: z.object({ body: z.string() }).optional(),
+          views: z.unknown().optional(),
+        }).parse(value);
+        const text = action === "render" ? result.request!.body : JSON.stringify(value, null, 2);
+        const data = new TextEncoder().encode(text);
+        if (data.length > config.limits.rpc_bytes) {
+          throw new Error("Inspection exceeds rpc_bytes; increase the configured limit.");
+        }
+        await api.interactions.editReply(source.application_id, source.token, {
+          content: `${action === "render" ? "Exact model request" : "Recorded memory windows"} · prompt #${point}`,
+          files: [{ name: `${action}-${point}.json`, data, contentType: "application/json; charset=utf-8" }],
+          allowed_mentions: { parse: [] },
+        });
+      } finally {
+        observations.delete(source.id);
+        drain();
+      }
+      return;
+    }
     const session = JSON.stringify([context.application, context.policy, member, context.channel]);
     const subcommand = command && action === "queue" ? source.data.options?.[0]?.name : undefined;
     if (action === "abort" || action === "queue" && subcommand !== "add") {
@@ -283,7 +324,8 @@ export async function runConnector({ token, config }: { token: string; config: C
       view = "user";
       const settings = Object.entries(args).filter(([name]) => ["call", "branch", "merge", "push"].includes(name))
         .map(([name, value]) => `:${name} ${JSON.stringify(value)}`);
-      code = `(save ${JSON.stringify(args.message)} {${settings.join(" ")}})`;
+      const message = z.string().trim().min(1).max(2048).parse(args.message);
+      code = `(save ${JSON.stringify(message)} {${settings.join(" ")}})`;
     }
     if (view === "user") {
       if (!policy.user?.members.includes(member)) throw new Error("Direct execution is not granted to you here.");
@@ -353,7 +395,7 @@ export async function runConnector({ token, config }: { token: string; config: C
           else if (
             source.type === InteractionType.ApplicationCommand &&
             source.data.type === ApplicationCommandType.ChatInput &&
-            ["agent", "queue", "reset", "save", "abort"].includes(source.data.name)
+            ["agent", "queue", "reset", "save", "abort", "views", "render"].includes(source.data.name)
           ) {
             await api.interactions.defer(source.id, source.token, { flags: MessageFlags.Ephemeral });
             let content;
@@ -394,7 +436,6 @@ async function execute(
   const context = { ...admission.context, channel: admission.facts.thread_ready?.channel ?? admission.context.channel };
   const policy = config.agents[admission.context.policy];
   let typing: ReturnType<typeof setInterval> | undefined;
-  let traceback: string | undefined;
   try {
     signal.throwIfAborted();
     if (abort && !admission.facts.invocation_attempted) {
@@ -529,20 +570,30 @@ async function execute(
       input: admission.input,
       service,
       observe: async (event) => {
-        if (event.type === "log") {
-          if (event.stage.endsWith(".begin") || event.stage.endsWith(".end")) {
-            stage = event.stage.slice(0, event.stage.lastIndexOf("."));
+        if (event.type === "diagnostic") {
+          store.event(admission.id, "diagnostic", { code: event.code, level: event.level }, event);
+          if (event.level !== "debug" || Deno.args.includes("--debug")) {
+            console.error(`[${admission.id}] ${JSON.stringify(event)}`);
           }
-        } else if (event.type === "traceback") {
-          traceback = event.message;
         } else {
-          const { frame, messages } = render(event.value, event.type === "result");
+          const { frame, messages } = render(
+            event.value,
+            event.type === "result",
+            !!store.last(
+              admission.id,
+              "delivery_attempt",
+              "execution",
+              String((event.value as { execution?: unknown })?.execution),
+            ),
+          );
           if (frame.type === "start" && frame.root) {
             if (
               branch !== undefined && branch !== frame.branch || frame.execution !== `${admission.id}/${frame.branch}`
             ) throw new Error("root execution changed");
             branch = frame.branch;
-            if (frame.persist) store.event(admission.id, "application_accepted", { run: frame.run, branch });
+            if (frame.persist && !store.last(admission.id, "application_accepted")) {
+              store.event(admission.id, "application_accepted", { run: frame.run, branch });
+            }
           }
           if (
             event.type === "result" && branch !== undefined && frame.execution !== `${admission.id}/${branch}`
@@ -571,12 +622,22 @@ async function execute(
           ? "code" in error ? String(error.code) : error.name
           : "UnknownFailure",
       },
-      { message: String(error), detail: traceback },
+      {
+        message: error instanceof Error ? error.message : String(error),
+        detail: error instanceof AgentError ? error.detail : error instanceof Error ? error.stack : undefined,
+        context: error instanceof AgentError ? error.context : undefined,
+      },
     );
-    console.error(`[${admission.id}] ${error}\nInspect with: agc incident ${admission.id}`);
-    if (!abort) {
+    console.error(
+      `[${admission.id}] ${
+        JSON.stringify(error instanceof Error ? error.message : String(error))
+      }\nInspect with: agc incident ${admission.id}`,
+    );
+    if (!abort && (branch === undefined || timeout)) {
       await api.channels.createMessage(context.channel, {
-        content: `Request interrupted. Incident: ${admission.id}`,
+        content: `Request ${timeout ? "detached" : "failed"}: ${
+          String(error instanceof Error ? error.message : error).slice(0, 1200)
+        }\n-# incident ${admission.id}`,
         allowed_mentions: { parse: [] },
       }).catch(console.error);
     }

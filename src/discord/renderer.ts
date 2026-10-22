@@ -6,15 +6,20 @@ const Coordinate = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 const Id = Coordinate.min(1);
 const Frame = z.object({
   type: z.enum(["start", "display", "result"]),
+  kind: z.string(),
   run: Id,
   branch: Id,
+  caller: Id.nullable(),
+  prompt: Id.nullable(),
+  related: Id.nullable(),
+  status: z.string(),
   execution: z.string(),
   persist: z.boolean(),
   author: z.string(),
   at: z.string(),
   sequence: Id,
   event: Id.nullable(),
-  world: z.object({ ref: z.string().nullish(), revision: z.string().nullish() }),
+  world: z.object({ name: z.string(), ref: z.string().nullish(), revision: z.string().nullish() }),
   root: z.boolean(),
   body: z.string().nullish(),
   language: z.string().regex(/^[a-z0-9_+-]+$/).nullish(),
@@ -27,41 +32,58 @@ const Result = Frame.extend({
   memory_range: z.object({ start: Coordinate, end: Coordinate }),
 });
 
-export function render(value: unknown, terminal = false): { frame: z.infer<typeof Frame>; messages: Delivery[] } {
-  const result = terminal ? Result.parse(value) : undefined;
-  const frame = result ?? Frame.parse(value);
+export function render(
+  value: unknown,
+  terminal = false,
+  introduced = false,
+): { frame: z.infer<typeof Frame>; messages: Delivery[] } {
+  const frame = terminal ? Result.parse(value) : Frame.parse(value);
   if (!terminal && frame.type === "result") throw new Error("result requires terminal delivery");
-  const body = frame.body ?? "";
-  const parts = result
-    ? [{
-      key: "coordinates",
-      text: result.persist
-        ? `-# result #${result.event} · start #${result.start} · parent ${
-          result.parent || "none"
-        } · memory [${result.memory_range.start},${result.memory_range.end}]`
-        : "-# temporary result · no durable history",
-    }]
-    : frame.type === "display" && body.trim()
-    ? [{ key: "body", text: body }]
-    : [];
-  const footer = "-# " + [
-    frame.event === null ? `${frame.execution}:${frame.sequence}` : `#${frame.event}`,
-    `author=${JSON.stringify(frame.author)}`,
-    frame.at,
-    `self ${frame.branch}:${frame.execution.slice(0, 6)}${frame.persist ? "" : " · temporary"}`,
-    frame.world.ref ?? "",
-    frame.world.revision ? `@ ${frame.world.revision.slice(0, 7)}` : "unsaved",
-  ].filter(Boolean).map((field) => deriveThreadTitle(field, 128).replace(/[\\`*_~|[\]<>]/g, "\\$&")).join(" · ");
+  if (frame.type !== "display" || !frame.body?.trim()) return { frame, messages: [] };
+  const label = frame.persist ? `#${frame.event}` : `temporary ${frame.sequence}`;
+  const ref = frame.world.ref?.replace(/^refs\/heads\//, "");
+  const origin = [
+    frame.world.name,
+    ref && `${ref}${frame.world.revision ? `@${frame.world.revision.slice(0, 7)}` : ""}`,
+  ]
+    .filter(Boolean).map((part) => deriveThreadTitle(part!, 48).replace(/[\\`*_~|[\]<>]/g, "\\$&")).join(" · ");
+  const tool = frame.kind === "code-admission"
+    ? `tool ${label}`
+    : frame.kind === "tool-result" || frame.related !== null
+    ? `result ${label}${frame.related ? ` → tool ${frame.persist ? "#" : "temporary "}${frame.related}` : ""}`
+    : "";
+  const introduction = `**self ${frame.branch}${frame.caller ? ` ← ${frame.caller}` : ""}** · ${origin}${
+    frame.persist ? "" : " · temporary"
+  }`;
+  const action = tool ? `**self ${frame.branch} · ${tool}${frame.status === "failed" ? " failed" : ""}**` : "";
+  const heading = [
+    !introduced ? introduction : "",
+    tool && `**${introduced ? `self ${frame.branch} · ` : ""}${tool}${frame.status === "failed" ? " failed" : ""}**`,
+  ].filter(Boolean).join("\n\n");
+  const footer = !tool || frame.status !== "complete"
+    ? "-# " + [
+      `self ${frame.branch}`,
+      frame.kind === "response" && ["complete", "tools"].includes(frame.status) ? "" : frame.status,
+      `event ${label}`,
+      frame.prompt && `${frame.persist ? "prompt #" : "local prompt "}${frame.prompt}`,
+      frame.kind === "error" && `incident ${frame.execution.split("/")[0]}`,
+    ].filter(Boolean).join(" · ")
+    : "";
+  const parts = splitDiscordMessages(
+    frame.body,
+    2000 - introduction.length - action.length - footer.length - 6,
+    frame.language ?? undefined,
+  );
   return {
     frame,
-    messages: parts.flatMap(({ key, text }) =>
-      splitDiscordMessages(text, 2000 - footer.length - 2, key === "body" ? frame.language ?? undefined : undefined)
-        .map((message, index) => ({
-          ...message,
-          content: `${message.content}\n\n${footer}`,
-          key: `${frame.execution}:${frame.sequence}:${key}:${index}`,
-          persistent: frame.persist,
-        }))
-    ),
+    messages: parts.map((part, index) => ({
+      ...part,
+      content: `${index === 0 && heading ? `${heading}\n\n` : ""}${part.content}${
+        index === parts.length - 1 && footer ? `\n\n${footer}` : ""
+      }`,
+      key: `${frame.execution}:${frame.sequence}:body:${index}`,
+      execution: frame.execution,
+      persistent: frame.persist,
+    })),
   };
 }

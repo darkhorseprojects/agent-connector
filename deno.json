@@ -1,5 +1,5 @@
 {
-  "version": "0.3.0",
+  "version": "0.2.0",
   "license": "AGPL-3.0-only",
   "tasks": {
     "check": "deno fmt --check && deno lint && deno check --frozen src/main.ts",

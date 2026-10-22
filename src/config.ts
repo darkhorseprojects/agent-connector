@@ -23,6 +23,7 @@ const AgentSource = z.strictObject({
     admissionSeconds: z.number().positive(),
   }),
   discord: z.boolean().default(false),
+  inspect: z.boolean().default(false),
   images: z.boolean().default(false),
   options: z.array(Text).refine((items) => new Set(items).size === items.length).default([]),
   models: z.array(Text.regex(/^openrouter:[A-Za-z0-9][A-Za-z0-9._~:/-]{0,199}$/))

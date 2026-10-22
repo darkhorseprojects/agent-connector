@@ -4,7 +4,7 @@ import { type Deployment, expandTemplate, invocationConfig, type InvocationConte
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
-type Observation = Extract<Event, { type: "log" | "traceback" }> | { type: "emit" | "result"; value: unknown };
+type Observation = Extract<Event, { type: "diagnostic" }> | { type: "emit" | "result"; value: unknown };
 
 export async function materializePackages(directory: string): Promise<void> {
   const path = join(directory, ".agc", "libraries");
@@ -94,7 +94,10 @@ export async function runAgent(options: {
       const value = JSON.parse(decoder.decode(event.output));
       if (event.type === "result") result = value;
       await options.observe?.({ type: event.type, value });
-    } else await options.observe?.(event);
+    } else {
+      if (options.observe) await options.observe(event);
+      else if (event.level !== "debug" || Deno.args.includes("--debug")) console.error(JSON.stringify(event));
+    }
   }
   return result;
 }

@@ -45,8 +45,11 @@ export async function model(
       provider: z.record(z.string(), z.unknown()).optional(),
     }).parse(JSON.parse(request.body));
     if (url.pathname.endsWith("/chat/completions")) {
-      z.object({ max_tokens: Capacity, stream: z.literal(false) }).parse(body);
-      body.provider = { ...body.provider as object, require_parameters: true, allow_fallbacks: false };
+      z.object({
+        max_tokens: Capacity,
+        stream: z.literal(false),
+        provider: z.object({ require_parameters: z.literal(true), allow_fallbacks: z.literal(false) }),
+      }).parse(body);
     }
   }
   const response = await fetch(url, {
@@ -54,7 +57,7 @@ export async function model(
     redirect: "error",
     signal,
     headers: { authorization: `Bearer ${key}`, ...(body ? { "content-type": "application/json" } : {}) },
-    body: body === undefined ? undefined : JSON.stringify(body),
+    body: body === undefined ? undefined : request.body,
   });
   if (!response.body || request.method === "GET" && !response.ok) {
     throw new Error(`OpenRouter response failed: HTTP ${response.status}`);

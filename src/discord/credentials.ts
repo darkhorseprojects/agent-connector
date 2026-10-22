@@ -104,12 +104,38 @@ export async function registerCommand(
         ],
       },
       { name: "abort", description: "Interrupt current work without submitting an inquiry" },
+      ...(exposed.some((agent) => agent.inspect)
+        ? [
+          {
+            name: "views",
+            description: "Inspect the memory windows used by a model request",
+            options: [{
+              type: 4,
+              name: "point",
+              description: "Model-admission event ID",
+              required: true,
+              min_value: 1,
+            }],
+          },
+          {
+            name: "render",
+            description: "Download the exact full model request",
+            options: [{
+              type: 4,
+              name: "point",
+              description: "Model-admission event ID",
+              required: true,
+              min_value: 1,
+            }],
+          },
+        ]
+        : []),
       ...(exposed.some((agent) => agent.user)
         ? [{
           name: "save",
           description: "Save a world source file with your own permission",
           options: [
-            { type: 3, name: "message", description: "Save message", required: true, max_length: 2048 },
+            { type: 3, name: "message", description: "Git commit message", required: true, max_length: 2048 },
             {
               type: 4,
               name: "call",

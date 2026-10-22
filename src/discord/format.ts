@@ -8,11 +8,11 @@ export type FormattedMessage = {
 export function splitDiscordMessages(text: string, maximum = 2000, language?: string): FormattedMessage[] {
   if (!Number.isSafeInteger(maximum) || maximum < 16) throw new RangeError("maximum must be an integer of at least 16");
   if (language !== undefined) {
-    const tag = language.slice(0, 32);
+    const tag = language === "janet" ? "clojure" : language.slice(0, 32);
     const content = `\`\`\`${tag}\n${text}\n\`\`\``;
     return content.length <= maximum && !text.includes("```")
       ? [{ content }]
-      : [{ content: "Output attached.", attachment: { name: `output.${tag}`, text } }];
+      : [{ content: "Output attached.", attachment: { name: `output.${language}`, text } }];
   }
   const messages: FormattedMessage[] = [];
   let pending = "";
@@ -25,7 +25,7 @@ export function splitDiscordMessages(text: string, maximum = 2000, language?: st
     let attachment: FormattedMessage["attachment"];
     if (node.type === "code") {
       const language = node.lang && /^[a-z0-9_+-]{1,32}$/i.test(node.lang) ? node.lang : "";
-      content = `\`\`\`${language}\n${node.value}\n\`\`\``;
+      content = `\`\`\`${language === "janet" ? "clojure" : language}\n${node.value}\n\`\`\``;
       if (content.length > maximum || node.value.includes("```")) {
         attachment = { name: `output.${language || "txt"}`, text: node.value };
       }

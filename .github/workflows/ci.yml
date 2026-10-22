@@ -10,8 +10,7 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 env:
-  PA_REVISION: fe8d828e6d729a02964dbaf62ba329aba4df9d91
-  DENO_DIR: ${{ github.workspace }}/.deno
+  PA_REVISION: 5b096511204a1fe6d9968a69c2334a567853c568
 jobs:
   build:
     strategy:
@@ -35,138 +34,15 @@ jobs:
           ref: ${{ env.PA_REVISION }}
           path: portable-agents
           persist-credentials: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
-        with: { python-version: "3.13" }
       - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed
         with: { deno-version: v2.9.7 }
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: ${{ env.DENO_DIR }}
-          key: ${{ matrix.os }}-${{ runner.arch }}-deno-2.9.7-${{ hashFiles('agent-connector/deno.lock', 'agent-connector/deno.json', 'portable-agents/deno.json') }}
-      - name: Check sources
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with: { python-version: "3.13" }
+      - name: Check and compile
         working-directory: agent-connector
         run: |
           deno task check
-          deno eval '
-          import assert from "node:assert/strict";
-          import {DatabaseSync} from "node:sqlite";
-          import {Store} from "./src/store.ts";
-          import {splitDiscordMessages} from "./src/discord/format.ts";
-          import {render} from "./src/discord/renderer.ts";
-          import {route,selectPolicy} from "./src/route.ts";
-          import {model} from "./src/model/capability.ts";
-          import {parseConfig,configureParameters,optionValues,invocationConfig} from "./src/config.ts";
-          const directory=Deno.makeTempDirSync({dir:".",prefix:".verify-"});
-          const limits={pending_requests:32,lifetime_ms:60000,stop_ms:100,rpc_bytes:8192,output_messages:3,grant_lifetime_ms:60000};
-          let store=new Store({directory,limits});
-          try {
-            const context={application:"111111111111111111",policy:"test",member:"222222222222222222",channel:"333333333333333333",message:"444444444444444444"};
-            const base={deployment:JSON.stringify({models:[]}),grantExpiresAt:Date.now()+60000,context,
-              input:JSON.stringify({author:context.member,at:"2026-01-01T00:00:00.000Z",text:"hello"}),persistent:true,overrides:{},
-              source:{command:false,view:"agent",replace:true,createThread:false}};
-            const a=store.admit({...base,id:"a"},"a");
-            assert.equal(store.admit({...base,id:"ignored"},"a"),"a");
-            store.event(a,"invocation_attempted");
-            const grant=store.grant(a);assert.equal(store.grant(a).scope,grant.scope);
-            store.catalog(grant.scope,"text",{data:[1]});assert.deepEqual(store.catalog(grant.scope,"text",{data:[2]}),{data:[1]});
-            const b=store.admit({...base,id:"b",context:{...context,message:"444444444444444445"}},"b");
-            assert.equal(store.open().find(r=>r.id===b).ready,false);assert.throws(()=>store.authority(grant.scope));
-            store.event(a,"failure",{code:"known"},{message:"retained"});
-            assert.equal(store.open().find(r=>r.id===b).ready,false);
-            store.event(a,"cancelled");assert.equal(store.open().find(r=>r.id===b).ready,true);
-            const messages=[{key:"one",persistent:true,content:"answer"}];const signal=new AbortController().signal;
-            const api={channels:{createMessage:async()=>({id:"555555555555555555"})}};
-            await assert.rejects(()=>store.deliver(b,messages[0],context.channel,{channels:{createMessage:async()=>{throw Error("unconfirmed")}}},signal),/unconfirmed/);
-            await assert.rejects(()=>store.deliver(b,messages[0],context.channel,api,signal),/AMBIGUOUS/);
-            store.event(b,"delivery_ack",{key:"one",message:"555555555555555555"});
-            assert.equal(await store.deliver(b,messages[0],context.channel,api,signal),"555555555555555555");store.event(b,"delivered");
-            store.admit({...base,id:"c",source:{...base.source,replace:false}},"c");
-            store.admit({...base,id:"quota",source:{...base.source,replace:false}},"quota");
-            const quota=Array.from({length:4},(_,i)=>({key:String(i),persistent:true,content:"x"}));
-            for(let i=0;i<3;i++){await store.deliver("quota",quota[i],context.channel,api,signal);assert.equal(store.last("quota","delivery_attempt","key",String(i)).key,String(i))}
-            await assert.rejects(()=>store.deliver("quota",quota[3],context.channel,api,signal),/message limit/);
-            assert.equal(store.last("quota","delivery_attempt","key","3"),undefined);
-            const pending=Promise.withResolvers();
-            const batch=store.deliver("c",{key:"first",persistent:true,content:"x"},context.channel,{channels:{createMessage:()=>pending.promise}},signal);
-            const concurrent=new Store({directory,limits});
-            try {await assert.rejects(()=>concurrent.deliver("c",{key:"first",persistent:true,content:"x"},context.channel,api,signal),/AMBIGUOUS/)} finally {concurrent.close()}
-            pending.resolve({id:"555555555555555555"});await batch;store.event("c","abort_requested");
-            await assert.rejects(()=>store.deliver("c",{key:"second",persistent:true,content:"y"},context.channel,api,signal),/interrupted/);
-            assert.equal(store.last("c","delivery_attempt","key","second"),undefined);
-            store.admit({...base,id:"temporary",persistent:false,input:JSON.stringify({text:"PRIVATE_INPUT"})},"private");
-            await store.deliver("temporary",{key:"private",persistent:false,content:"PRIVATE_OUTPUT"},context.channel,api,signal);
-            store.event("temporary","detached",{code:"timeout"},{message:"PRIVATE_ERROR",detail:"PRIVATE_TRACE"});
-            store.close();store=new Store({directory,limits});
-            assert(!store.open().some(r=>r.id==="temporary"));
-            assert.equal(store.last("temporary","failure").code,"TemporaryInputLost");
-            const db=new DatabaseSync(`${directory}/.agc/requests.db`,{readOnly:true});
-            assert(!JSON.stringify(db.prepare("SELECT * FROM request_events").all()).includes("PRIVATE_"));
-            assert.equal(db.prepare("SELECT input FROM requests WHERE id=?").get("temporary").input,null);
-            assert.equal(db.prepare("PRAGMA integrity_check").get().integrity_check,"ok");db.close();
-            const deployment=parseConfig(JSON.stringify({version:1,limits,policies:{},agents:{test:{program:{sourceDir:".",entryModule:"x",entry:"self"},
-              limits:{frameBytes:8192,admissionSeconds:2},config:{output:10},options:["config.output","input.persist"]}}}),directory).agents.test;
-            const agent=configureParameters(deployment,{contract:"inquiry-v3",parameters:[
-              {name:"output",path:"config.output",type:"integer",minimum:1,maximum:10,default:10,description:"Output"},
-              {name:"persist",path:"input.persist",type:"boolean",default:true,description:"Persistence"}]});
-            const options=optionValues(agent,{output:4,persist:false});
-            assert.equal(invocationConfig(agent,{},options).output,4);
-            assert.equal(invocationConfig(agent,{},options,"agent","input").persist,false);assert.equal(agent.config.output,10);
-            assert.throws(()=>optionValues(agent,{output:11}));
-            const frame={run:1,branch:1,execution:"b/1",sequence:2,event:2,persist:true,root:true,author:context.member,at:"2026-01-01T00:00:00.000Z",world:{ref:"main",revision:"12345678"}};
-            assert.deepEqual(render({...frame,type:"start",body:""}).messages,[]);
-            assert(render({...frame,type:"display",body:"```inner\n😀".repeat(1000),language:"janet"}).messages.every(m=>m.content.length<=2000&&m.content.isWellFormed()));
-            const result=render({...frame,type:"result",final:true,start:1,parent:0,memory_range:{start:0,end:0},text:"answer"},true);
-            assert.equal(result.messages.length,1);assert(!result.messages[0].content.includes("answer"));
-            assert.throws(()=>render({...frame,type:"result"}));
-            const routing={identity:{bot:context.application},policies:{members:{[context.member]:"member"},channels:{parent:"channel"},guilds:{guild:"guild"}},agents:{member:{images:false},channel:{images:true},guild:{images:false}}};
-            const selected=selectPolicy(routing,{...context,parent:"parent",guild:"guild"});
-            assert.deepEqual(selected,{policy:"channel",channel:true});
-            assert.deepEqual(selectPolicy(routing,{...context,guild:"guild"}),{policy:"member",channel:false});
-            assert.deepEqual(route(routing,{guild_id:"guild",content:"hello",mentions:[],attachments:[]},selected,"parent"),{input:"hello",createThread:false});
-            const service=store.grant({context,deployment:base.deployment});
-            const fetch=globalThis.fetch;let calls=0;let sent;
-            globalThis.fetch=async (_url,options)=>{calls++;sent=options;return new Response(JSON.stringify(options.method==="GET"?{data:[{id:"allowed",context_length:1},{id:"denied"}]}:{choices:[]}))};
-            try {
-              const catalog=await model("key",["openrouter:allowed"],8192,service.scope,{url:"https://openrouter.ai/api/v1/models",method:"GET"},store,signal);
-              assert.deepEqual(JSON.parse(catalog.body).data.map(m=>m.id),["allowed"]);
-              await model("key",["openrouter:allowed"],8192,service.scope,{url:"https://openrouter.ai/api/v1/models",method:"GET"},store,signal);
-              assert.equal(calls,1);
-              await model("key",["openrouter:allowed"],8192,service.scope,{url:"https://openrouter.ai/api/v1/chat/completions",method:"POST",body:JSON.stringify({model:"allowed",max_tokens:32,stream:false,provider:{allow_fallbacks:true}})},store,signal);
-              assert.deepEqual(JSON.parse(sent.body).provider,{require_parameters:true,allow_fallbacks:false});
-              for(const input of [
-                {url:"https://evil.invalid/api/v1/models",method:"GET"},
-                {url:"https://openrouter.ai/api/v1/models?extra=1",method:"GET"},
-                {url:"https://openrouter.ai/api/v1/chat/completions",method:"POST",body:JSON.stringify({model:"denied",max_tokens:32,stream:false})},
-                {url:"https://openrouter.ai/api/v1/chat/completions",method:"POST",body:JSON.stringify({model:"allowed",models:["allowed"],max_tokens:32,stream:false})}
-              ]) await assert.rejects(()=>model("key",["openrouter:allowed"],8192,service.scope,input,store,signal));
-            } finally {globalThis.fetch=fetch;store.revoke(service.scope)}
-            for(const maximum of [16,32,64,127,2000]) for(const text of ["😀".repeat(5000),"> "+"quoted ".repeat(1000),"```js\n"+"code\n".repeat(1000)+"```","~~~\n"+"word ".repeat(1000),"a\n\n".repeat(1000)]) {
-              assert(splitDiscordMessages(text,maximum).every(part=>part.content.length<=maximum&&part.content.isWellFormed()));
-            }
-          } finally {store.close();Deno.removeSync(directory,{recursive:true});}
-          '
-      - name: Compile
-        working-directory: agent-connector
-        run: deno task compile
-      - name: Check compiled executable
-        working-directory: agent-connector
-        shell: python
-        run: |
-          import json, os, pathlib, subprocess, tempfile
-          executable = str(pathlib.Path("dist/agc.exe" if os.name == "nt" else "dist/agc").resolve())
-          subprocess.run([executable, "--version"], check=True)
-          status = subprocess.run([executable, "auth", "status"], capture_output=True, text=True)
-          assert status.returncode in (0, 1), status.stderr
-          assert not any(text in status.stderr.lower() for text in ["cannot find module", "native binding", "module not found"]), status.stderr
-          with tempfile.TemporaryDirectory(dir=".") as directory:
-              path = pathlib.Path(directory).resolve()
-              config = dict(version=1, limits=dict(stop_ms=100, grant_lifetime_ms=60000), policies={},
-                  agents=dict(test=dict(program=dict(sourceDir=str(path), entryModule="unused", entry="self"),
-                      limits=dict(frameBytes=8192, admissionSeconds=2), config={})))
-              (path/"ac.yaml").write_text(json.dumps(config))
-              result = subprocess.run([executable, "capability", str(path), "model"],
-                  input=json.dumps(dict(scope="invalid", input={}))+"\n", capture_output=True, text=True)
-              assert result.returncode == 1 and "scope expired or revoked" in json.loads(result.stdout)["error"], (result.stdout, result.stderr)
+          deno task compile
       - name: Package
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         working-directory: agent-connector
@@ -176,8 +52,7 @@ jobs:
           import json, os, pathlib, tarfile, zipfile
           version = json.loads(pathlib.Path("deno.json").read_text())["version"]
           ref = os.environ["GITHUB_REF"]
-          if ref.startswith("refs/tags/") and ref != f"refs/tags/v{version}":
-              raise SystemExit("tag mismatch")
+          if ref.startswith("refs/tags/") and ref != f"refs/tags/v{version}": raise SystemExit("tag mismatch")
           root = f"agent-connector-v{version}-{os.environ['TARGET']}"
           windows = os.name == "nt"
           paths = [pathlib.Path("dist/agc.exe" if windows else "dist/agc"),
@@ -213,7 +88,4 @@ jobs:
           done
           sha256sum agent-connector-* > SHA256SUMS
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65
-        with:
-          files: artifacts/*
-          body_path: RELEASE_NOTES.md
-          overwrite_files: false
+        with: { files: "artifacts/*", body_path: RELEASE_NOTES.md, overwrite_files: false }

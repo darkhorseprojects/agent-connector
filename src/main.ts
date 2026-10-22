@@ -1,11 +1,12 @@
 import manifest from "../deno.json" with { type: "json" };
 import { join, resolve } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 
 async function main(): Promise<void> {
-  const [command, ...args] = Deno.args;
+  const [command, ...args] = Deno.args.filter((value) => !["--debug", "--json"].includes(value));
   if (!command || ["help", "--help", "-h"].includes(command)) {
     console.log(
-      "Usage: agc connect [DIRECTORY]\n       agc check [DIRECTORY]\n       agc run [DIRECTORY]\n       agc login openrouter\n       agc logout openrouter\n       agc auth status\n       agc incident ID [DIRECTORY]",
+      "Usage: agc connect [DIRECTORY]\n       agc check [DIRECTORY]\n       agc run [DIRECTORY]\n       agc login openrouter\n       agc logout openrouter\n       agc auth status\n       agc incident ID [DIRECTORY] [--json]\nOptions: --debug prints full diagnostics",
     );
     return;
   }
@@ -22,10 +23,28 @@ async function main(): Promise<void> {
     const db = new DatabaseSync(join(resolve(args[1] ?? "."), ".agc", "requests.db"), { readOnly: true });
     try {
       const rows = db.prepare(
-        "SELECT kind,created_at,data FROM request_events WHERE request=? AND kind IN ('failure','detached') ORDER BY id",
+        "SELECT kind,created_at,data FROM request_events WHERE request=? AND kind IN ('failure','detached','diagnostic') ORDER BY id",
       ).all(args[0]);
       if (!rows.length) throw new Error("incident is not retained in this deployment");
-      console.log(JSON.stringify(rows.map((row) => ({ ...row, data: JSON.parse(row.data as string) })), null, 2));
+      const records = rows.map((row) => ({
+        kind: row.kind,
+        created_at: row.created_at,
+        data: JSON.parse(row.data as string),
+      }));
+      if (Deno.args.includes("--json")) console.log(JSON.stringify(records, null, 2));
+      else {for (const row of records) {
+          const { code, message, detail, context, stage } = row.data;
+          console.log(
+            stripVTControlCharacters(
+              [
+                `${row.created_at} · ${row.kind} · ${code ?? ""}${stage ? ` · ${stage}` : ""}`,
+                message,
+                detail,
+                context && JSON.stringify(context, null, 2),
+              ].filter(Boolean).join("\n"),
+            ) + "\n",
+          );
+        }}
     } finally {
       db.close();
     }
@@ -95,7 +114,19 @@ async function main(): Promise<void> {
 
 if (import.meta.main) {
   main().catch((error) => {
-    console.error(error instanceof Error ? error.message : String(error));
+    console.error(
+      stripVTControlCharacters(
+        Deno.args.includes("--debug")
+          ? error instanceof Error
+            ? `${error.stack}\n${"detail" in error ? error.detail : ""}\n${
+              "context" in error ? JSON.stringify(error.context, null, 2) : ""
+            }`
+            : String(error)
+          : error instanceof Error
+          ? error.message
+          : String(error),
+      ),
+    );
     Deno.exit(1);
   });
 }

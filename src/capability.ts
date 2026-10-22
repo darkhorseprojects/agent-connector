@@ -6,6 +6,7 @@ import { loadCredential } from "./discord/credentials.ts";
 import { loadOpenRouterKey } from "./model/auth.ts";
 import { selectPolicy } from "./route.ts";
 import { Store } from "./store.ts";
+import { render } from "./discord/renderer.ts";
 
 export async function capability(directory: string, kind: string): Promise<void> {
   const config = parseConfig(await Deno.readTextFile(join(directory, "ac.yaml")), directory);
@@ -24,7 +25,9 @@ export async function capability(directory: string, kind: string): Promise<void>
     if (bytes.length > maximumBytes) throw new Error("capability input exceeds byte limit");
     const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
     if (!text.endsWith("\n") || text.indexOf("\n") !== text.length - 1) throw new Error("invalid capability input");
-    const request = z.strictObject({ scope: z.string(), input: z.json() }).parse(JSON.parse(text));
+    const request = z.strictObject({ scope: z.string(), input: z.json(), presentation: z.array(z.unknown()) }).parse(
+      JSON.parse(text),
+    );
     const authority = store.authority(request.scope);
     const context = authority.context;
     const policy = config.agents[context.policy];
@@ -55,8 +58,32 @@ export async function capability(directory: string, kind: string): Promise<void>
         import("@discordjs/core/http-only"),
         import("./discord/capability.ts"),
       ]);
+      const api = new API(new REST({ version: "10" }).setToken(credential.token));
+      if (!authority.request && request.presentation.length) {
+        throw new Error("presentation requires an admitted request");
+      }
+      for (const item of request.presentation) {
+        const { frame, messages } = render(
+          item,
+          false,
+          !!store.last(
+            authority.request!,
+            "delivery_attempt",
+            "execution",
+            String((item as { execution?: unknown })?.execution),
+          ),
+        );
+        if (
+          frame.type === "start" && frame.root && frame.persist &&
+          frame.execution === `${authority.request}/${frame.branch}` &&
+          !store.last(authority.request!, "application_accepted")
+        ) {
+          store.event(authority.request!, "application_accepted", { run: frame.run, branch: frame.branch });
+        }
+        for (const message of messages) await store.deliver(authority.request!, message, context.channel, api, signal);
+      }
       value = await discord(
-        new API(new REST({ version: "10" }).setToken(credential.token)),
+        api,
         authority,
         request.input,
         store,
@@ -78,7 +105,16 @@ export async function capability(directory: string, kind: string): Promise<void>
     response = encoder.encode(JSON.stringify({ value }) + "\n");
     if (response.length > maximumBytes) throw new Error("capability output exceeds byte limit");
   } catch (error) {
-    response = encoder.encode(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }) + "\n");
+    response = encoder.encode(
+      JSON.stringify({
+        error: {
+          code: error instanceof Error ? "code" in error ? String(error.code) : error.name : "CapabilityFailed",
+          message: error instanceof Error ? error.message : String(error),
+          detail: error instanceof Error ? error.stack : undefined,
+          context: { capability: kind },
+        },
+      }) + "\n",
+    );
     if (response.length > maximumBytes) throw error;
     Deno.exitCode = 1;
   } finally {
