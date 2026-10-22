@@ -10,6 +10,6 @@
    ["add-reaction" "addReaction" [:message :emoji] "(discord/add-reaction id emoji) — React to the inquiry or an owned message."]
    ["remove-reaction" "removeReaction" [:message :emoji] "(discord/remove-reaction id emoji) — Remove this bot's reaction."]]
   (put (curenv) (symbol name)
-    @{:doc doc :value (fn [& args]
-      (assert (= (length fields) (length args)) "invalid capability arity")
-      (process/spawn (table :type operation ;(interleave fields args))))}))
+       @{:doc doc :value (fn [& args]
+                           (assert (= (length fields) (length args)) "invalid capability arity")
+                           (process/spawn (table :type operation ;(interleave fields args))))}))

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { splitDiscordMessages } from "./format.ts";
+import { deriveThreadTitle, splitDiscordMessages } from "./format.ts";
 import type { Delivery } from "../store.ts";
 
 const Coordinate = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
@@ -31,13 +31,7 @@ export function render(value: unknown, terminal = false): { frame: z.infer<typeo
   const result = terminal ? Result.parse(value) : undefined;
   const frame = result ?? Frame.parse(value);
   if (!terminal && frame.type === "result") throw new Error("result requires terminal delivery");
-  let body = frame.body ?? "";
-  if (frame.language) {
-    let length = 3;
-    for (const [ticks] of body.matchAll(/`+/g)) length = Math.max(length, ticks.length + 1);
-    const fence = "`".repeat(length);
-    body = `${fence}${frame.language}\n${body}\n${fence}`;
-  }
+  const body = frame.body ?? "";
   const parts = result
     ? [{
       key: "coordinates",
@@ -50,19 +44,24 @@ export function render(value: unknown, terminal = false): { frame: z.infer<typeo
     : frame.type === "display" && body.trim()
     ? [{ key: "body", text: body }]
     : [];
-  const footer = `-# ${frame.event === null ? `${frame.execution}:${frame.sequence}` : `#${frame.event}`} · author=${
-    JSON.stringify(frame.author)
-  } · ${frame.at} · self ${frame.branch}:${frame.execution.slice(0, 6)}${frame.persist ? "" : " · temporary"}${
-    frame.world.ref ? ` · ${frame.world.ref}` : ""
-  }${frame.world.revision ? ` @ ${frame.world.revision.slice(0, 7)}` : " · unsaved"}`;
+  const footer = "-# " + [
+    frame.event === null ? `${frame.execution}:${frame.sequence}` : `#${frame.event}`,
+    `author=${JSON.stringify(frame.author)}`,
+    frame.at,
+    `self ${frame.branch}:${frame.execution.slice(0, 6)}${frame.persist ? "" : " · temporary"}`,
+    frame.world.ref ?? "",
+    frame.world.revision ? `@ ${frame.world.revision.slice(0, 7)}` : "unsaved",
+  ].filter(Boolean).map((field) => deriveThreadTitle(field, 128).replace(/[\\`*_~|[\]<>]/g, "\\$&")).join(" · ");
   return {
     frame,
     messages: parts.flatMap(({ key, text }) =>
-      splitDiscordMessages(text, 2000 - footer.length - 2).map((content, index) => ({
-        content: `${content}\n\n${footer}`,
-        key: `${frame.execution}:${frame.sequence}:${key}:${index}`,
-        persistent: frame.persist,
-      }))
+      splitDiscordMessages(text, 2000 - footer.length - 2, key === "body" ? frame.language ?? undefined : undefined)
+        .map((message, index) => ({
+          ...message,
+          content: `${message.content}\n\n${footer}`,
+          key: `${frame.execution}:${frame.sequence}:${key}:${index}`,
+          persistent: frame.persist,
+        }))
     ),
   };
 }

@@ -47,9 +47,9 @@ published from discovery metadata.
   run afterward.
 - Both abort forms use the same durable cancellation path; performed effects are not rolled back.
 - A standalone Janet fence selects authorized human execution. Bare expressions and prose containing fences remain text.
-- `/save` is published when a human profile exists and passes a quoted call with optional call/branch/merge/push
-  settings to the application's normal interface. The application enforces the save grant; Connector does not host a Git
-  program.
+- `/save` is published when a human profile exists. It requires the ID of the call whose world should be saved;
+  branch/merge/push settings remain optional. It passes a quoted call to the application's normal interface. The
+  application enforces the save grant; Connector does not host a Git program.
 
 User allowlists are independent of routing. Connector selects a human profile only for authenticated permitted callers.
 Discovery's `profile.field` receives the normal application profile; its optional `profile.inference` names the field
@@ -73,20 +73,21 @@ builder or in-memory live-message buffer.
 A restart reattaches accepted work by its existing request key. It does not turn missed messages into new inquiries.
 Reattachment skips new history intake and retains the original application snapshot.
 
-Interrupting admissions atomically store direct replacement edges. Queue readiness and context intake derive predecessor
-ancestry from those edges. Application abort acknowledgement is required before the replacement starts; closing an
-observer is not that acknowledgement. Abort controls bypass occupied observation slots and run independently of a
-retiring observer's cleanup. Unconfirmed interruption blocks replacement rather than claiming the old work stopped.
-Superseded inputs not confirmed in application history become context for a replacement text inquiry, not executable
-turns.
+Interrupting admissions atomically store direct replacement edges. Queue readiness and context intake use the execution
+channel, including created threads, and derive predecessor ancestry from those edges. Application abort acknowledgement
+is required before the replacement starts; closing an observer is not that acknowledgement. Abort controls bypass
+occupied observation slots and run independently of a retiring observer's cleanup. Unconfirmed interruption blocks
+replacement rather than claiming the old work stopped. Superseded inputs not confirmed in application history become
+context for a replacement text inquiry, not executable turns.
 
 Known request failures are terminal queue facts. They release their lane; new requests can proceed. An explicitly
 requested cancellation still finishes if failure races with it. History and incidents are retained. Observer deadlines
 record detachment, not automatic work replay. Durable observation reattaches by the same request key and frozen
 deployment; the application owns saved-event replay and rejects failed/uncertain/cancelled/expired execution.
 Nonpersistent input stays in RAM, not the ledger. Only control metadata and delivery receipts are retained; temporary
-content is excluded from later history intake. A restart queries status without replaying or reattaching temporary work.
-Provider/Discord logs and explicit external effects remain outside that guarantee.
+content is excluded from later history intake across members, including temporary child output. A restart queries status
+without replaying or reattaching temporary work. Provider/Discord logs and explicit external effects remain outside that
+guarantee.
 
 ## Provided libraries
 
@@ -162,24 +163,29 @@ invoker-protected immutable view. Changed deployment definitions stop automatic 
 ## Delivery and safety
 
 Complete model rounds render as they arrive: quoted reasoning, fenced source/results, refusal/truncation/filter status,
-structured content and auxiliary outcomes. Parallel selves are included. Every delivered item carries its ID, author,
-occurrence timestamp and source/ref/revision footer. Temporary IDs and delivery keys are execution-qualified; temporary
-content is never written into delivery intents. Zinc owns display bodies; Connector handles generic presentation
-envelopes and Discord framing. Terminal output retains semantic results and coordinates; only emitted display bodies
-deliver answers. Ledger acknowledgments prevent a repeated answer. Reattachment replays committed pages while reusing
-durable delivery acknowledgments.
+structured content and auxiliary outcomes. Connector packs complete Markdown blocks rather than cutting through inline
+code, links or formatting spans. Oversized blocks and code containing triple backticks are delivered as UTF-8
+attachments instead of being split into broken Markdown. Provenance labels are bounded and escaped for display; full
+values remain in the application records. Attachment intents and acknowledgments follow the same delivery rules as
+inline messages. Parallel selves are included. Every delivered item carries its ID, author, occurrence timestamp and
+source/ref/revision footer. Temporary IDs and delivery keys are execution-qualified; temporary content is never written
+into delivery intents. Zinc owns display bodies; Connector handles generic presentation envelopes and Discord framing.
+Terminal output retains semantic results and coordinates; only emitted display bodies deliver answers. Ledger
+acknowledgments prevent a repeated answer. Reattachment replays committed pages while reusing durable delivery
+acknowledgments.
 
-Each send reserves its own durable intent before network delivery. A batch can deliver its permitted prefix before
-hitting the message quota. A send intent without acknowledgment is ambiguous and is not blindly resent. Arbitrary
-capability mutations have no general exactly-once guarantee; inspect receipts before deliberate repetition. Controlled
-observer cleanup stops new sends and waits for in-flight delivery to settle. Process termination, including CLI Ctrl+C,
-can leave a send intent without acknowledgement; it must remain ambiguous rather than being automatically resent.
+Application presentation and Discord capability sends share atomic reservations, quotas and acknowledgments. Capability
+bodies remain metadata-only; temporary presentation is also excluded from passive history. A send intent without
+acknowledgment is ambiguous and is not blindly resent. Arbitrary capability mutations have no general exactly-once
+guarantee; inspect receipts before deliberate repetition. Controlled observer cleanup stops new sends and waits for
+in-flight delivery to settle. Process termination, including CLI Ctrl+C, can leave a send intent without
+acknowledgement; it must remain ambiguous rather than being automatically resent.
 
 Private `.agc/requests.db` owns admissions, scopes, lifecycle diagnostics and delivery receipts.
 `agc incident ID DIRECTORY` reads failure/detachment details from that deployment ledger. Historical operator JSONL logs
 are not deleted, but new failures have one canonical receipt rather than a second log writer. Autocomplete failures are
 reported to stderr. Zinc owns conversation/history records, world files and retrieval assets separately. Both databases
-use schema version 6. Stale layouts are rejected; persistent input provenance is enforced by the ledger schema; preserve
+use schema version 1. Stale layouts are rejected; persistent input provenance is enforced by the ledger schema; preserve
 those stores and explicitly provision a fresh deployment. There is no migration or synthesized historical timestamp.
 Incident details can contain private conversation data. The optional latency profiler remains removed.
 

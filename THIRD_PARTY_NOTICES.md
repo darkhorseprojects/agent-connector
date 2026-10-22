@@ -43,6 +43,14 @@ distributions:
 
 Their exact versions and integrity hashes are recorded in `deno.lock`.
 
+## Markdown parsing
+
+`mdast-util-from-markdown`, `micromark` and their supporting `mdast-util-*`, `micromark-*`, `unist-util-*`, character
+reference, type and utility packages are MIT-licensed. Their versions and integrity hashes are recorded in `deno.lock`.
+
+- Source: https://github.com/syntax-tree/mdast-util-from-markdown
+- Source: https://github.com/micromark/micromark
+
 ## Zod
 
 - Package: `zod`

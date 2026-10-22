@@ -8,7 +8,7 @@
   (def reader (wire/reader (child :out)))
   (defer (do (ev/close (child :in)) (ev/close (child :out)))
     (with-dyns [:pa/limits (merge (dyn :pa/limits)
-      {"frameBytes" (min ((dyn :pa/limits) "frameBytes") (config :maximumBytes))})]
+                                  {"frameBytes" (min ((dyn :pa/limits) "frameBytes") (config :maximumBytes))})]
       (ev/with-deadline (/ (config :timeoutMs) 1000)
         (wire/send (child :in) {:scope (config :scope) :input value})
         (ev/close (child :in))
@@ -20,5 +20,5 @@
         (ev/take exited)
         (assert (= 0 (child :return-code)) "capability failed; effects may have happened")
         (postwalk (fn [value]
-          (cond (= value :null) nil (dictionary? value) (tabseq [[key item] :in (pairs value)] (keyword key) item) value))
-          (frame "value"))))))
+                    (cond (= value :null) nil (dictionary? value) (tabseq [[key item] :in (pairs value)] (keyword key) item) value))
+                  (frame "value"))))))

@@ -1,6 +1,8 @@
 import { DatabaseSync } from "node:sqlite";
+import type { API } from "@discordjs/core/http-only";
 import { join } from "node:path";
 import type { ConnectorConfig, InvocationContext, Overrides } from "./config.ts";
+import type { FormattedMessage } from "./discord/format.ts";
 
 export type CapabilityContext = InvocationContext & { parent?: string; messageChannel?: string };
 type Incident = { stage?: string; branch?: number; code?: string; retryAt?: number };
@@ -15,9 +17,8 @@ type Facts = Partial<{
   thread_attempt: Record<string, never>;
   thread_ready: { channel: string };
   detached: Incident;
-  delivery_attempt: { key: string; channel: string; persistent: boolean };
-  delivery_ack: { key: string; message?: string };
-  owned: { message: string };
+  delivery_attempt: { key: string; channel: string; persistent?: boolean };
+  delivery_ack: { key: string; message: string };
 }>;
 export type Authority = {
   request?: string;
@@ -44,7 +45,7 @@ export type Request = {
     createThread: boolean;
   };
 };
-export type Delivery = { key: string; persistent: boolean; content: string };
+export type Delivery = FormattedMessage & { key: string; persistent?: boolean };
 
 export class Store {
   readonly #db: DatabaseSync;
@@ -61,7 +62,7 @@ export class Store {
         "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000",
       );
       const version = Number(this.#db.prepare("PRAGMA user_version").get()!.user_version);
-      if (![0, 6].includes(version)) {
+      if (![0, 1].includes(version)) {
         throw new Error("incompatible Connector ledger; preserve it and provision a fresh deployment");
       }
       if (version === 0) {
@@ -97,14 +98,15 @@ export class Store {
       CREATE UNIQUE INDEX delivery_intent ON request_events(request,json_extract(data,'$.key')) WHERE kind='delivery_attempt';
       CREATE UNIQUE INDEX delivery_receipt ON request_events(request,json_extract(data,'$.key')) WHERE kind='delivery_ack';
       CREATE TRIGGER project_event AFTER INSERT ON request_events
-        WHEN new.kind NOT IN ('delivery_attempt','delivery_ack','owned') BEGIN
+        WHEN new.kind NOT IN ('delivery_attempt','delivery_ack') BEGIN
         UPDATE requests SET facts=json_set(facts,'$.'||new.kind,json(new.data)) WHERE id=new.request;
       END;
       CREATE VIEW request_rows AS SELECT r.*,r.rowid sequence,
         json_extract(context,'$.policy') policy,json_extract(context,'$.member') member,
         json_extract(context,'$.channel') channel,json_extract(context,'$.message') message,
         coalesce(json_extract(facts,'$.thread_ready.channel'),json_extract(context,'$.channel')) destination,
-        json_array(json_extract(context,'$.policy'),json_extract(context,'$.member'),json_extract(context,'$.channel')) lane,
+        json_array(json_extract(context,'$.policy'),json_extract(context,'$.member'),
+          coalesce(json_extract(facts,'$.thread_ready.channel'),json_extract(context,'$.channel'))) lane,
         json_extract(source,'$.replace') replacing,json_type(facts,'$.abort_requested') IS NOT NULL abort,
         json_set(admission,'$.id',id,'$.input',input,'$.facts',json(facts)) record FROM requests r;
       CREATE TABLE replacements (
@@ -153,7 +155,7 @@ export class Store {
             'messageChannel',CASE WHEN NOT json_extract(r.source,'$.command') THEN json_extract(r.context,'$.channel') END)))) authority
         FROM capabilities c LEFT JOIN requests r ON r.id=c.request
         WHERE coalesce(json_type(r.facts,'$.abort_requested'),json_type(r.facts,'$.cancelled')) IS NULL;
-      PRAGMA user_version=6;`);
+      PRAGMA user_version=1;`);
         }
         this.#db.exec("COMMIT");
       }
@@ -240,7 +242,7 @@ export class Store {
     request: string,
     kind: K,
     data?: NonNullable<Facts[K]>,
-    payload?: { content?: string; message?: string; detail?: string },
+    payload?: { content?: string; message?: string; detail?: string; attachment?: Delivery["attachment"] },
   ): void {
     const persistent = !(data && "persistent" in data && data.persistent === false) &&
       this.#db.prepare("SELECT persistent FROM requests WHERE id=?").get(request)?.persistent === 1;
@@ -261,38 +263,40 @@ export class Store {
     return row && JSON.parse(row.data as string) as T;
   }
 
-  *deliveries(request: string, messages: Delivery[], channel: string, signal: AbortSignal): Generator<Delivery> {
-    for (const message of messages) {
-      this.#db.exec("BEGIN IMMEDIATE");
-      try {
-        signal.throwIfAborted();
-        if (this.last(request, "abort_requested")) throw new Error("Observation interrupted before delivery");
-        if (this.last(request, "delivery_ack", "key", message.key)) {
-          this.#db.exec("COMMIT");
-          continue;
-        }
-        if (this.last(request, "delivery_attempt", "key", message.key)) {
-          throw new Error(`AMBIGUOUS delivery ${message.key}; refusing automatic resend`);
-        }
-        if (
-          Number(
-            this.#db.prepare("SELECT count(*) n FROM request_events WHERE request=? AND kind='delivery_attempt'").get(
-              request,
-            )!.n,
-          ) >= this.config.limits.output_messages
-        ) {
-          throw new Error("agent output exceeds configured message limit");
-        }
-        this.event(request, "delivery_attempt", { key: message.key, persistent: message.persistent, channel }, {
-          content: message.content,
-        });
-        this.#db.exec("COMMIT");
-      } catch (error) {
-        this.#db.exec("ROLLBACK");
-        throw error;
+  async deliver(request: string, message: Delivery, channel: string, api: API, signal: AbortSignal): Promise<string> {
+    signal.throwIfAborted();
+    const reserved = this.#db.prepare(`INSERT INTO request_events(request,kind,data)
+      SELECT id,'delivery_attempt',CASE WHEN persistent=1 AND json_extract(:data,'$.persistent')
+        THEN json(:data) ELSE json_remove(:data,'$.content','$.attachment') END FROM requests
+      WHERE id=:request AND json_type(facts,'$.abort_requested') IS NULL AND json_type(facts,'$.cancelled') IS NULL
+        AND (SELECT count(*) FROM request_events WHERE request=:request AND kind='delivery_attempt')<:maximum
+      ON CONFLICT DO NOTHING RETURNING id`).get({
+      request,
+      maximum: this.config.limits.output_messages,
+      data: JSON.stringify({ ...message, channel }),
+    });
+    if (!reserved) {
+      const receipt = this.last<{ message: string }>(request, "delivery_ack", "key", message.key);
+      if (receipt) return receipt.message;
+      if (this.last(request, "abort_requested")) throw new Error("Observation interrupted before delivery");
+      if (this.last(request, "delivery_attempt", "key", message.key)) {
+        throw new Error(`AMBIGUOUS delivery ${message.key}; refusing automatic resend`);
       }
-      yield message;
+      throw new Error("agent output exceeds configured message limit");
     }
+    const sent = await api.channels.createMessage(channel, {
+      content: message.content,
+      allowed_mentions: { parse: [] },
+      files: message.attachment
+        ? [{
+          name: message.attachment.name,
+          data: new TextEncoder().encode(message.attachment.text),
+          contentType: "text/plain; charset=utf-8",
+        }]
+        : undefined,
+    });
+    this.event(request, "delivery_ack", { key: message.key, message: sent.id });
+    return sent.id;
   }
 
   open(
@@ -323,10 +327,14 @@ export class Store {
   known(messages: string[], context: InvocationContext): Set<string> {
     return new Set(
       this.#db.prepare(`WITH owned AS (
-      SELECT id,message,persistent,facts FROM request_rows WHERE policy=:policy AND member=:member AND destination=:channel)
-      SELECT message FROM owned WHERE message IN (SELECT value FROM json_each(:messages)) AND (persistent=0 OR json_type(facts,'$.application_accepted') IS NOT NULL)
-      UNION SELECT json_extract(e.data,'$.message') FROM request_events e JOIN owned o ON o.id=e.request
-        WHERE e.kind IN ('owned','delivery_ack') AND json_extract(e.data,'$.message') IN (SELECT value FROM json_each(:messages))`)
+      SELECT id,message,persistent,facts FROM request_rows
+      WHERE persistent=0 OR policy=:policy AND member=:member AND destination=:channel)
+      SELECT message FROM owned WHERE message IN (SELECT value FROM json_each(:messages))
+        AND (persistent=0 OR json_type(facts,'$.application_accepted') IS NOT NULL)
+      UNION SELECT json_extract(a.data,'$.message') FROM request_events a JOIN request_events d
+        ON d.request=a.request AND d.kind='delivery_attempt' AND json_extract(d.data,'$.key')=json_extract(a.data,'$.key')
+      WHERE a.kind='delivery_ack' AND (a.request IN (SELECT id FROM owned) OR json_extract(d.data,'$.persistent')=0)
+        AND json_extract(a.data,'$.message') IN (SELECT value FROM json_each(:messages))`)
         .all({
           policy: context.policy,
           member: context.member,

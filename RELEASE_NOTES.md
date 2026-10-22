@@ -1,5 +1,9 @@
 # 0.3.0
 
+Discord `/save` requires an explicit call ID. Reconnecting interactions receive a final response instead of remaining
+deferred. Markdown is packed by complete blocks; oversized blocks and unsafe code fences become UTF-8 attachments with
+the same durable intent, acknowledgment and temporary-content privacy rules. Provenance display is bounded and escaped.
+
 Connector consumes PA through one native async JSON boundary. Subprocess observation no longer mixes Effect streams with
 promises and abort controllers.
 
@@ -30,19 +34,20 @@ directly and materialized through one path implementation. Private capability ca
 bounded reads detect overflow instead of clipping responses. The ledger owns one immutable admission metadata envelope
 with separate input payloads and queries delivery receipts by key.
 
-Atomic admission and per-send intent reservation belong to the store. Batches may deliver their permitted prefix before
-quota rejection; acknowledged messages are skipped and ambiguous intents are not resent. Typed control receipts carry
+Atomic admission, send reservations and network delivery belong to the store, including Discord capability messages.
+Thread lanes and catch-up cursors use the execution channel. Uninvoked requests cancel even after deployment changes;
+temporary inputs and child deliveries stay excluded from other members' history intake. Typed control receipts carry
 optional private payloads, which are discarded wholesale for temporary requests. Lifecycle facts distinguish
 preparation, invocation attempts and application acceptance. Capability opens no longer acquire a schema write lock on
-an initialized ledger. Discord formatting uses one forward cursor with bounded fence and quote continuation state.
+an initialized ledger. Discord formatting uses standard Markdown block parsing rather than a custom continuation parser.
 
 The Discord gateway uses raw typed payloads and thin official APIs rather than discord.js cached objects. Interaction
 handlers own replies; source ancestry is authoritative, including cache misses. Zinc owns presentation and model
 capacity accounting. Connector retains scoped catalog caching, model/endpoint grants and byte bounds. PA protocol 2
 removes depth from configured transport limits.
 
-The request ledger is schema version 6. Preserve old stores and provision a fresh deployment; there is no migration or
-compatibility adapter. Install matching PA, Connector libraries and Zinc sources.
+The request schema resets to version 1. Preserve pre-reset stores and provision a fresh deployment; there is no
+migration or compatibility adapter. Install matching PA, Connector libraries and Zinc sources.
 
 CI checks sources once and builds three platforms for ordinary changes; tags and manual runs build all six. Dependencies
 are cached. Release archives are assembled directly from the executable and repository assets without copied staging

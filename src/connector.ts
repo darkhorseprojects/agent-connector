@@ -103,7 +103,14 @@ export async function runConnector({ token, config }: { token: string; config: C
   ): Promise<string | void> => {
     const command = "token" in source;
     if (!command && (source.author.bot || source.webhook_id !== undefined)) return;
-    if ((await gateway.fetchStatus()).get(shardId) !== WebSocketShardStatus.Ready) return;
+    if ((await gateway.fetchStatus()).get(shardId) !== WebSocketShardStatus.Ready) {
+      if (!command) return;
+      if (source.type !== InteractionType.ApplicationCommandAutocomplete) {
+        throw new Error("Discord is reconnecting. Please retry.");
+      }
+      await api.interactions.createAutocompleteResponse(source.id, source.token, { choices: [] });
+      return;
+    }
     const channelId = command ? source.channel?.id : source.channel_id;
     if (!channelId) throw new Error("This command requires a channel.");
     if (source.guild_id && !parents.has(channelId)) {
@@ -270,6 +277,9 @@ export async function runConnector({ token, config }: { token: string; config: C
       }
     }
     if (action === "save") {
+      if (!Number.isSafeInteger(args.call) || Number(args.call) < 1) {
+        throw new Error("Choose the call whose world you want to save.");
+      }
       view = "user";
       const settings = Object.entries(args).filter(([name]) => ["call", "branch", "merge", "push"].includes(name))
         .map(([name, value]) => `:${name} ${JSON.stringify(value)}`);
@@ -387,6 +397,10 @@ async function execute(
   let traceback: string | undefined;
   try {
     signal.throwIfAborted();
+    if (abort && !admission.facts.invocation_attempted) {
+      store.event(admission.id, "cancelled");
+      return;
+    }
     if (
       !policy ||
       selectPolicy(config, { ...admission.context, parent: admission.source.parent }).policy !==
@@ -399,16 +413,14 @@ async function execute(
     }
     const invocation = { agent: policy, context, override: admission.overrides, view: admission.source.view, signal };
     if (abort) {
-      if (admission.facts.invocation_attempted) {
-        const receipt = z.object({ run: Id, state: z.enum(["cancelled", "completed"]) }).parse(
-          await runAgent({
-            ...invocation,
-            input: JSON.stringify({ request: admission.id, reason: "requested by the caller" }),
-            entry: "abort",
-          }),
-        );
-        store.event(admission.id, "cancelled", receipt);
-      } else store.event(admission.id, "cancelled");
+      const receipt = z.object({ run: Id, state: z.enum(["cancelled", "completed"]) }).parse(
+        await runAgent({
+          ...invocation,
+          input: JSON.stringify({ request: admission.id, reason: "requested by the caller" }),
+          entry: "abort",
+        }),
+      );
+      store.event(admission.id, "cancelled", receipt);
       return;
     }
     if (!admission.persistent && admission.facts.invocation_attempted) {
@@ -420,11 +432,13 @@ async function execute(
       if (row.state === "cancelled") store.event(admission.id, "cancelled", { run: row.run });
       else if (["done", "failed"].includes(row.state)) {
         store.event(admission.id, "failure", { code: "TemporaryOutcomeUnavailable", stage: "request.status" });
-      } else {store.event(admission.id, "detached", {
+      } else {
+        store.event(admission.id, "detached", {
           code: "TemporaryDetached",
           stage: "request.status",
           retryAt: Date.now() + 30000,
-        });}
+        });
+      }
       return;
     }
     if (admission.input === null) throw new Error("Temporary input is unavailable");
@@ -462,7 +476,7 @@ async function execute(
     if (admission.persistent && !admission.facts.invocation_attempted) {
       const lane = JSON.stringify([context.policy, context.member, context.channel]);
       const cursor = store.cursor(lane);
-      const page = (await api.channels.getMessages(admission.context.channel, {
+      const page = (await api.channels.getMessages(context.channel, {
         limit: Math.min(100, config.limits.pending_requests),
       }, { signal }))
         .sort((a, b) => BigInt(a.id) < BigInt(b.id) ? -1 : 1);
@@ -533,13 +547,7 @@ async function execute(
           if (
             event.type === "result" && branch !== undefined && frame.execution !== `${admission.id}/${branch}`
           ) throw new Error("terminal result has the wrong execution");
-          for (const message of store.deliveries(admission.id, messages, context.channel, signal)) {
-            const sent = await api.channels.createMessage(context.channel, {
-              content: message.content,
-              allowed_mentions: { parse: [] },
-            });
-            store.event(admission.id, "delivery_ack", { key: message.key, message: sent.id });
-          }
+          for (const message of messages) await store.deliver(admission.id, message, context.channel, api, signal);
         }
       },
     });

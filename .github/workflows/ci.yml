@@ -68,23 +68,26 @@ jobs:
             assert.equal(store.open().find(r=>r.id===b).ready,false);
             store.event(a,"cancelled");assert.equal(store.open().find(r=>r.id===b).ready,true);
             const messages=[{key:"one",persistent:true,content:"answer"}];const signal=new AbortController().signal;
-            assert.equal(store.deliveries(b,messages,context.channel,signal).next().value.content,"answer");
-            assert.throws(()=>[...store.deliveries(b,messages,context.channel,signal)],/AMBIGUOUS/);
+            const api={channels:{createMessage:async()=>({id:"555555555555555555"})}};
+            await assert.rejects(()=>store.deliver(b,messages[0],context.channel,{channels:{createMessage:async()=>{throw Error("unconfirmed")}}},signal),/unconfirmed/);
+            await assert.rejects(()=>store.deliver(b,messages[0],context.channel,api,signal),/AMBIGUOUS/);
             store.event(b,"delivery_ack",{key:"one",message:"555555555555555555"});
-            assert.deepEqual([...store.deliveries(b,messages,context.channel,signal)],[]);store.event(b,"delivered");
+            assert.equal(await store.deliver(b,messages[0],context.channel,api,signal),"555555555555555555");store.event(b,"delivered");
             store.admit({...base,id:"c",source:{...base.source,replace:false}},"c");
             store.admit({...base,id:"quota",source:{...base.source,replace:false}},"quota");
-            const quota=store.deliveries("quota",Array.from({length:4},(_,i)=>({key:String(i),persistent:true,content:"x"})),context.channel,signal);
-            for(let i=0;i<3;i++) assert.equal(quota.next().value.key,String(i));
-            assert.throws(()=>quota.next(),/message limit/);
+            const quota=Array.from({length:4},(_,i)=>({key:String(i),persistent:true,content:"x"}));
+            for(let i=0;i<3;i++){await store.deliver("quota",quota[i],context.channel,api,signal);assert.equal(store.last("quota","delivery_attempt","key",String(i)).key,String(i))}
+            await assert.rejects(()=>store.deliver("quota",quota[3],context.channel,api,signal),/message limit/);
             assert.equal(store.last("quota","delivery_attempt","key","3"),undefined);
-            const batch=store.deliveries("c",[{key:"first",persistent:true,content:"x"},{key:"second",persistent:true,content:"y"}],context.channel,signal);
-            batch.next();const concurrent=new Store({directory,limits});
-            try {assert.throws(()=>concurrent.deliveries("c",[{key:"first",persistent:true,content:"x"}],context.channel,signal).next(),/AMBIGUOUS/)} finally {concurrent.close()}
-            store.event("c","delivery_ack",{key:"first"});store.event("c","abort_requested");
-            assert.throws(()=>batch.next(),/interrupted/);assert.equal(store.last("c","delivery_attempt","key","second"),undefined);
+            const pending=Promise.withResolvers();
+            const batch=store.deliver("c",{key:"first",persistent:true,content:"x"},context.channel,{channels:{createMessage:()=>pending.promise}},signal);
+            const concurrent=new Store({directory,limits});
+            try {await assert.rejects(()=>concurrent.deliver("c",{key:"first",persistent:true,content:"x"},context.channel,api,signal),/AMBIGUOUS/)} finally {concurrent.close()}
+            pending.resolve({id:"555555555555555555"});await batch;store.event("c","abort_requested");
+            await assert.rejects(()=>store.deliver("c",{key:"second",persistent:true,content:"y"},context.channel,api,signal),/interrupted/);
+            assert.equal(store.last("c","delivery_attempt","key","second"),undefined);
             store.admit({...base,id:"temporary",persistent:false,input:JSON.stringify({text:"PRIVATE_INPUT"})},"private");
-            store.deliveries("temporary",[{key:"private",persistent:false,content:"PRIVATE_OUTPUT"}],context.channel,signal).next();
+            await store.deliver("temporary",{key:"private",persistent:false,content:"PRIVATE_OUTPUT"},context.channel,api,signal);
             store.event("temporary","detached",{code:"timeout"},{message:"PRIVATE_ERROR",detail:"PRIVATE_TRACE"});
             store.close();store=new Store({directory,limits});
             assert(!store.open().some(r=>r.id==="temporary"));
@@ -131,7 +134,7 @@ jobs:
               ]) await assert.rejects(()=>model("key",["openrouter:allowed"],8192,service.scope,input,store,signal));
             } finally {globalThis.fetch=fetch;store.revoke(service.scope)}
             for(const maximum of [16,32,64,127,2000]) for(const text of ["😀".repeat(5000),"> "+"quoted ".repeat(1000),"```js\n"+"code\n".repeat(1000)+"```","~~~\n"+"word ".repeat(1000),"a\n\n".repeat(1000)]) {
-              assert(splitDiscordMessages(text,maximum).every(part=>part.length<=maximum&&part.isWellFormed()));
+              assert(splitDiscordMessages(text,maximum).every(part=>part.content.length<=maximum&&part.content.isWellFormed()));
             }
           } finally {store.close();Deno.removeSync(directory,{recursive:true});}
           '

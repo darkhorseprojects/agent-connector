@@ -110,7 +110,13 @@ export async function registerCommand(
           description: "Save a world source file with your own permission",
           options: [
             { type: 3, name: "message", description: "Save message", required: true, max_length: 2048 },
-            { type: 4, name: "call", description: "Earlier call to save", min_value: 1 },
+            {
+              type: 4,
+              name: "call",
+              description: "Call whose world source should be saved",
+              required: true,
+              min_value: 1,
+            },
             { type: 3, name: "branch", description: "Destination branch", max_length: 256 },
             { type: 3, name: "merge", description: "World source branch to merge", max_length: 256 },
             { type: 5, name: "push", description: "Push to the granted remote" },

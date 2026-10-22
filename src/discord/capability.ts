@@ -51,17 +51,13 @@ export async function discord(
       return await api.channels.getMessage(context.channel, request.message, { signal });
     case "createMessage": {
       if (!authority.request) throw new Error("message creation requires an admitted request");
-      const result = await api.channels.createMessage(context.channel, {
-        content: request.content,
-        allowed_mentions: { parse: [] },
-      }, { signal });
-      store.event(authority.request, "owned", { message: result.id });
-      return { id: result.id };
+      const message = { key: `capability:${crypto.randomUUID()}`, content: request.content };
+      return { id: await store.deliver(authority.request, message, context.channel, api, signal) };
     }
     default: {
       const reaction = request.type === "addReaction" || request.type === "removeReaction";
       const original = reaction && context.messageChannel !== undefined && request.message === context.message;
-      const owned = authority.request && store.last(authority.request, "owned", "message", request.message);
+      const owned = authority.request && store.last(authority.request, "delivery_ack", "message", request.message);
       if (!original && !owned) throw new Error("message is outside this capability scope");
       const channel = original ? context.messageChannel! : context.channel;
       switch (request.type) {

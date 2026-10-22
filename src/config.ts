@@ -218,7 +218,7 @@ export function invocationConfig(
     if (destination !== target) continue;
     let object = config;
     for (const key of path.slice(0, -1)) object = (object[key] ??= Object.create(null)) as Record<string, unknown>;
-    object[path.at(-1)!] = field.schema.parse(supplied);
+    object[path.at(-1)!] = supplied;
   }
   if (target === "config" && view === "user" && agent.profileField) {
     config[agent.profileField] = invocationConfig(agent, variables, override);
