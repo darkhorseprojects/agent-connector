@@ -10,14 +10,20 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 env:
-  PA_REVISION: e388ed3aed582e9843e54279a48ab9eeda664072
+  PA_REVISION: fe8d828e6d729a02964dbaf62ba329aba4df9d91
   DENO_DIR: ${{ github.workspace }}/.deno
 jobs:
   build:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON((startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && '[{"os":"ubuntu-24.04","id":"linux-x86_64"},{"os":"ubuntu-24.04-arm","id":"linux-aarch64"},{"os":"macos-15-intel","id":"macos-x86_64"},{"os":"macos-15","id":"macos-aarch64"},{"os":"windows-latest","id":"windows-x86_64"},{"os":"windows-11-arm","id":"windows-aarch64"}]' || '[{"os":"ubuntu-24.04","id":"linux-x86_64"},{"os":"macos-15","id":"macos-aarch64"},{"os":"windows-latest","id":"windows-x86_64"}]') }}
+        include:
+          - { os: ubuntu-24.04, id: linux-x86_64 }
+          - { os: ubuntu-24.04-arm, id: linux-aarch64 }
+          - { os: macos-15-intel, id: macos-x86_64 }
+          - { os: macos-15, id: macos-aarch64 }
+          - { os: windows-latest, id: windows-x86_64 }
+          - { os: windows-11-arm, id: windows-aarch64 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -29,6 +35,8 @@ jobs:
           ref: ${{ env.PA_REVISION }}
           path: portable-agents
           persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with: { python-version: "3.13" }
       - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed
         with: { deno-version: v2.9.7 }
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
@@ -36,7 +44,6 @@ jobs:
           path: ${{ env.DENO_DIR }}
           key: ${{ matrix.os }}-${{ runner.arch }}-deno-2.9.7-${{ hashFiles('agent-connector/deno.lock', 'agent-connector/deno.json', 'portable-agents/deno.json') }}
       - name: Check sources
-        if: matrix.id == 'linux-x86_64'
         working-directory: agent-connector
         run: |
           deno task check
