@@ -13,10 +13,14 @@ deno task check
 deno task compile
 ```
 
-Install `dist/agc` (`agc.exe` on Windows), the matching PA protocol-3 `agent`, Janet sources and native dependencies
-separately. The binary embeds its ordinary Janet proxies and materializes them under `DEPLOYMENT/.agc/libraries`. CI
-builds and packages Linux, macOS and Windows on x86-64 and ARM64. Package versions are 0.2.0; wire and database numbers
-are independent.
+Install `dist/agc` (`agc.exe` on Windows) and the matching PA protocol-3 `agent` separately. For Zinc, extract its
+platform-specific runtime artifact as `DEPLOYMENT/runtime`: `zinc.md` and `models.ini` are at that directory's root,
+with dependencies in `runtime/lib`. Keep configuration, world files and databases outside it. Do not deploy a Jpm build
+tree. See [examples/zinc.yaml](examples/zinc.yaml).
+
+Connector embeds its ordinary Janet proxies and materializes them under `DEPLOYMENT/.agc/libraries`. CI builds and
+packages Linux, macOS and Windows on x86-64 and ARM64. Package versions are 0.2.0; wire and database numbers are
+independent.
 
 ```sh
 agc connect DIRECTORY

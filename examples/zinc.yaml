@@ -11,11 +11,11 @@ agents:
   zinc:
     directory: /srv/agents
     program:
-      sourceDir: zinc
+      sourceDir: runtime
       entryModule: zinc.md
       entry: self
       dependencies:
-        library: zinc/jpm_tree/lib
+        library: runtime/lib
     limits: { frameBytes: 16777216, admissionSeconds: 10 }
     discord: true
     inspect: true
@@ -40,8 +40,8 @@ agents:
         memory/expand: {}
         discord: "${discord.capability}"
       run-seconds: 900
-      cygnet: "${directory}/zinc/data/cygnet.db"
-      stopwords: "${directory}/zinc/data/stopwords-iso.json"
+      cygnet: "${directory}/data/cygnet.db"
+      stopwords: "${directory}/runtime/data/stopwords-iso.json"
       providers:
         llama: { url: "http://127.0.0.1:8000" }
         openrouter:
