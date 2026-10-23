@@ -1,10 +1,37 @@
-import { type Event, spawn } from "@darkhorseprojects/portable-agents";
+import { AgentError, type Diagnostic, type Event, spawn } from "@darkhorseprojects/portable-agents";
 import { join } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import { type Deployment, expandTemplate, invocationConfig, type InvocationContext, type Overrides } from "./config.ts";
+import type { Store } from "./store.ts";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 type Observation = Extract<Event, { type: "diagnostic" }> | { type: "emit" | "result"; value: unknown };
+
+export function diagnostic(error: unknown): Diagnostic {
+  return {
+    code: error instanceof Error ? "code" in error ? String(error.code) : error.name : "UnknownFailure",
+    message: error instanceof Error ? error.message : String(error),
+    detail: error instanceof Error
+      ? [error instanceof AgentError && error.detail, error.stack].filter(Boolean).join("\n")
+      : undefined,
+    context: error instanceof AgentError
+      ? error.context
+      : error instanceof Error && error.cause !== undefined
+      ? { cause: error.cause instanceof Error ? diagnostic(error.cause) : error.cause }
+      : undefined,
+  };
+}
+
+export function formatDiagnostic(value: Diagnostic, request?: string, stage?: string): string {
+  return stripVTControlCharacters(
+    [
+      `${request ? `[${request}] ` : ""}${value.code}${stage ? ` · ${stage}` : ""}: ${value.message}`,
+      Deno.args.includes("--debug") && value.detail,
+      Deno.args.includes("--debug") && value.context && JSON.stringify(value.context, null, 2),
+    ].filter(Boolean).join("\n"),
+  );
+}
 
 export async function materializePackages(directory: string): Promise<void> {
   const path = join(directory, ".agc", "libraries");
@@ -25,14 +52,12 @@ export async function materializePackages(directory: string): Promise<void> {
   }
 }
 
-export type Service = { directory: string; scope: string; maximumBytes: number; timeoutMs: number };
-
 export async function runAgent(options: {
   agent: Deployment;
   context?: InvocationContext;
   input: string;
   override?: Overrides;
-  service?: Service;
+  service?: ReturnType<Store["grant"]>;
   entry?: string;
   view?: "agent" | "user";
   signal?: AbortSignal;
@@ -64,7 +89,6 @@ export async function runAgent(options: {
       : undefined,
   };
   const discovery = options.entry === "describe";
-  let result: unknown;
   for await (
     const event of spawn(
       {
@@ -92,12 +116,9 @@ export async function runAgent(options: {
   ) {
     if (event.type === "emit" || event.type === "result") {
       const value = JSON.parse(decoder.decode(event.output));
-      if (event.type === "result") result = value;
       await options.observe?.({ type: event.type, value });
-    } else {
-      if (options.observe) await options.observe(event);
-      else if (event.level !== "debug" || Deno.args.includes("--debug")) console.error(JSON.stringify(event));
-    }
+      if (event.type === "result") return value;
+    } else if (options.observe) await options.observe(event);
+    else if (event.level !== "debug" || Deno.args.includes("--debug")) console.error(formatDiagnostic(event));
   }
-  return result;
 }

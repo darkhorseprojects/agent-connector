@@ -1,44 +1,47 @@
 import { fromMarkdown } from "mdast-util-from-markdown";
 
-export type FormattedMessage = {
-  content: string;
-  attachment?: { name: string; text: string };
-};
-
-export function splitDiscordMessages(text: string, maximum = 2000, language?: string): FormattedMessage[] {
-  if (!Number.isSafeInteger(maximum) || maximum < 16) throw new RangeError("maximum must be an integer of at least 16");
-  if (language !== undefined) {
-    const tag = language === "janet" ? "clojure" : language.slice(0, 32);
-    const content = `\`\`\`${tag}\n${text}\n\`\`\``;
-    return content.length <= maximum && !text.includes("```")
-      ? [{ content }]
-      : [{ content: "Output attached.", attachment: { name: `output.${language}`, text } }];
+export function splitDiscordMessages(text: string, maximum = 2000, language?: string) {
+  if (!Number.isSafeInteger(maximum) || maximum < 64) throw new RangeError("maximum must be an integer of at least 64");
+  const sections: { text: string; language?: string }[] = [];
+  if (language !== undefined) sections.push({ text, language });
+  else {
+    let offset = 0;
+    for (const node of fromMarkdown(text).children) {
+      if (node.type !== "code") continue;
+      const start = node.position!.start.offset!;
+      if (start > offset) sections.push({ text: text.slice(offset, start) });
+      sections.push({
+        text: node.value,
+        language: node.lang && /^[a-z0-9_+-]{1,32}$/i.test(node.lang) ? node.lang : "text",
+      });
+      offset = node.position!.end.offset!;
+    }
+    if (offset < text.length) sections.push({ text: text.slice(offset) });
   }
-  const messages: FormattedMessage[] = [];
+  const messages: { content: string }[] = [];
   let pending = "";
-  let end = 0;
-  for (const node of fromMarkdown(text).children) {
-    const start = node.position!.start.offset!;
-    const next = node.position!.end.offset!;
-    const separator = text.slice(end, start);
-    let content = text.slice(start, next);
-    let attachment: FormattedMessage["attachment"];
-    if (node.type === "code") {
-      const language = node.lang && /^[a-z0-9_+-]{1,32}$/i.test(node.lang) ? node.lang : "";
-      content = `\`\`\`${language === "janet" ? "clojure" : language}\n${node.value}\n\`\`\``;
-      if (content.length > maximum || node.value.includes("```")) {
-        attachment = { name: `output.${language || "txt"}`, text: node.value };
+  for (const section of sections) {
+    const tag = section.language === "janet" ? "clojure" : section.language?.slice(0, 32);
+    const room = maximum - (tag === undefined ? 0 : tag.length + 8);
+    for (let offset = 0; offset < section.text.length;) {
+      let end = Math.min(section.text.length, offset + room);
+      const fence = tag === undefined ? -1 : section.text.indexOf("```", offset);
+      if (fence !== -1 && fence + 2 < end) end = fence + 2;
+      else if (end < section.text.length) {
+        const newline = section.text.lastIndexOf("\n", end - 1);
+        if (newline >= offset + room / 2) end = newline + 1;
       }
-    } else if (content.length > maximum) {
-      attachment = { name: "output.md", text: content };
+      if (end < section.text.length && lowSurrogate(section.text.charCodeAt(end))) end--;
+      const body = section.text.slice(offset, end);
+      const content = tag === undefined ? body : `\`\`\`${tag}\n${body}\n\`\`\``;
+      const separator = pending && tag !== undefined ? "\n" : "";
+      if (pending.length + separator.length + content.length > maximum) {
+        if (pending.trim()) messages.push({ content: pending });
+        pending = "";
+      }
+      pending += (pending && tag !== undefined ? "\n" : "") + content;
+      offset = end;
     }
-    if (attachment || pending.length + separator.length + content.length > maximum) {
-      if (pending.trim()) messages.push({ content: pending });
-      pending = "";
-    }
-    if (attachment) messages.push({ content: "Output attached.", attachment });
-    else pending += (pending ? separator : "") + content;
-    end = next;
   }
   if (pending.trim()) messages.push({ content: pending });
   return messages;

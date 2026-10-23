@@ -2,11 +2,11 @@ import { join } from "node:path";
 import { ByteSliceStream } from "@std/streams/byte-slice-stream";
 import { z } from "zod";
 import { parseConfig } from "./config.ts";
+import { diagnostic } from "./agent.ts";
 import { loadCredential } from "./discord/credentials.ts";
 import { loadOpenRouterKey } from "./model/auth.ts";
 import { selectPolicy } from "./route.ts";
 import { Store } from "./store.ts";
-import { render } from "./discord/renderer.ts";
 
 export async function capability(directory: string, kind: string): Promise<void> {
   const config = parseConfig(await Deno.readTextFile(join(directory, "ac.yaml")), directory);
@@ -62,26 +62,7 @@ export async function capability(directory: string, kind: string): Promise<void>
       if (!authority.request && request.presentation.length) {
         throw new Error("presentation requires an admitted request");
       }
-      for (const item of request.presentation) {
-        const { frame, messages } = render(
-          item,
-          false,
-          !!store.last(
-            authority.request!,
-            "delivery_attempt",
-            "execution",
-            String((item as { execution?: unknown })?.execution),
-          ),
-        );
-        if (
-          frame.type === "start" && frame.root && frame.persist &&
-          frame.execution === `${authority.request}/${frame.branch}` &&
-          !store.last(authority.request!, "application_accepted")
-        ) {
-          store.event(authority.request!, "application_accepted", { run: frame.run, branch: frame.branch });
-        }
-        for (const message of messages) await store.deliver(authority.request!, message, context.channel, api, signal);
-      }
+      await store.present(authority.request!, request.presentation, context.channel, api, signal);
       value = await discord(
         api,
         authority,
@@ -105,15 +86,9 @@ export async function capability(directory: string, kind: string): Promise<void>
     response = encoder.encode(JSON.stringify({ value }) + "\n");
     if (response.length > maximumBytes) throw new Error("capability output exceeds byte limit");
   } catch (error) {
+    const failure = diagnostic(error);
     response = encoder.encode(
-      JSON.stringify({
-        error: {
-          code: error instanceof Error ? "code" in error ? String(error.code) : error.name : "CapabilityFailed",
-          message: error instanceof Error ? error.message : String(error),
-          detail: error instanceof Error ? error.stack : undefined,
-          context: { capability: kind },
-        },
-      }) + "\n",
+      JSON.stringify({ error: { ...failure, context: { capability: kind, cause: failure.context } } }) + "\n",
     );
     if (response.length > maximumBytes) throw error;
     Deno.exitCode = 1;

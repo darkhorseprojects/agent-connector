@@ -1,5 +1,4 @@
 import { API } from "@discordjs/core/http-only";
-import { AgentError } from "@darkhorseprojects/portable-agents";
 import { REST } from "@discordjs/rest";
 import { WebSocketManager, WebSocketShardEvents, WebSocketShardStatus } from "@discordjs/ws";
 import { DiscordSnowflake } from "@sapphire/snowflake";
@@ -17,10 +16,9 @@ import {
 } from "discord-api-types/v10";
 import { ByteSliceStream } from "@std/streams/byte-slice-stream";
 import { z } from "zod";
-import { runAgent } from "./agent.ts";
+import { diagnostic, formatDiagnostic, runAgent } from "./agent.ts";
 import { type ConnectorConfig, invocationConfig, optionValues } from "./config.ts";
 import { deriveThreadTitle } from "./discord/format.ts";
-import { render } from "./discord/renderer.ts";
 import { route, selectPolicy } from "./route.ts";
 import { type Request, Store } from "./store.ts";
 
@@ -188,7 +186,7 @@ export async function runConnector({ token, config }: { token: string; config: C
         });
       } catch (error) {
         if (!controller.signal.aborted) {
-          console.error(`Autocomplete failed: ${error}`);
+          console.error(formatDiagnostic(diagnostic(error), source.id, "models.autocomplete"));
           await api.interactions.createAutocompleteResponse(source.id, source.token, { choices: [] });
         }
       } finally {
@@ -224,8 +222,11 @@ export async function runConnector({ token, config }: { token: string; config: C
         });
         const result = z.object({
           event: Id,
-          request: z.object({ body: z.string() }).optional(),
-          views: z.unknown().optional(),
+          request: z.object({ method: z.string(), url: z.string(), body: z.string() }).optional(),
+          views: z.object({
+            chronological: z.object({ records: z.array(z.unknown()) }),
+            semantic: z.object({ records: z.array(z.unknown()), candidates: z.array(z.unknown()), cutoff: z.number() }),
+          }).optional(),
         }).parse(value);
         const text = action === "render" ? result.request!.body : JSON.stringify(value, null, 2);
         const data = new TextEncoder().encode(text);
@@ -233,7 +234,13 @@ export async function runConnector({ token, config }: { token: string; config: C
           throw new Error("Inspection exceeds rpc_bytes; increase the configured limit.");
         }
         await api.interactions.editReply(source.application_id, source.token, {
-          content: `${action === "render" ? "Exact model request" : "Recorded memory windows"} · prompt #${point}`,
+          content: action === "render"
+            ? `${result.request!.method} ${result.request!.url}\nExact request body · prompt #${point}`
+            : `Prompt #${point} · chronological: ${result.views!.chronological.records.length} nodes · semantic: ${
+              result.views!.semantic.records.length
+            }/${result.views!.semantic.candidates.length} candidates · cutoff ${
+              result.views!.semantic.cutoff
+            }\nRecorded window text, source ranges, IDs and scores are in the JSON.`,
           files: [{ name: `${action}-${point}.json`, data, contentType: "application/json; charset=utf-8" }],
           allowed_mentions: { parse: [] },
         });
@@ -402,6 +409,7 @@ export async function runConnector({ token, config }: { token: string; config: C
             try {
               content = await receive(source as APIChatInputApplicationCommandInteraction, shardId);
             } catch (error) {
+              console.error(formatDiagnostic(diagnostic(error), source.id, `command.${source.data.name}`));
               content = String(error).slice(0, 2000);
             }
             if (content) await api.interactions.editReply(source.application_id, source.token, { content });
@@ -409,7 +417,7 @@ export async function runConnector({ token, config }: { token: string; config: C
         }
       }
     } catch (error) {
-      console.error(error);
+      console.error(formatDiagnostic(diagnostic(error)));
     }
   });
   gateway.on(WebSocketShardEvents.Error, console.error);
@@ -432,7 +440,6 @@ async function execute(
   abort: boolean,
 ) {
   let stage = abort ? "request.abort" : "message.prepare";
-  let branch: number | undefined;
   const context = { ...admission.context, channel: admission.facts.thread_ready?.channel ?? admission.context.channel };
   const policy = config.agents[admission.context.policy];
   let typing: ReturnType<typeof setInterval> | undefined;
@@ -565,6 +572,7 @@ async function execute(
     signal.throwIfAborted();
     if (store.last(admission.id, "abort_requested")) return;
     store.event(admission.id, "invocation_attempted");
+    stage = "request.observe";
     await runAgent({
       ...invocation,
       input: admission.input,
@@ -573,32 +581,12 @@ async function execute(
         if (event.type === "diagnostic") {
           store.event(admission.id, "diagnostic", { code: event.code, level: event.level }, event);
           if (event.level !== "debug" || Deno.args.includes("--debug")) {
-            console.error(`[${admission.id}] ${JSON.stringify(event)}`);
+            console.error(formatDiagnostic(event, admission.id));
           }
         } else {
-          const { frame, messages } = render(
-            event.value,
-            event.type === "result",
-            !!store.last(
-              admission.id,
-              "delivery_attempt",
-              "execution",
-              String((event.value as { execution?: unknown })?.execution),
-            ),
-          );
-          if (frame.type === "start" && frame.root) {
-            if (
-              branch !== undefined && branch !== frame.branch || frame.execution !== `${admission.id}/${frame.branch}`
-            ) throw new Error("root execution changed");
-            branch = frame.branch;
-            if (frame.persist && !store.last(admission.id, "application_accepted")) {
-              store.event(admission.id, "application_accepted", { run: frame.run, branch });
-            }
-          }
-          if (
-            event.type === "result" && branch !== undefined && frame.execution !== `${admission.id}/${branch}`
-          ) throw new Error("terminal result has the wrong execution");
-          for (const message of messages) await store.deliver(admission.id, message, context.channel, api, signal);
+          stage = "message.present";
+          await store.present(admission.id, [event.value], context.channel, api, signal, event.type === "result");
+          stage = "request.observe";
         }
       },
     });
@@ -606,32 +594,19 @@ async function execute(
   } catch (error) {
     const timeout = signal.aborted && signal.reason?.name === "TimeoutError";
     if (signal.aborted && !timeout || !abort && store.last(admission.id, "abort_requested")) return;
+    const branch = store.last<{ branch: number }>(admission.id, "application_accepted")?.branch;
+    const failure = diagnostic(error);
     store.event(
       admission.id,
       abort ||
         timeout && policy && store.last(admission.id, "invocation_attempted") && Date.now() < admission.grantExpiresAt
         ? "detached"
         : "failure",
-      {
-        stage,
-        branch,
-        retryAt: Date.now() + 30000,
-        code: abort
-          ? "AbortUnconfirmed"
-          : error instanceof Error
-          ? "code" in error ? String(error.code) : error.name
-          : "UnknownFailure",
-      },
-      {
-        message: error instanceof Error ? error.message : String(error),
-        detail: error instanceof AgentError ? error.detail : error instanceof Error ? error.stack : undefined,
-        context: error instanceof AgentError ? error.context : undefined,
-      },
+      { stage, branch, retryAt: Date.now() + 30000, code: failure.code },
+      failure,
     );
     console.error(
-      `[${admission.id}] ${
-        JSON.stringify(error instanceof Error ? error.message : String(error))
-      }\nInspect with: agc incident ${admission.id}`,
+      `${formatDiagnostic(failure, admission.id, stage)}\nInspect with: agc incident ${admission.id}`,
     );
     if (!abort && (branch === undefined || timeout)) {
       await api.channels.createMessage(context.channel, {

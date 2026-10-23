@@ -1,4 +1,5 @@
 import manifest from "../deno.json" with { type: "json" };
+import { diagnostic, formatDiagnostic, materializePackages, runAgent } from "./agent.ts";
 import { join, resolve } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 
@@ -23,25 +24,28 @@ async function main(): Promise<void> {
     const db = new DatabaseSync(join(resolve(args[1] ?? "."), ".agc", "requests.db"), { readOnly: true });
     try {
       const rows = db.prepare(
-        "SELECT kind,created_at,data FROM request_events WHERE request=? AND kind IN ('failure','detached','diagnostic') ORDER BY id",
-      ).all(args[0]);
+        "SELECT id,kind,created_at,data FROM request_events WHERE request=? AND (? OR kind IN ('failure','detached','diagnostic')) ORDER BY id",
+      ).all(args[0], Number(Deno.args.includes("--debug") || Deno.args.includes("--json")));
       if (!rows.length) throw new Error("incident is not retained in this deployment");
-      const records = rows.map((row) => ({
-        kind: row.kind,
-        created_at: row.created_at,
-        data: JSON.parse(row.data as string),
+      const records = rows.map(({ id, kind, created_at, data }) => ({
+        id,
+        kind,
+        created_at,
+        data: JSON.parse(data as string),
       }));
       if (Deno.args.includes("--json")) console.log(JSON.stringify(records, null, 2));
       else {for (const row of records) {
-          const { code, message, detail, context, stage } = row.data;
           console.log(
             stripVTControlCharacters(
-              [
-                `${row.created_at} · ${row.kind} · ${code ?? ""}${stage ? ` · ${stage}` : ""}`,
-                message,
-                detail,
-                context && JSON.stringify(context, null, 2),
-              ].filter(Boolean).join("\n"),
+              `${row.created_at} · #${row.id} · ${row.kind}\n` +
+                (Deno.args.includes("--debug") ? JSON.stringify(row.data, null, 2) : formatDiagnostic(
+                  {
+                    code: row.data.code ?? row.kind,
+                    message: row.data.message ?? "",
+                  },
+                  undefined,
+                  row.data.stage,
+                )),
             ) + "\n",
           );
         }}
@@ -73,7 +77,6 @@ async function main(): Promise<void> {
     await Deno.writeTextFile(configPath, source, { createNew: true, mode: 0o600 });
   }
   const config = parseConfig(source, path, command === "connect");
-  const { runAgent, materializePackages } = await import("./agent.ts");
   if (Object.values(config.agents).some((agent) => agent.discord || agent.models.length)) {
     await materializePackages(path);
   }
@@ -114,19 +117,7 @@ async function main(): Promise<void> {
 
 if (import.meta.main) {
   main().catch((error) => {
-    console.error(
-      stripVTControlCharacters(
-        Deno.args.includes("--debug")
-          ? error instanceof Error
-            ? `${error.stack}\n${"detail" in error ? error.detail : ""}\n${
-              "context" in error ? JSON.stringify(error.context, null, 2) : ""
-            }`
-            : String(error)
-          : error instanceof Error
-          ? error.message
-          : String(error),
-      ),
-    );
+    console.error(formatDiagnostic(diagnostic(error)));
     Deno.exit(1);
   });
 }

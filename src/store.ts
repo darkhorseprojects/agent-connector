@@ -1,10 +1,10 @@
 import { DatabaseSync } from "node:sqlite";
-import type { Diagnostic } from "@darkhorseprojects/portable-agents";
+import { AgentError, type Diagnostic } from "@darkhorseprojects/portable-agents";
 import type { API } from "@discordjs/core/http-only";
 import { join } from "node:path";
 import { setTimeout } from "node:timers/promises";
 import type { ConnectorConfig, InvocationContext, Overrides } from "./config.ts";
-import type { FormattedMessage } from "./discord/format.ts";
+import { render } from "./discord/renderer.ts";
 
 export type CapabilityContext = InvocationContext & { parent?: string; messageChannel?: string };
 type Incident = { stage?: string; branch?: number; code?: string; retryAt?: number };
@@ -48,7 +48,7 @@ export type Request = {
     createThread: boolean;
   };
 };
-export type Delivery = FormattedMessage & { key: string; execution?: string; persistent?: boolean };
+export type Delivery = { content: string; key: string; persistent?: boolean };
 
 export class Store {
   readonly #db: DatabaseSync;
@@ -105,6 +105,10 @@ export class Store {
         state TEXT NOT NULL DEFAULT 'queued' CHECK(state IN ('queued','sending','sent','uncertain'))
       ) STRICT;
       CREATE INDEX delivery_order ON deliveries(channel,state,id);
+      CREATE TRIGGER acknowledge_delivery AFTER INSERT ON request_events WHEN new.kind='delivery_ack' BEGIN
+        UPDATE deliveries SET state='sent' WHERE id=(SELECT id FROM request_events WHERE request=new.request
+          AND kind='delivery_attempt' AND json_extract(data,'$.key')=json_extract(new.data,'$.key'));
+      END;
       CREATE TRIGGER project_event AFTER INSERT ON request_events
         WHEN new.kind NOT IN ('delivery_attempt','delivery_ack','diagnostic') BEGIN
         UPDATE requests SET facts=json_set(facts,'$.'||new.kind,json(new.data)) WHERE id=new.request;
@@ -167,7 +171,7 @@ export class Store {
         }
         this.#db.exec("COMMIT");
       }
-      if (!this.#db.prepare("SELECT name FROM sqlite_schema WHERE name='deliveries'").get()) {
+      if (!this.#db.prepare("SELECT name FROM sqlite_schema WHERE name='acknowledge_delivery'").get()) {
         throw new Error("incompatible Connector layout; preserve it and provision a fresh deployment");
       }
     } catch (error) {
@@ -253,7 +257,7 @@ export class Store {
     request: string,
     kind: K,
     data?: NonNullable<Facts[K]>,
-    payload?: Partial<Diagnostic> & { content?: string; attachment?: Delivery["attachment"] },
+    payload?: Partial<Diagnostic>,
   ): void {
     const persistent = !(data && "persistent" in data && data.persistent === false) &&
       this.#db.prepare("SELECT persistent FROM requests WHERE id=?").get(request)?.persistent === 1;
@@ -262,10 +266,15 @@ export class Store {
       kind,
       JSON.stringify(persistent ? { ...data, ...payload } : data ?? {}),
     );
-    if (["delivered", "cancelled", "failure"].includes(kind)) this.#temporary.delete(request);
+    if (["abort_requested", "delivered", "cancelled", "failure"].includes(kind)) {
+      this.#db.prepare(
+        "DELETE FROM deliveries WHERE state='queued' AND id IN (SELECT id FROM request_events WHERE request=?)",
+      ).run(request);
+      if (kind !== "abort_requested") this.#temporary.delete(request);
+    }
   }
 
-  last<T>(request: string, kind: string, field?: "key" | "message" | "execution", value?: string): T | undefined {
+  last<T>(request: string, kind: string, field?: "key" | "message", value?: string): T | undefined {
     const row = this.#db.prepare(
       "SELECT data FROM request_events WHERE request=? AND kind=?" +
         (field === undefined ? "" : ` AND json_extract(data,'$.${field}')=?`) + " ORDER BY id DESC LIMIT 1",
@@ -274,90 +283,116 @@ export class Store {
     return row && JSON.parse(row.data as string) as T;
   }
 
-  async deliver(request: string, message: Delivery, channel: string, api: API, signal: AbortSignal): Promise<string> {
+  async present(
+    request: string,
+    values: readonly unknown[],
+    channel: string,
+    api: API,
+    signal: AbortSignal,
+    terminal = false,
+  ): Promise<void> {
+    const messages: Delivery[] = [];
+    for (const value of values) {
+      const { frame, messages: parts } = render(value, terminal);
+      if (frame.type === "start" && frame.root || terminal) {
+        const accepted = this.last<{ run: number; branch: number }>(request, "application_accepted");
+        if (
+          !frame.root || frame.execution !== `${request}/${frame.branch}` || terminal && !accepted ||
+          accepted && (accepted.branch !== frame.branch || accepted.run !== frame.run)
+        ) {
+          throw new AgentError("InvalidPresentation", "root execution changed", undefined, { accepted, frame });
+        }
+        if (!accepted) this.event(request, "application_accepted", { run: frame.run, branch: frame.branch });
+      }
+      messages.push(...parts);
+    }
+    await this.deliver(request, messages, channel, api, signal);
+  }
+
+  async deliver(
+    request: string,
+    messages: readonly Delivery[],
+    channel: string,
+    api: API,
+    signal: AbortSignal,
+  ): Promise<string[]> {
     signal.throwIfAborted();
+    if (!messages.length) return [];
     const owner = crypto.randomUUID();
     this.#db.exec("BEGIN IMMEDIATE");
-    let reserved;
+    let reservations;
     try {
-      reserved = this.#db.prepare(`INSERT INTO request_events(request,kind,data)
-      SELECT id,'delivery_attempt',CASE WHEN persistent=1 AND json_extract(:data,'$.persistent')
-        THEN json(:data) ELSE json_remove(:data,'$.content','$.attachment') END FROM requests
-      WHERE id=:request AND json_type(facts,'$.abort_requested') IS NULL AND json_type(facts,'$.cancelled') IS NULL
-        AND (SELECT count(*) FROM request_events WHERE request=:request AND kind='delivery_attempt')<:maximum
-      ON CONFLICT DO NOTHING RETURNING id`).get({
-        request,
-        maximum: this.config.limits.output_messages,
-        data: JSON.stringify({ ...message, channel }),
+      reservations = messages.map((message) => {
+        const reserved = this.#db.prepare(`INSERT INTO request_events(request,kind,data)
+        SELECT id,'delivery_attempt',CASE WHEN persistent=1 AND json_extract(:data,'$.persistent')
+          THEN json(:data) ELSE json_remove(:data,'$.content') END FROM requests
+        WHERE id=:request AND json_type(facts,'$.abort_requested') IS NULL AND json_type(facts,'$.cancelled') IS NULL
+          AND (SELECT count(*) FROM request_events WHERE request=:request AND kind='delivery_attempt')<:maximum
+        ON CONFLICT DO NOTHING RETURNING id`).get({
+          request,
+          maximum: this.config.limits.output_messages,
+          data: JSON.stringify({ ...message, channel }),
+        });
+        if (reserved) {
+          this.#db.prepare("INSERT INTO deliveries(id,channel,owner,expires) VALUES(?,?,?,?)")
+            .run(reserved.id, channel, owner, Date.now() + this.config.limits.stop_ms);
+        }
+        const id = reserved?.id ?? this.#db.prepare(
+          "SELECT id FROM request_events WHERE request=? AND kind='delivery_attempt' AND json_extract(data,'$.key')=?",
+        ).get(request, message.key)?.id;
+        if (id === undefined) {
+          throw new Error(
+            this.last(request, "abort_requested")
+              ? "Observation interrupted before delivery"
+              : "agent output exceeds configured message limit",
+          );
+        }
+        return { id, message };
       });
-      if (reserved) {
-        this.#db.prepare("INSERT INTO deliveries(id,channel,owner,expires) VALUES(?,?,?,?)")
-          .run(reserved.id, channel, owner, Date.now() + this.config.limits.stop_ms);
-      }
       this.#db.exec("COMMIT");
     } catch (error) {
       this.#db.exec("ROLLBACK");
       throw error;
     }
-    const id = reserved?.id ??
-      this.#db.prepare(
-        "SELECT id FROM request_events WHERE request=? AND kind='delivery_attempt' AND json_extract(data,'$.key')=?",
-      ).get(request, message.key)?.id;
-    if (id === undefined) {
-      throw new Error(
-        this.last(request, "abort_requested")
-          ? "Observation interrupted before delivery"
-          : "agent output exceeds configured message limit",
-      );
-    }
     const heartbeat = globalThis.setInterval(() => {
-      this.#db.prepare("UPDATE deliveries SET expires=? WHERE id=? AND owner=? AND state IN ('queued','sending')")
-        .run(Date.now() + this.config.limits.stop_ms, id, owner);
+      this.#db.prepare("UPDATE deliveries SET expires=? WHERE owner=? AND state IN ('queued','sending')")
+        .run(Date.now() + this.config.limits.stop_ms, owner);
     }, Math.max(1, Math.floor(this.config.limits.stop_ms / 3)));
     try {
-      while (true) {
-        signal.throwIfAborted();
-        if (this.last(request, "abort_requested")) throw new Error("Observation interrupted before delivery");
-        const receipt = this.last<{ message: string }>(request, "delivery_ack", "key", message.key);
-        if (receipt) return receipt.message;
-        this.#db.prepare(
-          "UPDATE deliveries SET state='uncertain' WHERE channel=? AND expires<=? AND state IN ('queued','sending')",
-        ).run(channel, Date.now());
-        if (this.#db.prepare("SELECT id FROM deliveries WHERE id=? AND state='uncertain'").get(id)) {
-          throw new Error(`AMBIGUOUS delivery ${message.key}; inspect before resending`);
+      for (const { id, message } of reservations) {
+        while (!this.last(request, "delivery_ack", "key", message.key)) {
+          signal.throwIfAborted();
+          if (this.last(request, "abort_requested")) throw new Error("Observation interrupted before delivery");
+          this.#db.prepare("UPDATE deliveries SET state='uncertain' WHERE channel=? AND expires<=? AND state='sending'")
+            .run(channel, Date.now());
+          this.#db.prepare("UPDATE deliveries SET owner=?,expires=? WHERE id=? AND state='queued' AND expires<=?")
+            .run(owner, Date.now() + this.config.limits.stop_ms, id, Date.now());
+          if (this.#db.prepare("SELECT id FROM deliveries WHERE id=? AND state='uncertain'").get(id)) {
+            throw new Error(`AMBIGUOUS delivery ${message.key}; inspect before resending`);
+          }
+          if (
+            !this.#db.prepare(`UPDATE deliveries SET state='sending' WHERE id=? AND owner=? AND state='queued'
+            AND NOT EXISTS(SELECT 1 FROM deliveries d WHERE d.channel=deliveries.channel AND d.id<deliveries.id AND d.state IN ('queued','sending')) RETURNING id`)
+              .get(id, owner)
+          ) {
+            await setTimeout(Math.min(100, this.config.limits.stop_ms), undefined, { signal });
+            continue;
+          }
+          const sent = await api.channels.createMessage(channel, {
+            content: message.content,
+            allowed_mentions: { parse: [] },
+          }, { signal });
+          this.event(request, "delivery_ack", { key: message.key, message: sent.id });
         }
-        if (
-          this.#db.prepare(`UPDATE deliveries SET state='sending' WHERE id=? AND owner=? AND state='queued'
-          AND NOT EXISTS(SELECT 1 FROM deliveries d WHERE d.channel=deliveries.channel AND d.id<deliveries.id AND d.state IN ('queued','sending')) RETURNING id`)
-            .get(id, owner)
-        ) break;
-        await setTimeout(Math.min(100, this.config.limits.stop_ms), undefined, { signal });
       }
-      const sent = await api.channels.createMessage(channel, {
-        content: message.content,
-        allowed_mentions: { parse: [] },
-        files: message.attachment
-          ? [{
-            name: message.attachment.name,
-            data: new TextEncoder().encode(message.attachment.text),
-            contentType: "text/plain; charset=utf-8",
-          }]
-          : undefined,
-      }, { signal });
-      this.#db.exec("BEGIN IMMEDIATE");
-      try {
-        this.event(request, "delivery_ack", { key: message.key, message: sent.id });
-        this.#db.prepare("UPDATE deliveries SET state='sent' WHERE id=? AND owner=?").run(id, owner);
-        this.#db.exec("COMMIT");
-      } catch (error) {
-        this.#db.exec("ROLLBACK");
-        throw error;
-      }
-      return sent.id;
+      return messages.map((message) =>
+        this.last<{ message: string }>(request, "delivery_ack", "key", message.key)!.message
+      );
     } catch (error) {
       this.#db.prepare(
-        "UPDATE deliveries SET state='uncertain' WHERE id=? AND owner=? AND state IN ('queued','sending')",
-      ).run(id, owner);
+        "UPDATE deliveries SET expires=0,state=CASE WHEN state='sending' THEN 'uncertain' ELSE state END WHERE owner=? AND state IN ('queued','sending')",
+      )
+        .run(owner);
       throw error;
     } finally {
       globalThis.clearInterval(heartbeat);

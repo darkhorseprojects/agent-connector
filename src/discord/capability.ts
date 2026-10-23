@@ -52,7 +52,8 @@ export async function discord(
     case "createMessage": {
       if (!authority.request) throw new Error("message creation requires an admitted request");
       const message = { key: `capability:${crypto.randomUUID()}`, content: request.content };
-      return { id: await store.deliver(authority.request, message, context.channel, api, signal) };
+      const [id] = await store.deliver(authority.request, [message], context.channel, api, signal);
+      return { id };
     }
     default: {
       const reaction = request.type === "addReaction" || request.type === "removeReaction";

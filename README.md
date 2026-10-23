@@ -34,8 +34,9 @@ agc incident ID DIRECTORY --json
 
 `connect` creates configuration if absent, registers commands and stores the bot credential in the platform keyring.
 `check` discovers the `inquiry-v3` contract. `run` observes Discord. `--debug` exposes full diagnostics on stderr;
-normal errors include an actionable reason and incident ID. Incident details can contain private conversation content.
-Credentials, capability scopes and authorization headers are not presentation metadata.
+normal errors include a code, stage, actionable reason and incident ID. `incident --debug` and `incident --json` include
+ordered control/delivery events; normal incident output shows failures and diagnostics. Details can contain private
+content. Credentials, capability scopes and authorization headers are not presentation metadata.
 
 ## Discord
 
@@ -51,13 +52,12 @@ Credentials, capability scopes and authorization headers are not presentation me
   `prompt #123`. Inspection is ephemeral, does not interrupt work, and requires explicit deployment `inspect: true`. It
   never grants another source namespace.
 
-A branch introduces its self/parent, world, ref and revision once. Tool source shows its event ID, results identify the
-matching tool, and responses finish with compact self/event/prompt coordinates. Full provenance and memory bounds remain
-in application records and inspection. Temporary output is marked explicitly; its coordinates are not durable IDs.
-Revision changes are displayed when saved. Janet source uses Discord's `clojure` highlighting alias; downloads remain
-`.janet`. Oversized Markdown blocks become UTF-8 attachments, not broken fragments. Rerank output is hidden; self
-branches, reasoning visibility, refusals and actual failures remain visible. Terminal envelopes create no extra
-coordinates message.
+Presentation is deterministic and footer-only: self/parent, tool/result relationship, event/prompt, world and revision.
+Long output splits into bounded messages with continuation coordinates and independently closed code fences; ordinary
+output never becomes an attachment. Janet source uses Discord's `clojure` highlighting alias. Full provenance and memory
+bounds remain in application records and inspection. Temporary coordinates are explicitly local, not durable IDs.
+Committed compaction displays source membership, not generated summary text. Rerank output stays hidden; self branches,
+reasoning visibility, refusals and failures remain visible. Terminal envelopes create no extra coordinates message.
 
 ## Configuration and authority
 
@@ -81,11 +81,13 @@ trusted view; same-user hostile native filesystem access is outside this logical
 
 ## Ordering, recovery and retention
 
-Application presentation and Discord capability sends share a ledger-ordered outbox. Trusted capability requests include
-preceding presentation, so tool code is delivered before the effect it describes even if gateway observation lags.
-Concurrent processes wait for active deliveries. Expired or interrupted sends remain uncertain and are never blindly
-resent. Output quotas and ownership apply to both paths. Edits/deletes are restricted to request-owned messages;
-reactions also permit the inquiry. Arbitrary external mutations are not exactly-once work.
+Application presentation and Discord capability sends share one outbox. Complete presentation prefixes reserve
+atomically before sending, so split output cannot interleave with a capability effect inside that prefix. The store
+alone owns root acceptance and delivery receipts; a receipt projects its sent state atomically. Temporary children
+replay their frozen parent presentation prefix. Concurrent processes wait for active deliveries. Unsent expired
+reservations can be reclaimed; attempted sends remain uncertain and are never blindly resent. Output quotas and
+ownership apply to both paths. Edits/deletes are restricted to request-owned messages; reactions also permit the
+inquiry. Arbitrary external mutations are not exactly-once work.
 
 Admissions, replacements, cancellation and acknowledgments survive restart. Replacement waits for application
 cancellation acknowledgment, not merely a closed observer. Passive recent channel intake goes through `record`, not
