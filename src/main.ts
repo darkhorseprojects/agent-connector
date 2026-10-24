@@ -1,5 +1,5 @@
 import manifest from "../deno.json" with { type: "json" };
-import { diagnostic, formatDiagnostic, materializePackages, runAgent } from "./agent.ts";
+import { diagnostic, formatDiagnostic, materializeDiscordLibrary, runAgent } from "./agent.ts";
 import { join, resolve } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 
@@ -7,18 +7,11 @@ async function main(): Promise<void> {
   const [command, ...args] = Deno.args.filter((value) => !["--debug", "--json"].includes(value));
   if (!command || ["help", "--help", "-h"].includes(command)) {
     console.log(
-      "Usage: agc connect [DIRECTORY]\n       agc check [DIRECTORY]\n       agc run [DIRECTORY]\n       agc login openrouter\n       agc logout openrouter\n       agc auth status\n       agc incident ID [DIRECTORY] [--json]\nOptions: --debug prints full diagnostics",
+      "Usage: agc connect [DIRECTORY]\n       agc check [DIRECTORY]\n       agc run [DIRECTORY]\n       agc incident ID [DIRECTORY] [--json]\nOptions: --debug prints full diagnostics",
     );
     return;
   }
   if (["--version", "-V"].includes(command)) return console.log(manifest.version);
-  if (["login", "logout", "auth"].includes(command)) {
-    const { loginOpenRouter, logoutOpenRouter, openRouterStatus } = await import("./model/auth.ts");
-    if (command === "login" && args.length === 1 && args[0] === "openrouter") return await loginOpenRouter();
-    if (command === "logout" && args.length === 1 && args[0] === "openrouter") return await logoutOpenRouter();
-    if (command === "auth" && args.length === 1 && args[0] === "status") return await openRouterStatus();
-    throw new Error(`invalid ${command} arguments`);
-  }
   if (command === "incident" && args.length >= 1 && args.length <= 2) {
     const { DatabaseSync } = await import("node:sqlite");
     const db = new DatabaseSync(join(resolve(args[1] ?? "."), ".agc", "requests.db"), { readOnly: true });
@@ -54,9 +47,9 @@ async function main(): Promise<void> {
     }
     return;
   }
-  if (command === "capability" && args.length === 2) {
+  if (command === "capability" && args.length === 1) {
     const { capability } = await import("./capability.ts");
-    await capability(await Deno.realPath(resolve(args[0])), args[1]);
+    await capability(await Deno.realPath(resolve(args[0])));
     Deno.exit(Deno.exitCode);
   }
   if (!["connect", "check", "run"].includes(command) || args.length > 1) {
@@ -77,8 +70,8 @@ async function main(): Promise<void> {
     await Deno.writeTextFile(configPath, source, { createNew: true, mode: 0o600 });
   }
   const config = parseConfig(source, path, command === "connect");
-  if (Object.values(config.agents).some((agent) => agent.discord || agent.models.length)) {
-    await materializePackages(path);
+  if (Object.values(config.agents).some((agent) => agent.discord)) {
+    await materializeDiscordLibrary(path);
   }
   for (const [name, agent] of Object.entries(config.agents)) {
     agents[name] = configureParameters(

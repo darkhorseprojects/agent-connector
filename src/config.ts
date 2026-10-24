@@ -26,8 +26,6 @@ const AgentSource = z.strictObject({
   inspect: z.boolean().default(false),
   images: z.boolean().default(false),
   options: z.array(Text).refine((items) => new Set(items).size === items.length).default([]),
-  models: z.array(Text.regex(/^openrouter:[A-Za-z0-9][A-Za-z0-9._~:/-]{0,199}$/))
-    .refine((items) => new Set(items).size === items.length).default([]),
   config: ObjectSource,
   user: z.strictObject({
     members: z.array(Id).min(1).refine((items) => new Set(items).size === items.length),

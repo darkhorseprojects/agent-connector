@@ -158,7 +158,6 @@ export async function runConnector({ token, config }: { token: string; config: C
       }
       const controller = new AbortController();
       const observing = AbortSignal.any([controller.signal, AbortSignal.timeout(2000)]);
-      const service = store.grant({ context: { ...context, parent }, deployment: policy.deployment });
       observations.set(key, { kind: "catalog", controller });
       try {
         const focused = fields.find((item) => "focused" in item && item.focused);
@@ -170,7 +169,6 @@ export async function runConnector({ token, config }: { token: string; config: C
             context,
             entry: "models",
             input: JSON.stringify({ role: field.autocomplete }),
-            service,
             signal: observing,
           }),
         );
@@ -190,7 +188,6 @@ export async function runConnector({ token, config }: { token: string; config: C
           await api.interactions.createAutocompleteResponse(source.id, source.token, { choices: [] });
         }
       } finally {
-        store.revoke(service.scope);
         if (observations.get(key)?.controller === controller) observations.delete(key);
         drain();
       }

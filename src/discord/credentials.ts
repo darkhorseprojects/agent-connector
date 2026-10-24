@@ -1,5 +1,4 @@
 import { z } from "zod";
-import { keyring } from "../model/auth.ts";
 import type { Agent } from "../config.ts";
 
 const encoder = new TextEncoder();
@@ -9,7 +8,12 @@ export type DiscordCredential = z.infer<typeof Credential>;
 
 async function discordKeyring(directory: string) {
   const digest = await crypto.subtle.digest("SHA-256", encoder.encode(await Deno.realPath(directory)));
-  return keyring(new Uint8Array(digest).toHex());
+  const { AsyncEntry } = await import(import.meta.resolve("@napi-rs/keyring")) as typeof import("@napi-rs/keyring");
+  return new AsyncEntry(
+    "io.darkhorseprojects.agent-connector",
+    new Uint8Array(digest).toHex(),
+    Deno.build.os === "linux" ? { linux: { store: "secret-service" } } : undefined,
+  );
 }
 
 export async function loadCredential(directory: string): Promise<DiscordCredential> {

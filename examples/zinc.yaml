@@ -21,11 +21,16 @@ agents:
     inspect: true
     images: true
     options: [config.chat, config.rerank, config.score, config.thinking, config.rounds, input.parent, input.persist]
-    models: [openrouter:YOUR_MODEL]
     user:
       members: ["000000000000000000"]
       config:
         inference: false
+        repl:
+          enabled: true
+          functions: [save, self, await, fs/list, fs/read, fs/write, process/run]
+          values: [world, chat, thinking]
+        fs:
+          workspace: { root: "${directory}/workspace", read: true, write: true }
         capabilities:
           save: {}
     config:
@@ -34,7 +39,34 @@ agents:
       world: "discord:${application}:${member}:local"
       file: "${directory}/world/world.janet"
       instructions: "${directory}/world/world.md"
-      repl: true
+      repl:
+        enabled: true
+        functions: [
+          memory/expand,
+          self,
+          await,
+          fs/list,
+          fs/read,
+          http/request,
+          process/run,
+          discord/context,
+          discord/list-messages,
+          discord/get-message,
+          discord/create-message,
+          discord/edit-message,
+          discord/delete-message,
+          discord/add-reaction,
+          discord/remove-reaction,
+        ]
+        values: [world, chat, thinking]
+      fs:
+        workspace: { root: "${directory}/workspace", read: true, write: false }
+      http:
+        docs: { url: "https://docs.example.org/api/", methods: [GET] }
+      processes:
+        repo-status:
+          argv: [/usr/bin/git, -C, "${directory}/workspace", status, --short]
+          env: {}
       seconds: 120
       capabilities:
         memory/expand: {}
@@ -46,8 +78,8 @@ agents:
         llama: { url: "http://127.0.0.1:8000" }
         openrouter:
           url: https://openrouter.ai/api
-          identity: "${openrouter.identity}"
-          transport: "${openrouter.transport}"
+          token-env: OPENROUTER_API_KEY
+          models: [YOUR_MODEL]
       chat: openrouter:YOUR_MODEL
       rerank: llama:rerank
       thinking: default

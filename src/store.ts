@@ -208,14 +208,13 @@ export class Store {
     return admitted;
   }
 
-  grant(request: string | Pick<Authority, "context" | "deployment">) {
-    const admitted = typeof request === "string";
+  grant(request: string) {
     const scope = this.#db.prepare(
       "INSERT INTO capabilities(scope,request,authority,maximum_bytes) VALUES(?,?,?,?) ON CONFLICT(request) DO UPDATE SET request=excluded.request RETURNING scope",
     ).get(
       crypto.getRandomValues(new Uint8Array(32)).toHex(),
-      admitted ? request : null,
-      admitted ? null : JSON.stringify({ ...request, expires: Date.now() + 2000 }),
+      request,
+      null,
       this.config.limits.rpc_bytes,
     )!.scope as string;
     const authority = this.authority(scope);
@@ -223,7 +222,7 @@ export class Store {
       directory: this.config.directory,
       scope,
       maximumBytes: authority.maximumBytes,
-      timeoutMs: Math.min(authority.expires - Date.now(), admitted ? this.config.limits.lifetime_ms : 2000),
+      timeoutMs: Math.min(authority.expires - Date.now(), this.config.limits.lifetime_ms),
     };
   }
 
@@ -233,24 +232,6 @@ export class Store {
     ).get(this.config.limits.rpc_bytes, scope, Date.now());
     if (!row) throw new Error("Capability scope expired or revoked");
     return JSON.parse(row.authority as string);
-  }
-
-  catalog(scope: string, modality: string, value?: unknown): unknown {
-    if (value !== undefined) {
-      this.#db.prepare(
-        "UPDATE capabilities SET catalog=json_set(catalog,?,json(?)) WHERE scope=? AND json_type(catalog,?) IS NULL",
-      )
-        .run(`$.${modality}`, JSON.stringify(value), scope, `$.${modality}`);
-    }
-    const row = this.#db.prepare("SELECT json_extract(catalog,?) value FROM capabilities WHERE scope=?").get(
-      `$.${modality}`,
-      scope,
-    );
-    return row?.value == null ? undefined : JSON.parse(row.value as string);
-  }
-
-  revoke(scope: string): void {
-    this.#db.prepare("DELETE FROM capabilities WHERE scope=?").run(scope);
   }
 
   event<K extends keyof Facts>(

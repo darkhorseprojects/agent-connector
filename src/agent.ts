@@ -33,23 +33,16 @@ export function formatDiagnostic(value: Diagnostic, request?: string, stage?: st
   );
 }
 
-export async function materializePackages(directory: string): Promise<void> {
+export async function materializeDiscordLibrary(directory: string): Promise<void> {
   const path = join(directory, ".agc", "libraries");
   await Deno.mkdir(path, { recursive: true, mode: 0o700 });
-  for (const name of ["discord", "model", "process"]) {
-    const output = join(path, `${name}.janet`);
-    const source = await Deno.readTextFile(
-      new URL(`${Deno.build.standalone ? "./" : "../"}packages/${name}.janet`, import.meta.url),
-    );
-    try {
-      if (source === await Deno.readTextFile(output)) continue;
-    } catch (error) {
-      if (!(error instanceof Deno.errors.NotFound)) throw error;
-    }
-    const staged = `${output}.${crypto.randomUUID()}`;
-    await Deno.writeTextFile(staged, source);
-    await Deno.rename(staged, output);
-  }
+  const output = join(path, "discord.janet");
+  const source = await Deno.readTextFile(
+    new URL(`${Deno.build.standalone ? "./" : "../"}packages/discord.janet`, import.meta.url),
+  );
+  const staged = `${output}.${crypto.randomUUID()}`;
+  await Deno.writeTextFile(staged, source);
+  await Deno.rename(staged, output);
 }
 
 export async function runAgent(options: {
@@ -74,17 +67,10 @@ export async function runAgent(options: {
     ...context,
     guild: context?.guild ?? "",
     directory: agent.directory,
-    "openrouter.identity": `${context?.application}:${context?.policy}`,
     "discord.capability": agent.discord && config && options.entry !== "models"
       ? {
         module: join(service!.directory, ".agc", "libraries", "discord.janet"),
-        config: { ...config, command: [...config.command, "discord"] },
-      }
-      : undefined,
-    "openrouter.transport": agent.models.length && config
-      ? {
-        module: join(service!.directory, ".agc", "libraries", "model.janet"),
-        config: { ...config, command: [...config.command, "model"] },
+        config,
       }
       : undefined,
   };

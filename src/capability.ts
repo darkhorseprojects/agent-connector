@@ -4,11 +4,10 @@ import { z } from "zod";
 import { parseConfig } from "./config.ts";
 import { diagnostic } from "./agent.ts";
 import { loadCredential } from "./discord/credentials.ts";
-import { loadOpenRouterKey } from "./model/auth.ts";
 import { selectPolicy } from "./route.ts";
 import { Store } from "./store.ts";
 
-export async function capability(directory: string, kind: string): Promise<void> {
+export async function capability(directory: string): Promise<void> {
   const config = parseConfig(await Deno.readTextFile(join(directory, "ac.yaml")), directory);
   const store = new Store(config);
   const encoder = new TextEncoder();
@@ -51,44 +50,22 @@ export async function capability(directory: string, kind: string): Promise<void>
         controller.abort();
       }
     }, 250);
-    let value: unknown;
-    if (kind === "discord" && policy.discord) {
-      const [{ REST }, { API }, { discord }] = await Promise.all([
-        import("@discordjs/rest"),
-        import("@discordjs/core/http-only"),
-        import("./discord/capability.ts"),
-      ]);
-      const api = new API(new REST({ version: "10" }).setToken(credential.token));
-      if (!authority.request && request.presentation.length) {
-        throw new Error("presentation requires an admitted request");
-      }
-      await store.present(authority.request!, request.presentation, context.channel, api, signal);
-      value = await discord(
-        api,
-        authority,
-        request.input,
-        store,
-        signal,
-      );
-    } else if (kind === "model" && policy.models.length) {
-      const { model } = await import("./model/capability.ts");
-      value = await model(
-        await loadOpenRouterKey(),
-        policy.models,
-        maximumBytes,
-        request.scope,
-        request.input,
-        store,
-        signal,
-      );
-    } else throw new Error("capability is not permitted");
+    if (!policy.discord || !authority.request) throw new Error("Discord capability is not permitted");
+    const [{ REST }, { API }, { discord }] = await Promise.all([
+      import("@discordjs/rest"),
+      import("@discordjs/core/http-only"),
+      import("./discord/capability.ts"),
+    ]);
+    const api = new API(new REST({ version: "10" }).setToken(credential.token));
+    await store.present(authority.request, request.presentation, context.channel, api, signal);
+    const value = await discord(api, authority, request.input, store, signal);
     store.authority(request.scope);
     response = encoder.encode(JSON.stringify({ value }) + "\n");
     if (response.length > maximumBytes) throw new Error("capability output exceeds byte limit");
   } catch (error) {
     const failure = diagnostic(error);
     response = encoder.encode(
-      JSON.stringify({ error: { ...failure, context: { capability: kind, cause: failure.context } } }) + "\n",
+      JSON.stringify({ error: { ...failure, context: { capability: "discord", cause: failure.context } } }) + "\n",
     );
     if (response.length > maximumBytes) throw error;
     Deno.exitCode = 1;

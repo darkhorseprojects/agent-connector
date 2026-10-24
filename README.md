@@ -1,8 +1,8 @@
 # Agent Connector
 
 Connector 0.2.0 routes authenticated Discord inquiries to PA programs. It owns routing, credentials, admission, delivery
-and external capability libraries. Zinc owns worlds, execution profiles and history. There are no local capability
-servers, sockets or embedded Janet interpreter.
+and the Discord capability library. Zinc owns worlds, execution profiles, resource grants and history. There are no
+local capability servers, sockets or embedded Janet interpreter.
 
 ## Build and install
 
@@ -18,7 +18,7 @@ platform-specific runtime artifact as `DEPLOYMENT/runtime`: `zinc.md` and `model
 with dependencies in `runtime/lib`. Keep configuration, world files and databases outside it. Do not deploy a Jpm build
 tree. See [examples/zinc.yaml](examples/zinc.yaml).
 
-Connector embeds its ordinary Janet proxies and materializes them under `DEPLOYMENT/.agc/libraries`. CI builds and
+Connector embeds its ordinary Janet Discord library and materializes it under `DEPLOYMENT/.agc/libraries`. CI builds and
 packages Linux, macOS and Windows on x86-64 and ARM64. Package versions are 0.2.0; wire and database numbers are
 independent.
 
@@ -26,8 +26,6 @@ independent.
 agc connect DIRECTORY
 agc check DIRECTORY
 agc run DIRECTORY
-agc login openrouter
-agc auth status
 agc incident ID DIRECTORY
 agc incident ID DIRECTORY --json
 ```
@@ -67,13 +65,17 @@ permits direct execution; `user.config` replaces whole top-level fields, includi
 disable inference and delegate text through the explicit agent profile. Programs select source directory, entry
 module/function, dependency roots and optional trusted Janet launcher arguments.
 
-`discord: true` supplies `${discord.capability}`; putting it in the application's capability map grants its functions.
-`models` supplies a private OpenRouter transport restricted to selected model IDs/endpoints. Tokens remain
-keyring-owned. Catalogs are scoped snapshots. The one-shot proxy path is:
+`discord: true` supplies `${discord.capability}`; put it in the application's capability map and select the desired
+Discord functions in Zinc's `repl.functions`. The one-shot path is:
 
 ```text
-Janet library → agc capability DIRECTORY discord/model → provider HTTPS
+Janet Discord library → agc capability DIRECTORY → Discord HTTPS
 ```
+
+Zinc owns named filesystem/HTTP/process grants, provider model allowlists and credential references. Configure those
+inside each profile's `config`; Connector passes them through without interpreting them. Provider credentials use Zinc's
+`token-env` setting, such as `OPENROUTER_API_KEY`, supplied by the deployment environment. The old Connector `models`,
+OpenRouter template variables and login/auth commands are removed. Model autocomplete calls Zinc directly.
 
 The service checks current routing/deployment, application identity, absolute expiry, cancellation, byte limits and
 message ownership. Scopes travel over stdin, not command lines. Libraries and deployment files require an immutable
