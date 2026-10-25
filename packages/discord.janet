@@ -10,7 +10,7 @@
     (with-dyns [:pa/limits (merge (dyn :pa/limits)
                                   {"frameBytes" (min ((dyn :pa/limits) "frameBytes") (config :maximumBytes))})]
       (ev/with-deadline (/ (config :timeoutMs) 1000)
-        (wire/send (child :in) {:scope (config :scope) :input value :presentation (dyn :pa/presentation [])})
+        (wire/send (child :in) {:scope (config :scope) :input value :presentation (dyn :capability/presentation [])})
         (ev/close (child :in))
         (def frame (wire/receive reader))
         (assert frame "Discord capability closed without an outcome")

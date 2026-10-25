@@ -1,12 +1,13 @@
-import { AgentError, type Diagnostic, type Event, spawn } from "@darkhorseprojects/portable-agents";
+import { AgentError, decodeOutput, encodeRequest } from "@darkhorseprojects/portable-agents";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
-import { type Deployment, expandTemplate, invocationConfig, type InvocationContext, type Overrides } from "./config.ts";
+import { type Deployment, invocationConfig, type InvocationContext, type Overrides } from "./config.ts";
 import type { Store } from "./store.ts";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
-type Observation = Extract<Event, { type: "diagnostic" }> | { type: "emit" | "result"; value: unknown };
+export type Diagnostic = Pick<AgentError, "code" | "message" | "detail" | "context">;
+type Observation = { type: "stderr"; text: string } | { type: "output" | "result"; value: unknown };
 
 export function diagnostic(error: unknown): Diagnostic {
   return {
@@ -75,36 +76,85 @@ export async function runAgent(options: {
       : undefined,
   };
   const discovery = options.entry === "describe";
-  for await (
-    const event of spawn(
-      {
-        program: {
-          ...agent.program,
-          entry: options.entry ?? agent.program.entry,
-          command: discovery
-            ? agent.program.command
-            : expandTemplate(agent.program.command, variables) as string[] | undefined,
-        },
-        limits: agent.limits,
-        cwd: agent.directory,
-        environment: agent.environment,
-        signal: options.signal,
-      },
-      encoder.encode(options.input),
-      encoder.encode(JSON.stringify(
+  options.signal?.throwIfAborted();
+  const request = encodeRequest(
+    { ...agent.program, entry: options.entry ?? agent.program.entry },
+    encoder.encode(options.input),
+    encoder.encode(
+      JSON.stringify(
         discovery
           ? Object.fromEntries(
             Object.entries(agent.config).filter(([, value]) => !JSON.stringify(value).includes("${")),
           )
           : invocationConfig(agent, variables, options.override, options.view),
-      )),
-    )
-  ) {
-    if (event.type === "emit" || event.type === "result") {
-      const value = JSON.parse(decoder.decode(event.output));
-      await options.observe?.({ type: event.type, value });
-      if (event.type === "result") return value;
-    } else if (options.observe) await options.observe(event);
-    else if (event.level !== "debug" || Deno.args.includes("--debug")) console.error(formatDiagnostic(event));
+      ),
+    ),
+    agent.limits.frameBytes,
+  );
+  const child = new Deno.Command("agent", {
+    args: ["run", String(agent.limits.frameBytes), String(agent.limits.admissionSeconds)],
+    cwd: agent.directory,
+    env: agent.environment,
+    stdin: "piped",
+    stdout: "piped",
+    stderr: "piped",
+  }).spawn();
+  const failure = new AbortController();
+  const signal = AbortSignal.any([failure.signal, ...(options.signal ? [options.signal] : [])]);
+  const writing = ReadableStream.from([request]).pipeTo(child.stdin, { signal }).catch((error) => failure.abort(error));
+  const logs = (async () => {
+    let bytes = 0;
+    for await (const text of child.stderr.pipeThrough(new TextDecoderStream(), { signal })) {
+      bytes += encoder.encode(text).length;
+      if (bytes > agent.limits.frameBytes) throw new AgentError("StderrTooLarge", "stderr exceeds frameBytes");
+      if (options.observe) await options.observe({ type: "stderr", text });
+      else console.error(stripVTControlCharacters(text));
+    }
+  })().catch((error) => {
+    if (!signal.aborted) failure.abort(error);
+  });
+  const admission = setTimeout(
+    () => failure.abort(new AgentError("AdmissionTimeout", "Execution may have accepted the request")),
+    agent.limits.admissionSeconds * 1000,
+  );
+  const output = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  let pending = "";
+  let result: Uint8Array | undefined;
+  try {
+    for await (const event of decodeOutput(child.stdout, agent.limits.frameBytes, signal)) {
+      if (event.type === "ready") clearTimeout(admission);
+      else if (event.type === "result") result = event.output;
+      else {
+        pending += output.decode(event.output, { stream: true });
+        let newline: number;
+        while ((newline = pending.indexOf("\n")) !== -1) {
+          const line = pending.slice(0, newline);
+          pending = pending.slice(newline + 1);
+          if (encoder.encode(line).length + 1 > agent.limits.frameBytes) {
+            throw new AgentError("InvalidPresentation", "Application record exceeds frameBytes");
+          }
+          await options.observe?.({ type: "output", value: JSON.parse(line) });
+        }
+        if (encoder.encode(pending).length > agent.limits.frameBytes) {
+          throw new AgentError("InvalidPresentation", "Application record exceeds frameBytes");
+        }
+      }
+    }
+    const status = await child.status;
+    await writing;
+    signal.throwIfAborted();
+    if (!status.success) throw new AgentError("ProcessFailure", `agent exited ${status.code}`);
+    if (pending + output.decode()) throw new AgentError("InvalidPresentation", "Partial application record");
+    if (result === undefined) throw new AgentError("InvalidProtocol", "Missing result");
+    const value = JSON.parse(decoder.decode(result));
+    await options.observe?.({ type: "result", value });
+    return value;
+  } catch (error) {
+    throw signal.aborted ? signal.reason : error;
+  } finally {
+    clearTimeout(admission);
+    failure.abort();
+    child.unref();
+    await Promise.all([writing, logs]);
   }
 }

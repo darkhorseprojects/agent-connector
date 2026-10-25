@@ -12,7 +12,6 @@ const ProgramSource = z.strictObject({
   entryModule: Text,
   entry: Text,
   dependencies: z.record(Text.regex(/^[^/]+$/), Text).default({}),
-  command: z.array(Text).min(1).optional(),
 });
 const AgentSource = z.strictObject({
   directory: Text.optional(),
@@ -60,7 +59,7 @@ const Parameter = z.strictObject({
     .refine((items) => new Set(items).size === items.length).optional(),
 });
 const Description = z.strictObject({
-  contract: z.literal("inquiry-v3"),
+  contract: z.literal("inquiry-v1"),
   profile: z.strictObject({ field: ProfileField, inference: ProfileField.optional() }).optional(),
   parameters: z.array(Parameter),
 });

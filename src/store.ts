@@ -1,5 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
-import { AgentError, type Diagnostic } from "@darkhorseprojects/portable-agents";
+import { AgentError } from "@darkhorseprojects/portable-agents";
+import type { Diagnostic } from "./agent.ts";
 import type { API } from "@discordjs/core/http-only";
 import { join } from "node:path";
 import { setTimeout } from "node:timers/promises";

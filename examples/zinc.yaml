@@ -10,12 +10,12 @@ limits:
 agents:
   zinc:
     directory: /srv/agents
+    environment:
+      JANET_PATH: /srv/agents/runtime/lib
     program:
       sourceDir: runtime
       entryModule: zinc.md
       entry: self
-      dependencies:
-        library: runtime/lib
     limits: { frameBytes: 16777216, admissionSeconds: 10 }
     discord: true
     inspect: true

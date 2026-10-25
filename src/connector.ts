@@ -575,11 +575,10 @@ async function execute(
       input: admission.input,
       service,
       observe: async (event) => {
-        if (event.type === "diagnostic") {
-          store.event(admission.id, "diagnostic", { code: event.code, level: event.level }, event);
-          if (event.level !== "debug" || Deno.args.includes("--debug")) {
-            console.error(formatDiagnostic(event, admission.id));
-          }
+        if (event.type === "stderr") {
+          const value = { code: "AgentStderr", message: event.text };
+          store.event(admission.id, "diagnostic", { code: value.code, level: "info" }, value);
+          console.error(formatDiagnostic(value, admission.id));
         } else {
           stage = "message.present";
           await store.present(admission.id, [event.value], context.channel, api, signal, event.type === "result");

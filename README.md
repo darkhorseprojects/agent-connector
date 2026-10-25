@@ -2,7 +2,8 @@
 
 Connector 0.2.0 routes authenticated Discord inquiries to PA programs. It owns routing, credentials, admission, delivery
 and the Discord capability library. Zinc owns worlds, execution profiles, resource grants and history. There are no
-local capability servers, sockets or embedded Janet interpreter.
+local capability servers, sockets or embedded Janet interpreter. Connector expects the `inquiry-v1` application
+interface; ordinary PA programs invoked through the CLI or SDK do not need to implement it.
 
 ## Build and install
 
@@ -13,7 +14,7 @@ deno task check
 deno task compile
 ```
 
-Install `dist/agc` (`agc.exe` on Windows) and the matching PA protocol-3 `agent` separately. For Zinc, extract its
+Install `dist/agc` (`agc.exe` on Windows) and the matching PA schema-1 `agent` separately. For Zinc, extract its
 platform-specific runtime artifact as `DEPLOYMENT/runtime`: `zinc.md` and `models.ini` are at that directory's root,
 with dependencies in `runtime/lib`. Keep configuration, world files and databases outside it. Do not deploy a Jpm build
 tree. See [examples/zinc.yaml](examples/zinc.yaml).
@@ -31,7 +32,7 @@ agc incident ID DIRECTORY --json
 ```
 
 `connect` creates configuration if absent, registers commands and stores the bot credential in the platform keyring.
-`check` discovers the `inquiry-v3` contract. `run` observes Discord. `--debug` exposes full diagnostics on stderr;
+`check` discovers the `inquiry-v1` contract. `run` observes Discord. `--debug` exposes full diagnostics on stderr;
 normal errors include a code, stage, actionable reason and incident ID. `incident --debug` and `incident --json` include
 ordered control/delivery events; normal incident output shows failures and diagnostics. Details can contain private
 content. Credentials, capability scopes and authorization headers are not presentation metadata.
@@ -63,7 +64,8 @@ See [examples/zinc.yaml](examples/zinc.yaml). Version 1 defines deployments in `
 `policies.members/channels/guilds`. Only whitelisted application options are published. `user.members` separately
 permits direct execution; `user.config` replaces whole top-level fields, including capability maps. Human profiles
 disable inference and delegate text through the explicit agent profile. Programs select source directory, entry
-module/function, dependency roots and optional trusted Janet launcher arguments.
+module/function and dependency roots. Set `environment.JANET_PATH` before loading Markdown so the lazy Remarkable parser
+is available. Alternate interpreter launchers are not supported.
 
 `discord: true` supplies `${discord.capability}`; put it in the application's capability map and select the desired
 Discord functions in Zinc's `repl.functions`. The one-shot path is:
@@ -96,6 +98,12 @@ cancellation acknowledgment, not merely a closed observer. Passive recent channe
 executable turns. Known deliveries are not copied back into history. Reattachment retains the same request key,
 deployment and original application cutoffs.
 
+Connector owns its ordinary Deno subprocess and stream observation. PA's SDK only encodes requests and decodes bounded
+wire frames. Applications write NDJSON presentation to stdout and return final bytes; Connector reassembles records
+across output chunks and requires successful process exit before delivering the final result. Stderr streams into
+Connector-owned incident logging without retaining an entire log. Background descendants' inherited stderr does not
+delay root completion.
+
 Nonpersistent inputs/bodies/details remain in RAM. The ledger retains only control metadata, delivery ordering and
 receipts. Lost temporary input/outcomes cannot be replayed. Closing observation does not kill accepted application work;
 deadlines and grants are anchored to admission and never extended by retries.
@@ -103,4 +111,10 @@ deadlines and grants are anchored to admission and never extended by retries.
 `.agc/requests.db` has schema version 1. Incompatible layouts are rejected, not migrated; preserve old deployments and
 provision fresh state explicitly. Unix permission modes are not Windows ACL isolation. Linux keyring use requires a
 Secret Service session. Supervisors must supply PATH/module/libcurl locations and must not kill accepted executors
-through their job/cgroup if independent lifetime is required. Ctrl+C stops Connector immediately; it is not `/abort`.
+through their job/cgroup if independent lifetime is required. The systemd and launchd examples leave worker processes
+alive when Connector stops. Windows job/Task Scheduler termination may kill descendants; terminating Connector itself is
+the supported lifetime boundary. Ctrl+C stops Connector immediately; it is not `/abort`.
+
+Wire, presentation, configuration and database schemas are 1; package versions are 0.2.0. Changing deployment
+environment changes its fingerprint: resolve open admissions deliberately, without rebinding or replaying them under a
+different deployment.
