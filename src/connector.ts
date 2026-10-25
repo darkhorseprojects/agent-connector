@@ -339,7 +339,7 @@ export async function runConnector({ token, config }: { token: string; config: C
     const input = JSON.stringify({
       ...inputOptions,
       ...(view === "user" ? { code } : {
-        text: request.input || "Describe the attached image.",
+        text: request.input || "Describe each attached image.",
         images: await loadImages(attachments, AbortSignal.timeout(config.limits.lifetime_ms)),
       }),
       request: id,

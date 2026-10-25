@@ -25,14 +25,14 @@
                   (frame "value"))))))
 
 (each [name operation fields help]
-  [["context" "context" [] "(discord/context) — Current principal and channel."]
-   ["list-messages" "listMessages" [:limit :before] "(discord/list-messages limit before) — Recent channel messages; before may be nil."]
-   ["get-message" "getMessage" [:message] "(discord/get-message id) — Read a message in the current channel."]
-   ["create-message" "createMessage" [:content] "(discord/create-message text) — Send text to the current channel."]
+  [["context" "context" [] "(discord/context) — Return the current Discord context."]
+   ["list-messages" "listMessages" [:limit :before] "(discord/list-messages limit before) — List message excerpts (up to 300 UTF-16 code units each). limit is 1–50 (nil selects 20); before is a message ID or nil."]
+   ["get-message" "getMessage" [:message] "(discord/get-message id) — Return a message from the current channel."]
+   ["create-message" "createMessage" [:content] "(discord/create-message text) — Send text (1–2000 Unicode code points) to the current channel; return {:id string}."]
    ["edit-message" "editMessage" [:message :content] "(discord/edit-message id text) — Edit a message created by this request."]
    ["delete-message" "deleteMessage" [:message] "(discord/delete-message id) — Delete a message created by this request."]
-   ["add-reaction" "addReaction" [:message :emoji] "(discord/add-reaction id emoji) — React to the inquiry or an owned message."]
-   ["remove-reaction" "removeReaction" [:message :emoji] "(discord/remove-reaction id emoji) — Remove this bot's reaction."]]
+   ["add-reaction" "addReaction" [:message :emoji] "(discord/add-reaction id emoji) — Add a reaction to the inquiry message or a message created by this request."]
+   ["remove-reaction" "removeReaction" [:message :emoji] "(discord/remove-reaction id emoji) — Remove this bot's reaction from the inquiry message or a message created by this request."]]
   (put (curenv) (symbol name)
        @{:doc help :value (fn [& args]
                            (assert (= (length fields) (length args)) "invalid Discord capability arity")
