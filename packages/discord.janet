@@ -1,4 +1,4 @@
-(import portable-agents/src/protocol :as wire)
+(import portable-agents/protocol :as wire)
 
 (defn- invoke [value]
   (def config (dyn :capability/config))
@@ -24,7 +24,7 @@
                     (cond (= value :null) nil (dictionary? value) (tabseq [[key item] :in (pairs value)] (keyword key) item) value))
                   (frame "value"))))))
 
-(each [name operation fields doc]
+(each [name operation fields help]
   [["context" "context" [] "(discord/context) — Current principal and channel."]
    ["list-messages" "listMessages" [:limit :before] "(discord/list-messages limit before) — Recent channel messages; before may be nil."]
    ["get-message" "getMessage" [:message] "(discord/get-message id) — Read a message in the current channel."]
@@ -34,6 +34,6 @@
    ["add-reaction" "addReaction" [:message :emoji] "(discord/add-reaction id emoji) — React to the inquiry or an owned message."]
    ["remove-reaction" "removeReaction" [:message :emoji] "(discord/remove-reaction id emoji) — Remove this bot's reaction."]]
   (put (curenv) (symbol name)
-       @{:doc doc :value (fn [& args]
+       @{:doc help :value (fn [& args]
                            (assert (= (length fields) (length args)) "invalid Discord capability arity")
                            (invoke (table :type operation ;(interleave fields args))))}))

@@ -10,7 +10,7 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 env:
-  PA_REVISION: 9e6eaf58391447bf2d102b69f22817f3397dacf2
+  PA_REVISION: 63a6d52583abea43d5473ff8a84c5e07ad9d4119
 jobs:
   build:
     strategy:
