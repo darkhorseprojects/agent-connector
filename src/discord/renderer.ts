@@ -4,6 +4,7 @@ import { deriveThreadTitle, splitDiscordMessages } from "./format.ts";
 const Id = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
 const Frame = z.object({
   type: z.enum(["start", "display", "result"]),
+  final: z.literal(true).optional(),
   kind: z.string(),
   run: Id,
   branch: Id,
@@ -20,14 +21,11 @@ const Frame = z.object({
   body: z.string().nullish(),
   language: z.string().regex(/^[a-z0-9_+-]+$/).nullish(),
 });
-const Result = Frame.extend({
-  type: z.literal("result"),
-  final: z.literal(true),
-});
-
 export function render(value: unknown, terminal = false) {
-  const frame = terminal ? Result.parse(value) : Frame.parse(value);
-  if (!terminal && frame.type === "result") throw new Error("result requires terminal delivery");
+  const frame = Frame.parse(value);
+  if (terminal ? frame.type !== "result" || !frame.final : frame.type === "result") {
+    throw new Error("result requires final terminal delivery");
+  }
   if (frame.type !== "display" || !frame.body?.trim()) return { frame, messages: [] };
   const label = frame.persist ? `#${frame.event}` : `local ${frame.sequence}`;
   const ref = frame.world.ref?.replace(/^refs\/heads\//, "");
@@ -36,16 +34,16 @@ export function render(value: unknown, terminal = false) {
     ref && `${ref}${frame.world.revision ? `@${frame.world.revision.slice(0, 7)}` : ""}`,
   ]
     .filter(Boolean).map((part) => deriveThreadTitle(part!, 48).replace(/[\\`*_~|[\]<>]/g, "\\$&")).join(" · ");
-  const action = frame.kind === "code-admission"
-    ? `tool ${label}`
-    : frame.kind === "tool-result" || frame.related !== null
-    ? `result ${label}`
-    : frame.kind === "summary"
-    ? frame.body
-    : `${frame.kind === "model-outcome" ? "model" : frame.kind} ${label}`;
+  const kind = new Map([
+    ["code-admission", "code"],
+    ["tool-result", "tool result"],
+    ["tool-ambiguity", "tool"],
+    ["completed", "result"],
+    ["model-outcome", "model"],
+  ]).get(frame.kind) ?? frame.kind;
   const footer = "-# " + [
-    `self ${frame.branch}${frame.caller ? ` ← ${frame.caller}` : ""}`,
-    action,
+    `call ${frame.branch}${frame.caller ? ` ← ${frame.caller}` : ""}`,
+    frame.kind === "summary" ? frame.body : `${kind} ${label}`,
     frame.related && `→ ${frame.persist ? "#" : "local "}${frame.related}`,
     !["complete", "tools"].includes(frame.status) && frame.status,
     frame.prompt && `${frame.persist ? "prompt #" : "local prompt "}${frame.prompt}`,
