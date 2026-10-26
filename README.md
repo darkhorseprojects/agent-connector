@@ -13,7 +13,7 @@ CA certificates; on macOS run `brew install curl`.
 
 1. Create `DIRECTORY/private`, `DIRECTORY/world`, and an empty `DIRECTORY/world/world.janet`.
 2. Copy [examples/zinc.yaml](examples/zinc.yaml), included in the archive, to `DIRECTORY/ac.yaml`.
-3. Replace both member IDs and `YOUR_MODEL`; export `OPENROUTER_API_KEY` in the environment that will run Connector.
+3. Set member IDs and model IDs (`YOUR_MODEL`, `YOUR_RERANK_MODEL`); export `OPENROUTER_API_KEY` for Connector.
 4. Enable the bot's Message Content intent in the Discord developer portal.
 5. Run `agc connect DIRECTORY`, invite the bot, then `agc check DIRECTORY` and `agc run DIRECTORY`.
 
@@ -29,7 +29,7 @@ incident IDs; `--debug` and `agc incident ID DIRECTORY --json` include private d
 
 ## Configuration
 
-**ac.yaml version is 2.** Programs use `source`, `module`, `entry`, optional `dependencies`, `directory` and
+**ac.yaml version is 1.** Programs use `source`, `module`, `entry`, optional `dependencies`, `directory` and
 `environment`. Environment values can use `${directory}`, resolved once to the absolute deployment directory.
 `transport` holds `frame-bytes` and `admission-seconds`. Set `environment.JANET_PATH` before loading Markdown.
 
@@ -38,13 +38,13 @@ Discord settings are grouped under `discord`: `capability`, `inspect`, `images`,
 delegate text through the agent profile. Only explicitly permitted members can submit Janet directly. Application
 `config` remains opaque to Connector.
 
-`discord.options` selects advertised options using slash paths such as `config/chat`, `config/*`, `input/persist`, or
-`*`. Expansion is deterministic, overlap is deduplicated, unknown selectors fail, and Discord's 25-option limit is
-checked after expansion and across all deployments. Wildcards never expose application settings absent from `describe`.
+Zinc's `config.chat` and `config.rerank` select `provider:id`; provider `models` lists restrict allowed IDs.
+`discord.options` exposes them with `config/chat` and `config/rerank`, or selects fields with `config/*` or `*`.
+Selectors expand only fields advertised by `describe`; duplicates are removed, unknown selectors fail, and Discord's
+25-option limit applies across deployments. Reranking is unused when `search: false`.
 
-Assignments live under `routes.members/channels/guilds`. `limits.observation_ms` bounds observation, not accepted
-execution; grant expiry is independently anchored to admission. Configuration version 1 is rejected, not translated.
-Changed deployment fingerprints do not rebind existing admissions.
+Assignments live under `routes.members/channels/guilds`. `limits.observation_ms` bounds observation, not execution.
+Grant expiry is anchored to admission; changed deployment fingerprints do not rebind existing admissions.
 
 `discord.capability: true` supplies `${discord.capability}`. For Zinc:
 

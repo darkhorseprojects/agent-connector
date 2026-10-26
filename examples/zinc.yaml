@@ -1,4 +1,4 @@
-version: 2
+version: 1
 limits:
   stop_ms: 5000
   grant_lifetime_ms: 86400000
@@ -13,7 +13,7 @@ agents:
     discord:
       capability: true
       inspect: true
-      options: [config/chat, config/thinking, config/rounds, input/parent, input/persist]
+      options: [config/chat, config/rerank, config/thinking, config/rounds, input/parent, input/persist]
       execute:
         members: ["000000000000000000"]
         config:
@@ -36,8 +36,9 @@ agents:
         openrouter:
           url: https://openrouter.ai/api
           token-env: OPENROUTER_API_KEY
-          models: [YOUR_MODEL]
+          models: [YOUR_MODEL, YOUR_RERANK_MODEL]
       chat: openrouter:YOUR_MODEL
+      rerank: openrouter:YOUR_RERANK_MODEL
 routes:
   members: { "000000000000000000": zinc }
   channels: {}

@@ -32,7 +32,7 @@ const AgentSource = z.strictObject({
   config: ObjectSource,
 });
 const Root = z.strictObject({
-  version: z.literal(2),
+  version: z.literal(1),
   concurrency: Positive.default(4),
   limits: z.strictObject({
     pending_requests: Positive.default(32),
@@ -123,7 +123,7 @@ export function parseConfig(source: string, directory: string, allowEmpty = fals
 
 export function emptyConfig(): string {
   return stringifyYaml({
-    version: 2,
+    version: 1,
     limits: { grant_lifetime_ms: 86400000, stop_ms: 5000 },
     agents: {},
     routes: {},
