@@ -16,7 +16,7 @@ const Frame = z.object({
   persist: z.boolean(),
   sequence: Id,
   event: Id.nullable(),
-  world: z.object({ name: z.string(), ref: z.string().nullish(), revision: z.string().nullish() }),
+  world: z.object({ path: z.string(), blob: z.string(), ref: z.string().nullish(), revision: z.string().nullish() }),
   root: z.boolean(),
   body: z.string().nullish(),
   language: z.string().regex(/^[a-z0-9_+-]+$/).nullish(),
@@ -28,10 +28,9 @@ export function render(value: unknown, terminal = false) {
   }
   if (frame.type !== "display" || !frame.body?.trim()) return { frame, messages: [] };
   const label = frame.persist ? `#${frame.event}` : `local ${frame.sequence}`;
-  const ref = frame.world.ref?.replace(/^refs\/heads\//, "");
   const origin = [
-    frame.world.name,
-    ref && `${ref}${frame.world.revision ? `@${frame.world.revision.slice(0, 7)}` : ""}`,
+    `${frame.world.path}@${frame.world.blob.slice(0, 7)}`,
+    frame.world.ref?.replace(/^refs\/heads\//, ""),
   ]
     .filter(Boolean).map((part) => deriveThreadTitle(part!, 48).replace(/[\\`*_~|[\]<>]/g, "\\$&")).join(" · ");
   const kind = new Map([

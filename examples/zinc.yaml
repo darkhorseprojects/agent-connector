@@ -22,10 +22,8 @@ agents:
             bindings: [core/*, ev/*, string/*, self, save]
             values: ["*"]
     config:
-      source: "discord:${application}:${policy}:member:${member}:channel:${channel}"
       store: "${directory}/private/history.db"
-      world: "discord:${application}:${member}:local"
-      file: "${directory}/world/world.janet"
+      world: "${directory}/world/world.janet"
       repl:
         bindings: [core/*, ev/*, string/*, math/*, memory/*, self, discord/*]
         values: ["*"]

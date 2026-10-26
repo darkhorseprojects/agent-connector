@@ -11,14 +11,14 @@ rename Zinc's directory to `DIRECTORY/runtime`. On Windows keep PA's `janet.dll`
 `agent.exe`, retain their licenses, and install the matching Microsoft Visual C++ runtime. On Linux install libcurl and
 CA certificates; on macOS run `brew install curl`.
 
-1. Create `DIRECTORY/private`, `DIRECTORY/world`, and an empty `DIRECTORY/world/world.janet`.
+1. Create `DIRECTORY/private` and a Git repository at `DIRECTORY/world`; commit an empty `world.janet` there.
 2. Copy [examples/zinc.yaml](examples/zinc.yaml), included in the archive, to `DIRECTORY/ac.yaml`.
 3. Set member IDs and model IDs (`YOUR_MODEL`, `YOUR_RERANK_MODEL`); export `OPENROUTER_API_KEY` for Connector.
 4. Enable the bot's Message Content intent in the Discord developer portal.
 5. Run `agc connect DIRECTORY`, invite the bot, then `agc check DIRECTORY` and `agc run DIRECTORY`.
 
 The example explicitly disables semantic search, so it needs no Cygnet index or reranker. Keep configuration, worlds and
-state outside the runtime. Configure a Git author identity before using `save`.
+state outside the runtime. Configure a Git author identity before creating the world.
 
 Building from source requires Deno 2.9.7 and matching sibling PA sources: `deno task check`, then `deno task compile`.
 Install `dist/agc`; Discord capability subprocesses require the compiled executable, not a source launcher.
@@ -36,7 +36,8 @@ incident IDs; `--debug` and `agc incident ID DIRECTORY --json` include private d
 Discord settings are grouped under `discord`: `capability`, `inspect`, `images`, `options` and optional
 `execute: {members, config}`. Execute profiles replace whole top-level application fields, disable inference and
 delegate text through the agent profile. Only explicitly permitted members can submit Janet directly. Application
-`config` remains opaque to Connector.
+`config` remains opaque to Connector. Zinc binds each history DB to one Git-tracked `world` file; routes sharing that
+world and DB share memory. Separate world/DB pairs provide separate histories.
 
 Zinc's `config.chat` and `config.rerank` select `provider:id`; provider `models` lists restrict allowed IDs.
 `discord.options` exposes them with `config/chat` and `config/rerank`, or selects fields with `config/*` or `*`.
@@ -72,12 +73,12 @@ grants.
 - `/save message call` saves the selected call's source with optional branch/merge/push settings; Zinc's grants remain
   authoritative.
 - `/views point` downloads recorded memory windows; `/render point` downloads the exact provider request. Both require
-  `discord.inspect`, stay ephemeral, and never grant another source namespace.
+  `discord.inspect` and stay ephemeral.
 
-Presentation splits bounded messages with provenance footers and independently closed code fences. Janet uses Discord's
-`clojure` alias. Temporary coordinates are local; compaction shows source membership, not summarizer output. Reranking
-stays hidden. Final delivery requires a terminal result, EOF and successful worker exit; stderr is drained without
-buffering an entire log.
+Presentation shows the world path and source blob in provenance footers and splits bounded messages with closed code
+fences. Janet uses Discord's `clojure` alias. Temporary coordinates are local; compaction shows source membership, not
+summarizer output. Reranking stays hidden. Final delivery requires a terminal result, EOF and successful worker exit;
+stderr is drained without buffering an entire log.
 
 ## Recovery and platform requirements
 
