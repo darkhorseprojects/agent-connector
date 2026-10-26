@@ -600,7 +600,9 @@ async function execute(
       failure,
     );
     console.error(
-      `${formatDiagnostic(failure, admission.id, stage)}\nInspect with: agc incident ${admission.id}`,
+      `${formatDiagnostic(failure, admission.id, stage)}\nInspect with: agc incident ${admission.id} ${
+        JSON.stringify(config.directory)
+      } --debug`,
     );
     if (!abort && (branch === undefined || timeout)) {
       await api.channels.createMessage(context.channel, {

@@ -17,8 +17,14 @@ CA certificates; on macOS run `brew install curl`.
 4. Enable the bot's Message Content intent in the Discord developer portal.
 5. Run `agc connect DIRECTORY`, invite the bot, then `agc check DIRECTORY` and `agc run DIRECTORY`.
 
-The example explicitly disables semantic search, so it needs no Cygnet index or reranker. Keep configuration, worlds and
-state outside the runtime. Configure a Git author identity before creating the world.
+The example enables local memory retrieval. Before running, build its Cygnet index from the verified upstream database:
+
+```sh
+python3 DIRECTORY/runtime/tools/cygnet_index.py UPSTREAM_CYGNET_DB DIRECTORY/private/cygnet-v1.db
+```
+
+The packaged stopword path is already configured. Set `memory-retrieval: false` to use chronology without retrieval.
+Keep configuration, worlds and state outside the runtime. Configure a Git author identity before creating the world.
 
 Building from source requires Deno 2.9.7 and matching sibling PA sources: `deno task check`, then `deno task compile`.
 Install `dist/agc`; Discord capability subprocesses require the compiled executable, not a source launcher.
@@ -42,7 +48,7 @@ world and DB share memory. Separate world/DB pairs provide separate histories.
 Zinc's `config.chat` and `config.rerank` select `provider:id`; provider `models` lists restrict allowed IDs.
 `discord.options` exposes them with `config/chat` and `config/rerank`, or selects fields with `config/*` or `*`.
 Selectors expand only fields advertised by `describe`; duplicates are removed, unknown selectors fail, and Discord's
-25-option limit applies across deployments. Reranking is unused when `search: false`.
+25-option limit applies across deployments. Reranking is unused when `memory-retrieval: false`.
 
 Assignments live under `routes.members/channels/guilds`. `limits.observation_ms` bounds observation, not execution.
 Grant expiry is anchored to admission; changed deployment fingerprints do not rebind existing admissions.

@@ -29,7 +29,10 @@ agents:
         values: ["*"]
         modules:
           discord: "${discord.capability}"
-      search: false
+      memory-retrieval: true
+      cygnet: "${directory}/private/cygnet-v1.db"
+      stopwords: "${directory}/runtime/data/stopwords-iso.json"
+      language: en
       providers:
         openrouter:
           url: https://openrouter.ai/api
