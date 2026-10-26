@@ -110,29 +110,13 @@ export async function registerCommand(
       { name: "abort", description: "Interrupt current work without submitting an inquiry" },
       ...(exposed.some((agent) => agent.inspect)
         ? [
-          {
-            name: "views",
-            description: "Inspect the memory windows used by a model request",
-            options: [{
-              type: 4,
-              name: "point",
-              description: "Model-admission event ID",
-              required: true,
-              min_value: 1,
-            }],
-          },
-          {
-            name: "render",
-            description: "Download the exact full model request",
-            options: [{
-              type: 4,
-              name: "point",
-              description: "Model-admission event ID",
-              required: true,
-              min_value: 1,
-            }],
-          },
-        ]
+          ["views", "Inspect the memory windows used by a model request"],
+          ["render", "Download the exact full model request"],
+        ].map(([name, description]) => ({
+          name,
+          description,
+          options: [{ type: 4, name: "point", description: "Model-admission event ID", required: true, min_value: 1 }],
+        }))
         : []),
       ...(exposed.some((agent) => agent.user)
         ? [{

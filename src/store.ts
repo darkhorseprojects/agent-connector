@@ -25,7 +25,7 @@ type Facts = Partial<{
   delivery_ack: { key: string; message: string };
 }>;
 export type Authority = {
-  request?: string;
+  request: string;
   context: CapabilityContext;
   expires: number;
   maximumBytes: number;
@@ -157,16 +157,14 @@ export class Store {
             WHERE s.request=r.id AND json_type(p.facts,'$.cancelled') IS NULL)) ready FROM ranked r;
       CREATE TABLE cursors(source TEXT PRIMARY KEY,message TEXT NOT NULL) STRICT;
       CREATE TABLE capabilities (
-        scope TEXT PRIMARY KEY,request TEXT UNIQUE REFERENCES requests(id),
-        authority TEXT CHECK(json_valid(authority)),maximum_bytes INTEGER NOT NULL,
-        catalog TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(catalog)),CHECK((request IS NULL)=(authority IS NOT NULL))
+        scope TEXT PRIMARY KEY,request TEXT NOT NULL UNIQUE REFERENCES requests(id),maximum_bytes INTEGER NOT NULL
       ) STRICT;
       CREATE VIEW authorities AS SELECT c.scope,c.maximum_bytes,
-        coalesce(c.authority,json_object('request',r.id,'deployment',r.deployment,'expires',r.grant_expires_at,
+        json_object('request',r.id,'deployment',r.deployment,'expires',r.grant_expires_at,
           'context',json_patch(r.context,json_object('channel',coalesce(json_extract(r.facts,'$.thread_ready.channel'),json_extract(r.context,'$.channel')),
             'parent',CASE WHEN json_extract(r.source,'$.createThread') THEN json_extract(r.context,'$.channel') ELSE json_extract(r.source,'$.parent') END,
-            'messageChannel',CASE WHEN NOT json_extract(r.source,'$.command') THEN json_extract(r.context,'$.channel') END)))) authority
-        FROM capabilities c LEFT JOIN requests r ON r.id=c.request
+            'messageChannel',CASE WHEN NOT json_extract(r.source,'$.command') THEN json_extract(r.context,'$.channel') END))) authority
+        FROM capabilities c JOIN requests r ON r.id=c.request
         WHERE coalesce(json_type(r.facts,'$.abort_requested'),json_type(r.facts,'$.cancelled')) IS NULL;
       PRAGMA user_version=1;`);
         }
@@ -175,6 +173,10 @@ export class Store {
       if (!this.#db.prepare("SELECT name FROM sqlite_schema WHERE name='acknowledge_delivery'").get()) {
         throw new Error("incompatible Connector layout; preserve it and provision a fresh deployment");
       }
+      this.#db.exec(`CREATE TEMP TRIGGER discard_queued AFTER INSERT ON main.request_events
+        WHEN new.kind IN ('abort_requested','delivered','cancelled','failure') BEGIN
+        DELETE FROM deliveries WHERE state='queued' AND id IN (SELECT id FROM request_events WHERE request=new.request);
+      END;`);
     } catch (error) {
       this.#db.close();
       throw error;
@@ -211,19 +213,21 @@ export class Store {
 
   grant(request: string) {
     const scope = this.#db.prepare(
-      "INSERT INTO capabilities(scope,request,authority,maximum_bytes) VALUES(?,?,?,?) ON CONFLICT(request) DO UPDATE SET request=excluded.request RETURNING scope",
+      "INSERT INTO capabilities(scope,request,maximum_bytes) VALUES(?,?,?) ON CONFLICT(request) DO UPDATE SET request=excluded.request RETURNING scope",
     ).get(
       crypto.getRandomValues(new Uint8Array(32)).toHex(),
       request,
-      null,
       this.config.limits.rpc_bytes,
     )!.scope as string;
     const authority = this.authority(scope);
     return {
-      directory: this.config.directory,
-      scope,
-      maximumBytes: authority.maximumBytes,
-      timeoutMs: Math.min(authority.expires - Date.now(), this.config.limits.lifetime_ms),
+      module: join(this.config.directory, ".agc", "libraries", "discord.janet"),
+      config: {
+        scope,
+        maximumBytes: authority.maximumBytes,
+        timeoutMs: Math.min(authority.expires - Date.now(), this.config.limits.lifetime_ms),
+        command: [Deno.execPath(), "capability", this.config.directory],
+      },
     };
   }
 
@@ -248,12 +252,7 @@ export class Store {
       kind,
       JSON.stringify(persistent ? { ...data, ...payload } : data ?? {}),
     );
-    if (["abort_requested", "delivered", "cancelled", "failure"].includes(kind)) {
-      this.#db.prepare(
-        "DELETE FROM deliveries WHERE state='queued' AND id IN (SELECT id FROM request_events WHERE request=?)",
-      ).run(request);
-      if (kind !== "abort_requested") this.#temporary.delete(request);
-    }
+    if (["delivered", "cancelled", "failure"].includes(kind)) this.#temporary.delete(request);
   }
 
   last<T>(request: string, kind: string, field?: "key" | "message", value?: string): T | undefined {

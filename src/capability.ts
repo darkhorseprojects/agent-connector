@@ -38,7 +38,7 @@ export async function capability(directory: string): Promise<void> {
     }
     const credential = await loadCredential(directory);
     if (credential.application !== context.application) throw new Error("capability application changed");
-    maximumBytes = authority.maximumBytes = Math.min(authority.maximumBytes, maximumBytes);
+    maximumBytes = authority.maximumBytes;
     const signal = AbortSignal.any([
       controller.signal,
       AbortSignal.timeout(Math.max(1, authority.expires - Date.now())),
@@ -50,7 +50,7 @@ export async function capability(directory: string): Promise<void> {
         controller.abort();
       }
     }, 250);
-    if (!policy.discord || !authority.request) throw new Error("Discord capability is not permitted");
+    if (!policy.discord) throw new Error("Discord capability is not permitted");
     const [{ REST }, { API }, { discord }] = await Promise.all([
       import("@discordjs/rest"),
       import("@discordjs/core/http-only"),

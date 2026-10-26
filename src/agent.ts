@@ -58,22 +58,11 @@ export async function runAgent(options: {
   observe?: (event: Observation) => Promise<void>;
 }): Promise<unknown> {
   const { agent, service, context } = options;
-  const config = service && {
-    scope: service.scope,
-    maximumBytes: service.maximumBytes,
-    timeoutMs: service.timeoutMs,
-    command: [Deno.execPath(), "capability", service.directory],
-  };
   const variables = {
     ...context,
     guild: context?.guild ?? "",
     directory: agent.directory,
-    "discord.capability": agent.discord && config && options.entry !== "models"
-      ? {
-        module: join(service!.directory, ".agc", "libraries", "discord.janet"),
-        config,
-      }
-      : undefined,
+    "discord.capability": agent.discord && options.entry !== "models" ? service : undefined,
   };
   const discovery = options.entry === "describe";
   options.signal?.throwIfAborted();

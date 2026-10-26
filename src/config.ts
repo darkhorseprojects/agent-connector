@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
 import { z } from "zod";
@@ -97,7 +98,10 @@ export function parseConfig(source: string, directory: string, allowEmpty = fals
         },
         user: input.user ? { ...input.user, config: { ...input.config, ...input.user.config } } : undefined,
       };
-      return [name, { ...agent, deployment: JSON.stringify(agent) }];
+      return [name, {
+        ...agent,
+        deployment: JSON.stringify(createHash("sha256").update(JSON.stringify(agent)).digest("hex")),
+      }];
     }),
   );
   if (!allowEmpty && !Object.keys(agents).length) throw new TypeError("at least one agent must be defined");

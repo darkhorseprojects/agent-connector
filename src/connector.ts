@@ -62,15 +62,11 @@ export async function runConnector({ token, config }: { token: string; config: C
       GatewayIntentBits.MessageContent,
   });
   const parents = new Map<string, string | null>();
-  const observations = new Map<
-    string,
-    { kind: "request" | "abort" | "catalog" | "inspect"; controller: AbortController }
-  >();
+  const observations = new Map<string, { abort: boolean; controller: AbortController }>();
   const sessions = new Map<string, Record<string, unknown>>();
 
   const drain = () => {
-    let occupied =
-      [...observations.values()].filter((item) => item.kind !== "abort" && !item.controller.signal.aborted).length;
+    let occupied = [...observations.values()].filter((item) => !item.abort && !item.controller.signal.aborted).length;
     for (const admission of store.open()) {
       const { abort, observationKey: key } = admission;
       const previous = observations.get(admission.id)?.controller;
@@ -88,7 +84,7 @@ export async function runConnector({ token, config }: { token: string; config: C
         occupied++;
         store.event(admission.id, "preparation_started");
       }
-      observations.set(key, { kind: abort ? "abort" : "request", controller });
+      observations.set(key, { abort, controller });
       void execute(admission, config, api, store, sessions, observing, abort).catch(console.error).finally(() => {
         observations.delete(key);
         drain();
@@ -149,8 +145,7 @@ export async function runConnector({ token, config }: { token: string; config: C
       const previous = observations.get(key);
       previous?.controller.abort();
       if (
-        !previous &&
-        [...observations.values()].filter((item) => item.kind !== "abort" && !item.controller.signal.aborted).length >=
+        [...observations.values()].filter((item) => !item.abort && !item.controller.signal.aborted).length >=
           config.concurrency
       ) {
         await api.interactions.createAutocompleteResponse(source.id, source.token, { choices: [] });
@@ -158,7 +153,7 @@ export async function runConnector({ token, config }: { token: string; config: C
       }
       const controller = new AbortController();
       const observing = AbortSignal.any([controller.signal, AbortSignal.timeout(2000)]);
-      observations.set(key, { kind: "catalog", controller });
+      observations.set(key, { abort: false, controller });
       try {
         const focused = fields.find((item) => "focused" in item && item.focused);
         const field = focused && policy.parameters[focused.name];
@@ -203,12 +198,15 @@ export async function runConnector({ token, config }: { token: string; config: C
     }
     if (command && ["views", "render"].includes(action)) {
       if (!policy.inspect) throw new Error("Prompt inspection is not granted here.");
-      if ([...observations.values()].filter((item) => item.kind !== "abort").length >= config.concurrency) {
+      if (
+        [...observations.values()].filter((item) => !item.abort && !item.controller.signal.aborted).length >=
+          config.concurrency
+      ) {
         throw new Error("All observation slots are occupied; retry shortly.");
       }
       const point = Id.parse(args.point);
       const controller = new AbortController();
-      observations.set(source.id, { kind: "inspect", controller });
+      observations.set(source.id, { abort: false, controller });
       try {
         const value = await runAgent({
           agent: policy,
