@@ -212,6 +212,7 @@ export class Store {
   }
 
   grant(request: string) {
+    if (!Deno.build.standalone) throw new Error("Discord capabilities require the compiled agc executable");
     const scope = this.#db.prepare(
       "INSERT INTO capabilities(scope,request,maximum_bytes) VALUES(?,?,?) ON CONFLICT(request) DO UPDATE SET request=excluded.request RETURNING scope",
     ).get(
@@ -225,7 +226,7 @@ export class Store {
       config: {
         scope,
         maximumBytes: authority.maximumBytes,
-        timeoutMs: Math.min(authority.expires - Date.now(), this.config.limits.lifetime_ms),
+        timeoutMs: Math.min(authority.expires - Date.now(), this.config.limits.observation_ms),
         command: [Deno.execPath(), "capability", this.config.directory],
       },
     };

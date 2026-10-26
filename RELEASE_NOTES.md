@@ -1,11 +1,8 @@
 # Agent Connector 0.2.0
 
-- Ordinary Deno subprocesses replace PA's spawning SDK.
-- PA only encodes requests and decodes bounded schema-1 output streams.
-- Inquiry-v1 presentation is reassembled from stdout; final delivery requires successful worker exit.
-- Stderr streams into Connector's incident ledger without PA diagnostic records or whole-log buffering.
-- Observation cancellation closes streams without terminating accepted work.
-- Capability presentation context belongs to the application, not PA; the Discord library imports
-  `portable-agents/protocol`.
-- Markdown dependencies load through the deployment's explicit JANET_PATH.
-- Package version is 0.2.0; configuration, database, wire and presentation schemas are 1.
+- ac.yaml version 2 groups Discord authority/UI, flattens program identity and names routing explicitly.
+- Option selectors support `*`, `config/*` and exact slash paths, with limits checked after expansion.
+- `observation_ms` names the observer timeout without implying execution cancellation.
+- Named application grants stay opaque; Zinc host modules live under `repl.modules`.
+- Discord capability subprocesses require compiled `agc`; observation still never kills accepted workers.
+- PA wire, presentation and Connector ledger schemas remain 1.

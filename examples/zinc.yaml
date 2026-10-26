@@ -1,8 +1,8 @@
-version: 1
+version: 2
 concurrency: 4
 limits:
   pending_requests: 32
-  lifetime_ms: 600000
+  observation_ms: 600000
   stop_ms: 5000
   grant_lifetime_ms: 86400000
   rpc_bytes: 8388608
@@ -10,29 +10,26 @@ limits:
 agents:
   zinc:
     directory: /srv/agents
+    source: runtime
+    module: zinc.md
+    entry: self
     environment:
       JANET_PATH: /srv/agents/runtime/lib
-    program:
-      sourceDir: runtime
-      entryModule: zinc.md
-      entry: self
-    limits: { frameBytes: 16777216, admissionSeconds: 10 }
-    discord: true
-    inspect: true
-    images: true
-    options: [config.chat, config.rerank, config.score, config.thinking, config.rounds, input.parent, input.persist]
-    user:
-      members: ["000000000000000000"]
-      config:
-        inference: false
-        repl:
-          enabled: true
-          functions: [save, self, await, fs/list, fs/read, fs/write, process/run]
-          values: [world, chat, thinking]
-        fs:
-          workspace: { root: "${directory}/workspace", read: true, write: true }
-        capabilities:
-          save: {}
+    transport: { frame-bytes: 16777216, admission-seconds: 10 }
+    discord:
+      capability: true
+      inspect: true
+      images: true
+      options: [config/*, input/parent, input/persist]
+      execute:
+        members: ["000000000000000000"]
+        config:
+          inference: false
+          repl:
+            bindings: [core/*, ev/*, string/*, self, save, fs/*, process/*]
+            values: ["*"]
+          fs:
+            workspace: { root: "${directory}/workspace", write: true }
     config:
       source: "discord:${application}:${policy}:member:${member}:channel:${channel}"
       store: "${directory}/private/history.db"
@@ -40,38 +37,17 @@ agents:
       file: "${directory}/world/world.janet"
       instructions: "${directory}/world/world.md"
       repl:
-        enabled: true
-        functions: [
-          memory/expand,
-          self,
-          await,
-          fs/list,
-          fs/read,
-          http/request,
-          process/run,
-          discord/context,
-          discord/list-messages,
-          discord/get-message,
-          discord/create-message,
-          discord/edit-message,
-          discord/delete-message,
-          discord/add-reaction,
-          discord/remove-reaction,
-        ]
-        values: [world, chat, thinking]
+        bindings: [core/*, ev/*, string/*, math/*, memory/*, self, fs/list, fs/read, http/*, process/*, discord/*]
+        values: ["*"]
+        modules:
+          discord: "${discord.capability}"
       fs:
-        workspace: { root: "${directory}/workspace", read: true, write: false }
+        workspace: { root: "${directory}/workspace" }
       http:
         docs: { url: "https://docs.example.org/api/", methods: [GET] }
       processes:
         repo-status:
           argv: [/usr/bin/git, -C, "${directory}/workspace", status, --short]
-          env: {}
-      seconds: 120
-      capabilities:
-        memory/expand: {}
-        discord: "${discord.capability}"
-      run-seconds: 900
       cygnet: "${directory}/data/cygnet.db"
       stopwords: "${directory}/runtime/data/stopwords-iso.json"
       providers:
@@ -82,8 +58,7 @@ agents:
           models: [YOUR_MODEL]
       chat: openrouter:YOUR_MODEL
       rerank: llama:rerank
-      thinking: default
-policies:
+routes:
   members: {}
   channels: {}
   guilds: {}

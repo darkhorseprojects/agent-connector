@@ -2,14 +2,14 @@ import type { GatewayMessageCreateDispatchData } from "discord-api-types/v10";
 import type { ConnectorConfig, InvocationContext } from "./config.ts";
 
 export function selectPolicy(
-  config: Pick<ConnectorConfig, "policies">,
+  config: Pick<ConnectorConfig, "routes">,
   { member, channel, parent, guild }: Pick<InvocationContext, "member" | "channel" | "guild"> & { parent?: string },
 ): { policy?: string; channel: boolean } {
   const assigned = guild
-    ? config.policies.channels[channel] ?? (parent ? config.policies.channels[parent] : undefined)
+    ? config.routes.channels[channel] ?? (parent ? config.routes.channels[parent] : undefined)
     : undefined;
   return {
-    policy: assigned ?? config.policies.members[member] ?? (guild ? config.policies.guilds[guild] : undefined),
+    policy: assigned ?? config.routes.members[member] ?? (guild ? config.routes.guilds[guild] : undefined),
     channel: assigned !== undefined,
   };
 }

@@ -80,7 +80,7 @@ async function main(): Promise<void> {
         agent,
         entry: "describe",
         input: "",
-        signal: AbortSignal.timeout(config.limits.lifetime_ms),
+        signal: AbortSignal.timeout(config.limits.observation_ms),
       }),
     );
     if (command === "check") console.log(`${name}: ${agent.program.sourceDir}#${agent.program.entryModule}`);

@@ -78,7 +78,7 @@ export async function runConnector({ token, config }: { token: string; config: C
       const controller = new AbortController();
       const observing = AbortSignal.any([
         controller.signal,
-        AbortSignal.timeout(abort ? config.limits.stop_ms : config.limits.lifetime_ms),
+        AbortSignal.timeout(abort ? config.limits.stop_ms : config.limits.observation_ms),
       ]);
       if (!abort) {
         occupied++;
@@ -213,7 +213,7 @@ export async function runConnector({ token, config }: { token: string; config: C
           context,
           entry: action,
           input: JSON.stringify({ event: point }),
-          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(config.limits.lifetime_ms)]),
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(config.limits.observation_ms)]),
         });
         const result = z.object({
           event: Id,
@@ -338,7 +338,7 @@ export async function runConnector({ token, config }: { token: string; config: C
       ...inputOptions,
       ...(view === "user" ? { code } : {
         text: request.input || "Describe each attached image.",
-        images: await loadImages(attachments, AbortSignal.timeout(config.limits.lifetime_ms)),
+        images: await loadImages(attachments, AbortSignal.timeout(config.limits.observation_ms)),
       }),
       request: id,
       author: member,
@@ -558,7 +558,7 @@ async function execute(
       const head = page.at(-1)?.id ?? context.message;
       store.advance(lane, BigInt(head) > BigInt(context.message) ? head : context.message);
     }
-    const service = store.grant(admission.id);
+    const service = policy.discord ? store.grant(admission.id) : undefined;
     stage = "request.ready";
     typing = setInterval(() => {
       if (!signal.aborted) void api.channels.showTyping(context.channel).catch(() => {});

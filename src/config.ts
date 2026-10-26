@@ -8,43 +8,42 @@ const Positive = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
 const Id = Text.regex(/^\d{17,20}$/);
 const Routes = z.record(Id, Text).default({});
 const ObjectSource = z.record(z.string(), z.unknown());
-const ProgramSource = z.strictObject({
-  sourceDir: Text,
-  entryModule: Text,
-  entry: Text,
-  dependencies: z.record(Text.regex(/^[^/]+$/), Text).default({}),
-});
 const AgentSource = z.strictObject({
   directory: Text.optional(),
   environment: z.record(Text, Text).optional(),
-  program: ProgramSource,
-  limits: z.strictObject({
-    frameBytes: Positive.max(2147483647),
-    admissionSeconds: z.number().positive(),
+  source: Text,
+  module: Text,
+  entry: Text,
+  dependencies: z.record(Text.regex(/^[^/]+$/), Text).default({}),
+  transport: z.strictObject({
+    "frame-bytes": Positive.max(2147483647),
+    "admission-seconds": z.number().positive(),
   }),
-  discord: z.boolean().default(false),
-  inspect: z.boolean().default(false),
-  images: z.boolean().default(false),
-  options: z.array(Text).refine((items) => new Set(items).size === items.length).default([]),
+  discord: z.strictObject({
+    capability: z.boolean().default(false),
+    inspect: z.boolean().default(false),
+    images: z.boolean().default(false),
+    options: z.array(Text).refine((items) => new Set(items).size === items.length).default([]),
+    execute: z.strictObject({
+      members: z.array(Id).min(1).refine((items) => new Set(items).size === items.length),
+      config: ObjectSource,
+    }).optional(),
+  }).prefault({}),
   config: ObjectSource,
-  user: z.strictObject({
-    members: z.array(Id).min(1).refine((items) => new Set(items).size === items.length),
-    config: ObjectSource,
-  }).optional(),
 });
 const Root = z.strictObject({
-  version: z.literal(1),
+  version: z.literal(2),
   concurrency: Positive.default(4),
   limits: z.strictObject({
     pending_requests: Positive.default(32),
-    lifetime_ms: Positive.default(600000),
+    observation_ms: Positive.default(600000),
     stop_ms: Positive,
     rpc_bytes: Positive.default(8388608),
     output_messages: Positive.default(32),
     grant_lifetime_ms: Positive.max(2147483647),
   }),
   agents: z.record(Text.regex(/^[a-z0-9_-]{1,32}$/), AgentSource),
-  policies: z.strictObject({ members: Routes, channels: Routes, guilds: Routes }),
+  routes: z.strictObject({ members: Routes, channels: Routes, guilds: Routes }),
 });
 const ProfileField = Text.regex(/^(?!__proto__$|prototype$|constructor$)[A-Za-z_][A-Za-z0-9_-]*$/);
 const Parameter = z.strictObject({
@@ -87,16 +86,25 @@ export function parseConfig(source: string, directory: string, allowEmpty = fals
     Object.entries(root.agents).map(([name, input]) => {
       const location = resolve(directory, input.directory ?? ".");
       const agent = {
-        ...input,
         directory: location,
+        environment: input.environment,
         program: {
-          ...input.program,
-          sourceDir: resolve(location, input.program.sourceDir),
+          sourceDir: resolve(location, input.source),
+          entryModule: input.module,
+          entry: input.entry,
           dependencies: Object.fromEntries(
-            Object.entries(input.program.dependencies).map(([name, path]) => [name, resolve(location, path)]),
+            Object.entries(input.dependencies).map(([name, path]) => [name, resolve(location, path)]),
           ),
         },
-        user: input.user ? { ...input.user, config: { ...input.config, ...input.user.config } } : undefined,
+        limits: { frameBytes: input.transport["frame-bytes"], admissionSeconds: input.transport["admission-seconds"] },
+        discord: input.discord.capability,
+        inspect: input.discord.inspect,
+        images: input.discord.images,
+        options: input.discord.options,
+        config: input.config,
+        user: input.discord.execute
+          ? { members: input.discord.execute.members, config: { ...input.config, ...input.discord.execute.config } }
+          : undefined,
       };
       return [name, {
         ...agent,
@@ -105,7 +113,7 @@ export function parseConfig(source: string, directory: string, allowEmpty = fals
     }),
   );
   if (!allowEmpty && !Object.keys(agents).length) throw new TypeError("at least one agent must be defined");
-  for (const routes of Object.values(root.policies)) {
+  for (const routes of Object.values(root.routes)) {
     for (const selected of Object.values(routes)) {
       if (!Object.hasOwn(agents, selected)) throw new TypeError(`unknown agent: ${selected}`);
     }
@@ -115,10 +123,10 @@ export function parseConfig(source: string, directory: string, allowEmpty = fals
 
 export function emptyConfig(): string {
   return stringifyYaml({
-    version: 1,
+    version: 2,
     limits: { grant_lifetime_ms: 86400000, stop_ms: 5000 },
     agents: {},
-    policies: {},
+    routes: {},
   });
 }
 
@@ -135,40 +143,51 @@ export function configureParameters(agent: Deployment, source: unknown) {
   ) {
     throw new TypeError("duplicate parameter name or path");
   }
-  if (agent.options.length + 1 + Number(agent.images) > 25) throw new TypeError("too many Discord options");
-  const parameters = Object.fromEntries(agent.options.map((selected) => {
-    const field = fields.get(selected);
-    if (!field) throw new TypeError(`unknown configured option: ${selected}`);
-    const [target, ...path] = field.path.split(".") as ["config" | "input", ...string[]];
-    let value: unknown = target === "config" ? agent.config : undefined;
-    for (const key of path) {
-      value = value && typeof value === "object" ? (value as Record<string, unknown>)[key] : undefined;
-    }
-    let number = z.number();
-    if (field.type === "integer") number = number.int();
-    if (field.minimum !== undefined) number = number.min(field.minimum);
-    if (field.maximum !== undefined) number = number.max(field.maximum);
-    return [field.name, {
-      ...field,
-      path: [target, ...path] as ["config" | "input", ...string[]],
-      default: value ?? field.default,
-      schema: field.type === "string"
-        ? field.choices ? z.enum(field.choices) : z.string()
-        : field.type === "boolean"
-        ? z.boolean()
-        : number,
-      option: {
-        type: { string: 3, integer: 4, boolean: 5, number: 10 }[field.type],
-        name: field.name,
-        description: field.description,
-        required: false,
-        autocomplete: field.autocomplete ? true : undefined,
-        choices: field.choices?.map((value) => ({ name: value, value })),
-        min_value: field.minimum,
-        max_value: field.maximum,
-      },
-    }];
-  }));
+  const selected = new Set<string>();
+  for (const selector of agent.options) {
+    const matches = [...fields.keys()].filter((path) => {
+      const name = path.replaceAll(".", "/");
+      return selector === "*" || name === selector ||
+        selector.endsWith("/*") && name.startsWith(selector.slice(0, -1));
+    });
+    if (!matches.length) throw new TypeError(`unknown configured option: ${selector}`);
+    for (const path of matches) selected.add(path);
+  }
+  if (selected.size + 1 + Number(agent.images) > 25) throw new TypeError("too many Discord options");
+  const parameters = Object.fromEntries(
+    [...selected].sort().map((pathName) => {
+      const field = fields.get(pathName)!;
+      const [target, ...path] = field.path.split(".") as ["config" | "input", ...string[]];
+      let value: unknown = target === "config" ? agent.config : undefined;
+      for (const key of path) {
+        value = value && typeof value === "object" ? (value as Record<string, unknown>)[key] : undefined;
+      }
+      let number = z.number();
+      if (field.type === "integer") number = number.int();
+      if (field.minimum !== undefined) number = number.min(field.minimum);
+      if (field.maximum !== undefined) number = number.max(field.maximum);
+      return [field.name, {
+        ...field,
+        path: [target, ...path] as ["config" | "input", ...string[]],
+        default: value ?? field.default,
+        schema: field.type === "string"
+          ? field.choices ? z.enum(field.choices) : z.string()
+          : field.type === "boolean"
+          ? z.boolean()
+          : number,
+        option: {
+          type: { string: 3, integer: 4, boolean: 5, number: 10 }[field.type],
+          name: field.name,
+          description: field.description,
+          required: false,
+          autocomplete: field.autocomplete ? true : undefined,
+          choices: field.choices?.map((value) => ({ name: value, value })),
+          min_value: field.minimum,
+          max_value: field.maximum,
+        },
+      }];
+    }),
+  );
   return { ...agent, parameters, profileField: profile?.field };
 }
 
