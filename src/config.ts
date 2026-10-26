@@ -87,7 +87,7 @@ export function parseConfig(source: string, directory: string, allowEmpty = fals
       const location = resolve(directory, input.directory ?? ".");
       const agent = {
         directory: location,
-        environment: input.environment,
+        environment: expandTemplate(input.environment, { directory: location }) as Record<string, string> | undefined,
         program: {
           sourceDir: resolve(location, input.source),
           entryModule: input.module,

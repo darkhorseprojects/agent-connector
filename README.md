@@ -6,31 +6,32 @@ superclass, socket server or embedded interpreter.
 
 ## Build and run
 
-Use Deno 2.9.7 and matching sibling Portable Agents sources:
+Extract matching Connector, schema-1 PA and Zinc release archives. Put `agc` (`agc.exe` on Windows) and `agent` on PATH;
+rename Zinc's directory to `DIRECTORY/runtime`. On Windows keep PA's `janet.dll` and Zinc's `runtime/bin/*.dll` beside
+`agent.exe`, retain their licenses, and install the matching Microsoft Visual C++ runtime. On Linux install libcurl and
+CA certificates; on macOS run `brew install curl`.
 
-```sh
-deno task check
-deno task compile
-agc connect DIRECTORY
-agc check DIRECTORY
-agc run DIRECTORY
-agc incident ID DIRECTORY --json
-```
+1. Create `DIRECTORY/private`, `DIRECTORY/world`, and an empty `DIRECTORY/world/world.janet`.
+2. Copy [examples/zinc.yaml](examples/zinc.yaml), included in the archive, to `DIRECTORY/ac.yaml`.
+3. Replace both member IDs and `YOUR_MODEL`; export `OPENROUTER_API_KEY` in the environment that will run Connector.
+4. Enable the bot's Message Content intent in the Discord developer portal.
+5. Run `agc connect DIRECTORY`, invite the bot, then `agc check DIRECTORY` and `agc run DIRECTORY`.
 
-Install compiled `dist/agc` (`agc.exe` on Windows) and schema-1 `agent` separately. Discord capability subprocesses
-require compiled `agc`; source execution is not an alternate launcher. Extract Zinc's matching runtime as
-`DIRECTORY/runtime`, with libraries in `runtime/lib`. Keep configuration/worlds/state outside it. See
-[examples/zinc.yaml](examples/zinc.yaml).
+The example explicitly disables semantic search, so it needs no Cygnet index or reranker. Keep configuration, worlds and
+state outside the runtime. Configure a Git author identity before using `save`.
 
-`connect` creates configuration, registers commands and stores the bot token in the platform keyring. `check` discovers
-the application contract. `run` observes Discord. Errors include codes, stages and incident IDs; `--debug` and incident
-`--json` include private diagnostic details. Credentials and capability scopes are not presentation metadata.
+Building from source requires Deno 2.9.7 and matching sibling PA sources: `deno task check`, then `deno task compile`.
+Install `dist/agc`; Discord capability subprocesses require the compiled executable, not a source launcher.
+
+`connect` registers commands and stores the token in the platform keyring. `check` discovers the contract; it does not
+validate world files, providers or retrieval resources. `run` observes Discord. Errors include codes, stages and
+incident IDs; `--debug` and `agc incident ID DIRECTORY --json` include private diagnostic details.
 
 ## Configuration
 
 **ac.yaml version is 2.** Programs use `source`, `module`, `entry`, optional `dependencies`, `directory` and
-`environment`. `transport` holds `frame-bytes` and `admission-seconds`. Set `environment.JANET_PATH` before loading
-Markdown.
+`environment`. Environment values can use `${directory}`, resolved once to the absolute deployment directory.
+`transport` holds `frame-bytes` and `admission-seconds`. Set `environment.JANET_PATH` before loading Markdown.
 
 Discord settings are grouped under `discord`: `capability`, `inspect`, `images`, `options` and optional
 `execute: {members, config}`. Execute profiles replace whole top-level application fields, disable inference and
@@ -91,10 +92,10 @@ inquiry. External mutations are not generally exactly-once.
 Nonpersistent bodies/details remain in RAM; only control/order/receipt metadata is retained. Lost temporary input or
 outcomes cannot be replayed. Observation cancellation does not kill accepted workers or extend deadlines/grants.
 
-CI builds Linux, macOS and Windows on x86-64 and ARM64. Supply PATH/module/native library locations. Linux credentials
-require a Secret Service session. Unix modes are not Windows ACL isolation. The systemd/launchd examples leave workers
-alive; Windows job/Task Scheduler termination can still kill descendants. Ctrl+C stops Connector, not application work;
-use `/abort` for cancellation.
+Native releases target Ubuntu 24.04/glibc, macOS 15 and Windows 11 on x86-64 and ARM64; they are not musl builds. Supply
+PATH/module/native library locations. Linux credentials require a Secret Service session. Unix modes are not Windows ACL
+isolation. The systemd/launchd examples leave workers alive; Windows job/Task Scheduler termination can still kill
+descendants. Ctrl+C stops Connector, not application work; use `/abort` for cancellation.
 
 Package version is 0.2.0. Wire, presentation and `.agc/requests.db` schemas remain at version 1. Preserve incompatible
 ledgers and provision fresh deployments explicitly; there is no migration or configuration compatibility mode.

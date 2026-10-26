@@ -8,7 +8,7 @@ export type DiscordCredential = z.infer<typeof Credential>;
 
 async function discordKeyring(directory: string) {
   const digest = await crypto.subtle.digest("SHA-256", encoder.encode(await Deno.realPath(directory)));
-  const { AsyncEntry } = await import(import.meta.resolve("@napi-rs/keyring")) as typeof import("@napi-rs/keyring");
+  const { AsyncEntry } = await import("@napi-rs/keyring");
   return new AsyncEntry(
     "io.darkhorseprojects.agent-connector",
     new Uint8Array(digest).toHex(),

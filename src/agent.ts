@@ -38,9 +38,7 @@ export async function materializeDiscordLibrary(directory: string): Promise<void
   const path = join(directory, ".agc", "libraries");
   await Deno.mkdir(path, { recursive: true, mode: 0o700 });
   const output = join(path, "discord.janet");
-  const source = await Deno.readTextFile(
-    new URL(`${Deno.build.standalone ? "./" : "../"}packages/discord.janet`, import.meta.url),
-  );
+  const source = await Deno.readTextFile(new URL("../packages/discord.janet", import.meta.url));
   const staged = `${output}.${crypto.randomUUID()}`;
   await Deno.writeTextFile(staged, source);
   await Deno.rename(staged, output);

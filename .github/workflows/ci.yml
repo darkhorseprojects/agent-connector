@@ -1,91 +1,12 @@
-name: agent-connector
+name: CI
 on:
-  pull_request:
   push:
     branches: [main]
     tags: ["v*"]
+  pull_request:
   workflow_dispatch:
-permissions: { contents: read }
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
-env:
-  PA_REVISION: 63a6d52583abea43d5473ff8a84c5e07ad9d4119
+permissions: { contents: write }
 jobs:
   build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: ubuntu-24.04, id: linux-x86_64 }
-          - { os: ubuntu-24.04-arm, id: linux-aarch64 }
-          - { os: macos-15-intel, id: macos-x86_64 }
-          - { os: macos-15, id: macos-aarch64 }
-          - { os: windows-latest, id: windows-x86_64 }
-          - { os: windows-11-arm, id: windows-aarch64 }
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with: { path: agent-connector, persist-credentials: false }
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          repository: darkhorseprojects/portable-agents
-          ref: ${{ env.PA_REVISION }}
-          path: portable-agents
-          persist-credentials: false
-      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed
-        with: { deno-version: v2.9.7 }
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
-        with: { python-version: "3.13" }
-      - name: Check and compile
-        working-directory: agent-connector
-        run: |
-          deno task check
-          deno task compile
-      - name: Package
-        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-        working-directory: agent-connector
-        shell: python
-        env: { TARGET: "${{ matrix.id }}" }
-        run: |
-          import json, os, pathlib, tarfile, zipfile
-          version = json.loads(pathlib.Path("deno.json").read_text())["version"]
-          ref = os.environ["GITHUB_REF"]
-          if ref.startswith("refs/tags/") and ref != f"refs/tags/v{version}": raise SystemExit("tag mismatch")
-          root = f"agent-connector-v{version}-{os.environ['TARGET']}"
-          windows = os.name == "nt"
-          paths = [pathlib.Path("dist/agc.exe" if windows else "dist/agc"),
-                   *map(pathlib.Path, ["LICENSE", "README.md", "THIRD_PARTY_NOTICES.md"]),
-                   *(path for path in pathlib.Path("packaging").rglob("*") if path.is_file())]
-          with (zipfile.ZipFile(root+".zip", "w", zipfile.ZIP_DEFLATED) if windows else tarfile.open(root+".tar.gz", "w:gz")) as archive:
-              for path in paths:
-                  name = f"{root}/{path.name if path.parent == pathlib.Path('dist') else path.as_posix()}"
-                  if windows: archive.write(path, name)
-                  else: archive.add(path, name)
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-        with:
-          name: agent-connector-${{ matrix.id }}
-          path: agent-connector/agent-connector-v*-${{ matrix.id }}.*
-          if-no-files-found: error
-  release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
-    runs-on: ubuntu-24.04
-    environment: release
-    permissions: { contents: write }
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with: { pattern: agent-connector-*, path: artifacts, merge-multiple: true }
-      - name: Verify release assets
-        run: |
-          cd artifacts
-          test "$(find . -maxdepth 1 -type f | wc -l)" -eq 6
-          for target in linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64 windows-x86_64 windows-aarch64; do
-            test "$(find . -name "agent-connector-v*-$target.*" | wc -l)" -eq 1
-          done
-          sha256sum agent-connector-* > SHA256SUMS
-      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65
-        with: { files: "artifacts/*", body_path: RELEASE_NOTES.md, overwrite_files: false }
+    uses: darkhorseprojects/portable-agents/.github/workflows/ci.yml@df0d6590e081698a73842ae5baaa963b21e5a63d
+    with: { pa: "df0d6590e081698a73842ae5baaa963b21e5a63d" }
