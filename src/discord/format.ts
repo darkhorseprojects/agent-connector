@@ -30,7 +30,7 @@ export function splitDiscordMessages(text: string, maximum = 2000, language?: st
       let end = Math.min(section.text.length, offset + room);
       const fence = tag === undefined ? -1 : section.text.indexOf("```", offset);
       if (fence !== -1 && fence + 2 < end) end = fence + 2;
-      else if (end < section.text.length) {
+      else if (end - offset === room) {
         const newline = section.text.lastIndexOf("\n", end - 1);
         if (newline >= offset + room / 2) end = newline + 1;
       }

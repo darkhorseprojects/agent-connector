@@ -7,7 +7,7 @@ import type { Store } from "./store.ts";
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 export type Diagnostic = Pick<AgentError, "code" | "message" | "detail" | "context">;
-type Observation = { type: "stderr"; text: string } | { type: "output" | "result"; value: unknown };
+type Observation = { type: "stderr"; text: string } | { type: "output"; value: unknown };
 
 export function diagnostic(error: unknown): Diagnostic {
   return {
@@ -106,11 +106,11 @@ export async function runAgent(options: {
   );
   const output = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   let pending = "";
-  let result: Uint8Array | undefined;
+  let result: unknown;
   try {
     for await (const event of decodeOutput(child.stdout, agent.limits.frameBytes, signal)) {
       if (event.type === "ready") clearTimeout(admission);
-      else if (event.type === "result") result = event.output;
+      else if (event.type === "result") result = JSON.parse(decoder.decode(event.output));
       else {
         pending += output.decode(event.output, { stream: true });
         let newline: number;
@@ -132,10 +132,7 @@ export async function runAgent(options: {
     signal.throwIfAborted();
     if (!status.success) throw new AgentError("ProcessFailure", `agent exited ${status.code}`);
     if (pending + output.decode()) throw new AgentError("InvalidPresentation", "Partial application record");
-    if (result === undefined) throw new AgentError("InvalidProtocol", "Missing result");
-    const value = JSON.parse(decoder.decode(result));
-    await options.observe?.({ type: "result", value });
-    return value;
+    return result;
   } catch (error) {
     throw signal.aborted ? signal.reason : error;
   } finally {

@@ -8,7 +8,6 @@ import type { ConnectorConfig, InvocationContext, Overrides } from "./config.ts"
 import { render } from "./discord/renderer.ts";
 
 export type CapabilityContext = InvocationContext & { parent?: string; messageChannel?: string };
-type Incident = { stage?: string; branch?: number; code?: string; retryAt?: number };
 type Facts = Partial<{
   preparation_started: Record<string, never>;
   invocation_attempted: Record<string, never>;
@@ -16,10 +15,9 @@ type Facts = Partial<{
   abort_requested: { replacement?: string; member?: string };
   cancelled: { run?: number; state?: "cancelled" | "completed" };
   delivered: Record<string, never>;
-  failure: Incident;
+  failure: { stage?: string; branch?: number; code?: string };
   thread_attempt: Record<string, never>;
   thread_ready: { channel: string };
-  detached: Incident;
   diagnostic: { code: string; level: string };
   delivery_attempt: { key: string; channel: string; persistent?: boolean };
   delivery_ack: { key: string; message: string };
@@ -83,13 +81,13 @@ export class Store {
         grant_expires_at INTEGER GENERATED ALWAYS AS (json_extract(admission,'$.grantExpiresAt')) VIRTUAL NOT NULL,
         facts TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(facts)),
         is_open INTEGER GENERATED ALWAYS AS (json_type(facts,'$.cancelled') IS NULL AND
-          (json_type(facts,'$.abort_requested') IS NOT NULL OR
-            json_type(facts,'$.delivered') IS NULL AND json_type(facts,'$.failure') IS NULL)) STORED,
+          json_type(facts,'$.delivered') IS NULL AND json_type(facts,'$.failure') IS NULL) STORED,
         created_at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now')),
         CHECK(persistent=1 OR input IS NULL),
         CHECK(persistent=0 OR json_type(input,'$.author') IS 'text' AND json_type(input,'$.at') IS 'text')
       ) STRICT;
       CREATE INDEX requests_open ON requests(is_open);
+      CREATE INDEX request_replacement ON requests(json_extract(facts,'$.abort_requested.replacement'));
       CREATE TABLE request_events (
         id INTEGER PRIMARY KEY, request TEXT NOT NULL REFERENCES requests(id),
         kind TEXT NOT NULL,
@@ -101,15 +99,7 @@ export class Store {
       CREATE INDEX events_by_request ON request_events(request,kind,id);
       CREATE UNIQUE INDEX delivery_intent ON request_events(request,json_extract(data,'$.key')) WHERE kind='delivery_attempt';
       CREATE UNIQUE INDEX delivery_receipt ON request_events(request,json_extract(data,'$.key')) WHERE kind='delivery_ack';
-      CREATE TABLE deliveries (
-        id INTEGER PRIMARY KEY REFERENCES request_events(id),channel TEXT NOT NULL,owner TEXT NOT NULL,expires INTEGER NOT NULL,
-        state TEXT NOT NULL DEFAULT 'queued' CHECK(state IN ('queued','sending','sent','uncertain'))
-      ) STRICT;
-      CREATE INDEX delivery_order ON deliveries(channel,state,id);
-      CREATE TRIGGER acknowledge_delivery AFTER INSERT ON request_events WHEN new.kind='delivery_ack' BEGIN
-        UPDATE deliveries SET state='sent' WHERE id=(SELECT id FROM request_events WHERE request=new.request
-          AND kind='delivery_attempt' AND json_extract(data,'$.key')=json_extract(new.data,'$.key'));
-      END;
+      CREATE TABLE sending(id INTEGER PRIMARY KEY REFERENCES request_events(id),expires INTEGER NOT NULL) STRICT;
       CREATE TRIGGER project_event AFTER INSERT ON request_events
         WHEN new.kind NOT IN ('delivery_attempt','delivery_ack','diagnostic') BEGIN
         UPDATE requests SET facts=json_set(facts,'$.'||new.kind,json(new.data)) WHERE id=new.request;
@@ -122,39 +112,22 @@ export class Store {
           coalesce(json_extract(facts,'$.thread_ready.channel'),json_extract(context,'$.channel'))) lane,
         json_extract(source,'$.replace') replacing,json_type(facts,'$.abort_requested') IS NOT NULL abort,
         json_set(admission,'$.id',id,'$.input',input,'$.facts',json(facts)) record FROM requests r;
-      CREATE TABLE replacements (
-        request TEXT NOT NULL REFERENCES requests(id),previous TEXT NOT NULL REFERENCES requests(id),
-        PRIMARY KEY(request,previous),CHECK(request<>previous)
-      ) WITHOUT ROWID;
-      CREATE TRIGGER immutable_replacements_update BEFORE UPDATE ON replacements BEGIN SELECT raise(ABORT,'immutable replacement'); END;
-      CREATE TRIGGER immutable_replacements_delete BEFORE DELETE ON replacements BEGIN SELECT raise(ABORT,'immutable replacement'); END;
-      CREATE VIEW superseded AS WITH RECURSIVE edges(request,previous) AS (
-        SELECT request,previous FROM replacements UNION
-        SELECT e.request,r.previous FROM edges e JOIN replacements r ON r.request=e.previous
-      ) SELECT * FROM edges;
-      CREATE VIEW replacement_candidates AS SELECT a.id request,p.id previous,p.replacing,
-        length(p.message)>length(a.message) OR length(p.message)=length(a.message) AND p.message>a.message newer
-        FROM request_rows a JOIN request_rows p ON a.policy=p.policy AND a.member=p.member
-          AND (a.channel=p.channel OR a.channel=p.destination) AND a.id<>p.id
-        WHERE a.replacing AND p.is_open AND (p.replacing OR json_type(p.facts,'$.preparation_started') IS NOT NULL
-          OR json_type(p.facts,'$.thread_attempt') IS NOT NULL OR json_type(p.facts,'$.invocation_attempted') IS NOT NULL);
       CREATE TRIGGER replace_request AFTER INSERT ON requests WHEN json_extract(new.source,'$.replace') BEGIN
-        INSERT INTO replacements SELECT previous,request FROM replacement_candidates
-          WHERE request=new.id AND replacing AND newer ORDER BY previous LIMIT 1;
-        INSERT INTO replacements SELECT request,previous FROM replacement_candidates WHERE request=new.id
-          AND NOT EXISTS(SELECT 1 FROM replacements WHERE previous=new.id);
         INSERT INTO request_events(request,kind,data)
-          SELECT e.previous,'abort_requested',json_object('replacement',e.request) FROM replacements e JOIN requests r ON r.id=e.previous
-          WHERE (e.request=new.id OR e.previous=new.id) AND json_type(r.facts,'$.abort_requested') IS NULL;
+          SELECT p.id,'abort_requested',json_object('replacement',a.id)
+          FROM request_rows a JOIN request_rows p ON a.policy=p.policy AND a.member=p.member
+            AND (a.channel=p.channel OR a.channel=p.destination) AND a.id<>p.id
+          WHERE (a.id=new.id OR p.id=new.id) AND a.replacing AND a.is_open AND p.is_open AND NOT p.abort
+            AND (length(a.message)>length(p.message) OR length(a.message)=length(p.message) AND a.message>p.message)
+            AND (p.replacing OR json_type(p.facts,'$.preparation_started') IS NOT NULL)
+          GROUP BY p.id;
       END;
       CREATE VIEW queue AS WITH ranked AS (
         SELECT *,row_number() OVER (PARTITION BY lane ORDER BY replacing DESC,length(message),message,sequence) position
         FROM request_rows WHERE is_open
       ) SELECT r.*,id||iif(abort,':abort','') observation_key,
-        coalesce(json_extract(facts,'$.detached.retryAt'),0)<=unixepoch('subsec')*1000 AND
-        (abort OR position=1 AND NOT EXISTS(SELECT 1 FROM ranked b WHERE b.lane=r.lane AND b.abort)
-          AND NOT EXISTS(SELECT 1 FROM superseded s JOIN requests p ON p.id=s.previous
-            WHERE s.request=r.id AND json_type(p.facts,'$.cancelled') IS NULL)) ready FROM ranked r;
+        (abort OR position=1 AND NOT EXISTS(SELECT 1 FROM request_rows b WHERE b.is_open AND b.abort
+          AND b.policy=r.policy AND b.member=r.member AND (b.channel=r.channel OR b.destination=r.channel))) ready FROM ranked r;
       CREATE TABLE cursors(source TEXT PRIMARY KEY,message TEXT NOT NULL) STRICT;
       CREATE TABLE capabilities (
         scope TEXT PRIMARY KEY,request TEXT NOT NULL UNIQUE REFERENCES requests(id),maximum_bytes INTEGER NOT NULL
@@ -165,18 +138,14 @@ export class Store {
             'parent',CASE WHEN json_extract(r.source,'$.createThread') THEN json_extract(r.context,'$.channel') ELSE json_extract(r.source,'$.parent') END,
             'messageChannel',CASE WHEN NOT json_extract(r.source,'$.command') THEN json_extract(r.context,'$.channel') END))) authority
         FROM capabilities c JOIN requests r ON r.id=c.request
-        WHERE coalesce(json_type(r.facts,'$.abort_requested'),json_type(r.facts,'$.cancelled')) IS NULL;
+        WHERE r.is_open AND json_type(r.facts,'$.abort_requested') IS NULL;
       PRAGMA user_version=1;`);
         }
         this.#db.exec("COMMIT");
       }
-      if (!this.#db.prepare("SELECT name FROM sqlite_schema WHERE name='acknowledge_delivery'").get()) {
+      if (!this.#db.prepare("SELECT name FROM sqlite_schema WHERE name='sending'").get()) {
         throw new Error("incompatible Connector layout; preserve it and provision a fresh deployment");
       }
-      this.#db.exec(`CREATE TEMP TRIGGER discard_queued AFTER INSERT ON main.request_events
-        WHEN new.kind IN ('abort_requested','delivered','cancelled','failure') BEGIN
-        DELETE FROM deliveries WHERE state='queued' AND id IN (SELECT id FROM request_events WHERE request=new.request);
-      END;`);
     } catch (error) {
       this.#db.close();
       throw error;
@@ -271,24 +240,21 @@ export class Store {
     channel: string,
     api: API,
     signal: AbortSignal,
-    terminal = false,
   ): Promise<void> {
-    const messages: Delivery[] = [];
     for (const value of values) {
-      const { frame, messages: parts } = render(value, terminal);
-      if (frame.type === "start" && frame.root || terminal) {
+      const { frame, messages: parts } = render(value);
+      if (frame.caller === null) {
         const accepted = this.last<{ run: number; branch: number }>(request, "application_accepted");
         if (
-          !frame.root || frame.execution !== `${request}/${frame.branch}` || terminal && !accepted ||
-          accepted && (accepted.branch !== frame.branch || accepted.run !== frame.run)
+          frame.request !== request ||
+          (accepted ? accepted.branch !== frame.branch || accepted.run !== frame.run : frame.kind !== "user")
         ) {
           throw new AgentError("InvalidPresentation", "root execution changed", undefined, { accepted, frame });
         }
         if (!accepted) this.event(request, "application_accepted", { run: frame.run, branch: frame.branch });
       }
-      messages.push(...parts);
+      await this.deliver(request, parts, channel, api, signal);
     }
-    await this.deliver(request, messages, channel, api, signal);
   }
 
   async deliver(
@@ -298,65 +264,55 @@ export class Store {
     api: API,
     signal: AbortSignal,
   ): Promise<string[]> {
-    signal.throwIfAborted();
-    if (!messages.length) return [];
-    const owner = crypto.randomUUID();
-    this.#db.exec("BEGIN IMMEDIATE");
-    let reservations;
-    try {
-      reservations = messages.map((message) => {
-        const reserved = this.#db.prepare(`INSERT INTO request_events(request,kind,data)
-        SELECT id,'delivery_attempt',CASE WHEN persistent=1 AND json_extract(:data,'$.persistent')
-          THEN json(:data) ELSE json_remove(:data,'$.content') END FROM requests
-        WHERE id=:request AND json_type(facts,'$.abort_requested') IS NULL AND json_type(facts,'$.cancelled') IS NULL
-          AND (SELECT count(*) FROM request_events WHERE request=:request AND kind='delivery_attempt')<:maximum
-        ON CONFLICT DO NOTHING RETURNING id`).get({
+    for (const message of messages) {
+      signal.throwIfAborted();
+      if (this.last(request, "delivery_ack", "key", message.key)) continue;
+      this.#db.exec("BEGIN IMMEDIATE");
+      let reserved, id;
+      try {
+        reserved = this.#db.prepare(`INSERT INTO request_events(request,kind,data)
+          SELECT id,'delivery_attempt',CASE WHEN persistent=1 AND json_extract(:data,'$.persistent')
+            THEN json(:data) ELSE json_remove(:data,'$.content') END FROM requests
+          WHERE id=:request AND is_open AND json_type(facts,'$.abort_requested') IS NULL
+            AND (SELECT count(*) FROM request_events WHERE request=:request AND kind='delivery_attempt')<:maximum
+          ON CONFLICT DO NOTHING RETURNING id`).get({
           request,
           maximum: this.config.limits.output_messages,
           data: JSON.stringify({ ...message, channel }),
         });
-        if (reserved) {
-          this.#db.prepare("INSERT INTO deliveries(id,channel,owner,expires) VALUES(?,?,?,?)")
-            .run(reserved.id, channel, owner, Date.now() + this.config.limits.stop_ms);
-        }
-        const id = reserved?.id ?? this.#db.prepare(
+        id = reserved?.id ?? this.#db.prepare(
           "SELECT id FROM request_events WHERE request=? AND kind='delivery_attempt' AND json_extract(data,'$.key')=?",
         ).get(request, message.key)?.id;
-        if (id === undefined) {
-          throw new Error(
-            this.last(request, "abort_requested")
-              ? "Observation interrupted before delivery"
-              : "agent output exceeds configured message limit",
-          );
+        if (id === undefined) throw new Error("Request closed or configured message limit exceeded");
+        if (reserved) {
+          this.#db.prepare("INSERT INTO sending(id,expires) VALUES(?,?)")
+            .run(id, Date.now() + this.config.limits.stop_ms);
         }
-        return { id, message };
-      });
-      this.#db.exec("COMMIT");
-    } catch (error) {
-      this.#db.exec("ROLLBACK");
-      throw error;
-    }
-    const heartbeat = globalThis.setInterval(() => {
-      this.#db.prepare("UPDATE deliveries SET expires=? WHERE owner=? AND state IN ('queued','sending')")
-        .run(Date.now() + this.config.limits.stop_ms, owner);
-    }, Math.max(1, Math.floor(this.config.limits.stop_ms / 3)));
-    try {
-      for (const { id, message } of reservations) {
+        this.#db.exec("COMMIT");
+      } catch (error) {
+        this.#db.exec("ROLLBACK");
+        throw error;
+      }
+      const heartbeat = reserved && globalThis.setInterval(() => {
+        this.#db.prepare("UPDATE sending SET expires=? WHERE id=?").run(Date.now() + this.config.limits.stop_ms, id);
+      }, Math.max(1, Math.floor(this.config.limits.stop_ms / 3)));
+      try {
         while (!this.last(request, "delivery_ack", "key", message.key)) {
           signal.throwIfAborted();
-          if (this.last(request, "abort_requested")) throw new Error("Observation interrupted before delivery");
-          this.#db.prepare("UPDATE deliveries SET state='uncertain' WHERE channel=? AND expires<=? AND state='sending'")
-            .run(channel, Date.now());
-          this.#db.prepare("UPDATE deliveries SET owner=?,expires=? WHERE id=? AND state='queued' AND expires<=?")
-            .run(owner, Date.now() + this.config.limits.stop_ms, id, Date.now());
-          if (this.#db.prepare("SELECT id FROM deliveries WHERE id=? AND state='uncertain'").get(id)) {
-            throw new Error(`AMBIGUOUS delivery ${message.key}; inspect before resending`);
-          }
           if (
-            !this.#db.prepare(`UPDATE deliveries SET state='sending' WHERE id=? AND owner=? AND state='queued'
-            AND NOT EXISTS(SELECT 1 FROM deliveries d WHERE d.channel=deliveries.channel AND d.id<deliveries.id AND d.state IN ('queued','sending')) RETURNING id`)
-              .get(id, owner)
+            !this.#db.prepare(
+              "SELECT id FROM requests WHERE id=? AND is_open AND json_type(facts,'$.abort_requested') IS NULL",
+            ).get(request)
           ) {
+            throw new Error("Observation interrupted before delivery");
+          }
+          if (!reserved) {
+            if (
+              !this.#db.prepare("SELECT id FROM sending WHERE id=? AND expires>?").get(id, Date.now()) &&
+              !this.last(request, "delivery_ack", "key", message.key)
+            ) {
+              throw new Error(`AMBIGUOUS delivery ${message.key}; inspect before resending`);
+            }
             await setTimeout(Math.min(100, this.config.limits.stop_ms), undefined, { signal });
             continue;
           }
@@ -366,19 +322,16 @@ export class Store {
           }, { signal });
           this.event(request, "delivery_ack", { key: message.key, message: sent.id });
         }
+      } finally {
+        if (reserved) {
+          globalThis.clearInterval(heartbeat);
+          this.#db.prepare("DELETE FROM sending WHERE id=?").run(id);
+        }
       }
-      return messages.map((message) =>
-        this.last<{ message: string }>(request, "delivery_ack", "key", message.key)!.message
-      );
-    } catch (error) {
-      this.#db.prepare(
-        "UPDATE deliveries SET expires=0,state=CASE WHEN state='sending' THEN 'uncertain' ELSE state END WHERE owner=? AND state IN ('queued','sending')",
-      )
-        .run(owner);
-      throw error;
-    } finally {
-      globalThis.clearInterval(heartbeat);
     }
+    return messages.map((message) =>
+      this.last<{ message: string }>(request, "delivery_ack", "key", message.key)!.message
+    );
   }
 
   open(
@@ -428,7 +381,10 @@ export class Store {
 
   unattached(request: string): (Request & { input: string })[] {
     return this.#db.prepare(
-      `SELECT record FROM request_rows WHERE id IN (SELECT previous FROM superseded WHERE request=?)
+      `WITH RECURSIVE previous(id) AS (
+        SELECT id FROM requests WHERE json_extract(facts,'$.abort_requested.replacement')=? UNION
+        SELECT r.id FROM requests r JOIN previous p ON json_extract(r.facts,'$.abort_requested.replacement')=p.id
+      ) SELECT record FROM request_rows WHERE id IN previous
       AND persistent=1 AND json_type(facts,'$.application_accepted') IS NULL`,
     ).all(request).map((row) => JSON.parse(row.record as string));
   }

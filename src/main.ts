@@ -17,7 +17,7 @@ async function main(): Promise<void> {
     const db = new DatabaseSync(join(resolve(args[1] ?? "."), ".agc", "requests.db"), { readOnly: true });
     try {
       const rows = db.prepare(
-        "SELECT id,kind,created_at,data FROM request_events WHERE request=? AND (? OR kind IN ('failure','detached','diagnostic')) ORDER BY id",
+        "SELECT id,kind,created_at,data FROM request_events WHERE request=? AND (? OR kind IN ('failure','diagnostic')) ORDER BY id",
       ).all(args[0], Number(Deno.args.includes("--debug") || Deno.args.includes("--json")));
       if (!rows.length) throw new Error("incident is not retained in this deployment");
       const records = rows.map(({ id, kind, created_at, data }) => ({

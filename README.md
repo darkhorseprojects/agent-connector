@@ -81,20 +81,22 @@ grants.
 - `/views point` downloads recorded memory windows; `/render point` downloads the exact provider request. Both require
   `discord.inspect` and stay ephemeral.
 
-Presentation shows the world path and source blob in provenance footers and splits bounded messages with closed code
-fences. Janet uses Discord's `clojure` alias. Temporary coordinates are local; compaction shows source membership, not
-summarizer output. Reranking stays hidden. Final delivery requires a terminal result, EOF and successful worker exit;
-stderr is drained without buffering an entire log.
+Zinc presents only through stdout records identified by `kind`; return values are not rendered. Completed Discord-sized
+splits stream during generation; the unfinished tail waits. Footers retain stable prompt/world coordinates, code fences
+stay closed, and Janet uses Discord's `clojure` alias. Temporary coordinates are local; reranking stays hidden. Delivery
+completion requires a PA terminal result, EOF and successful worker exit. Early text is provisional; stderr is drained.
+Deploy matching Zinc and Connector; their existing contract identifier and schema versions are unchanged.
 
 ## Recovery and platform requirements
 
-Admissions, replacement ordering, cancellation and delivery receipts survive restart. Replacement waits for application
-cancellation acknowledgment, not a closed stream. Passive channel context goes through `record`, never executable turns;
-known deliveries are not copied back into history.
+Admissions, cancellation and delivery receipts survive restart. Delivery, cancellation or failure closes a request;
+timeouts and failed cancellation never hold the queue. Failure does not prove the worker stopped. Passive context uses
+`record`, never executable turns; known deliveries are not copied back into history.
 
-Presentation and capability sends share an ordered outbox. Expired unsent reservations can be reclaimed; attempted sends
-remain uncertain and are not blindly resent. Edits/deletes require request-owned messages; reactions also permit the
-inquiry. External mutations are not generally exactly-once.
+Presentation and capability sends share receipts, not queued batches. Each message is reserved immediately before
+sending; unacknowledged sends are uncertain and never automatically resent. Independent requests do not block one
+another's sends. Edits/deletes require request-owned messages; reactions also permit the inquiry. External mutations are
+not exactly-once.
 
 Nonpersistent bodies/details remain in RAM; only control/order/receipt metadata is retained. Lost temporary input or
 outcomes cannot be replayed. Observation cancellation does not kill accepted workers or extend deadlines/grants.

@@ -98,7 +98,7 @@ export async function registerCommand(
         description: "Queue an inquiry or manage requests",
         options: [
           { type: 1, name: "add", description: "Run an inquiry after current work", options },
-          { type: 1, name: "list", description: "List your waiting, active or detached requests" },
+          { type: 1, name: "list", description: "List your waiting or active requests" },
           {
             type: 1,
             name: "abort",

@@ -252,13 +252,7 @@ export async function runConnector({ token, config }: { token: string; config: C
       if (subcommand === "list") {
         return requests.length
           ? requests.map((item) => {
-            const state = item.abort
-              ? "interrupting"
-              : observations.has(item.id)
-              ? "active"
-              : item.facts.detached
-              ? "detached"
-              : "queued";
+            const state = item.abort ? "interrupting" : observations.has(item.id) ? "active" : "queued";
             return `${item.id} · ${state}`;
           }).join("\n").slice(0, 2000)
           : "Queue is empty.";
@@ -421,7 +415,6 @@ export async function runConnector({ token, config }: { token: string; config: C
     drain();
   });
   gateway.on(WebSocketShardEvents.Resumed, drain);
-  setInterval(drain, 30000);
   await gateway.connect();
 }
 
@@ -464,24 +457,6 @@ async function execute(
         }),
       );
       store.event(admission.id, "cancelled", receipt);
-      return;
-    }
-    if (!admission.persistent && admission.facts.invocation_attempted) {
-      const rows = z.array(z.object({ request: z.string(), run: Id, state: z.string() })).parse(
-        await runAgent({ ...invocation, input: JSON.stringify({ request: admission.id }), entry: "pending" }),
-      );
-      const row = rows.find((item) => item.request === admission.id);
-      if (!row) throw new Error("Temporary acceptance is uncertain; inspect before replacement");
-      if (row.state === "cancelled") store.event(admission.id, "cancelled", { run: row.run });
-      else if (["done", "failed"].includes(row.state)) {
-        store.event(admission.id, "failure", { code: "TemporaryOutcomeUnavailable", stage: "request.status" });
-      } else {
-        store.event(admission.id, "detached", {
-          code: "TemporaryDetached",
-          stage: "request.status",
-          retryAt: Date.now() + 30000,
-        });
-      }
       return;
     }
     if (admission.input === null) throw new Error("Temporary input is unavailable");
@@ -579,38 +554,31 @@ async function execute(
           console.error(formatDiagnostic(value, admission.id));
         } else {
           stage = "message.present";
-          await store.present(admission.id, [event.value], context.channel, api, signal, event.type === "result");
+          await store.present(admission.id, [event.value], context.channel, api, signal);
           stage = "request.observe";
         }
       },
     });
+    if (!store.last(admission.id, "application_accepted")) throw new Error("Missing application admission");
     store.event(admission.id, "delivered");
   } catch (error) {
     const timeout = signal.aborted && signal.reason?.name === "TimeoutError";
     if (signal.aborted && !timeout || !abort && store.last(admission.id, "abort_requested")) return;
     const branch = store.last<{ branch: number }>(admission.id, "application_accepted")?.branch;
     const failure = diagnostic(error);
-    store.event(
-      admission.id,
-      abort ||
-        timeout && policy && store.last(admission.id, "invocation_attempted") && Date.now() < admission.grantExpiresAt
-        ? "detached"
-        : "failure",
-      { stage, branch, retryAt: Date.now() + 30000, code: failure.code },
-      failure,
-    );
+    store.event(admission.id, "failure", { stage, branch, code: failure.code }, failure);
     console.error(
       `${formatDiagnostic(failure, admission.id, stage)}\nInspect with: agc incident ${admission.id} ${
         JSON.stringify(config.directory)
       } --debug`,
     );
     if (!abort && (branch === undefined || timeout)) {
-      await api.channels.createMessage(context.channel, {
-        content: `Request ${timeout ? "detached" : "failed"}: ${
+      void api.channels.createMessage(context.channel, {
+        content: `Request failed: ${
           String(error instanceof Error ? error.message : error).slice(0, 1200)
         }\n-# incident ${admission.id}`,
         allowed_mentions: { parse: [] },
-      }).catch(console.error);
+      }, { signal: AbortSignal.timeout(config.limits.stop_ms) }).catch(console.error);
     }
   } finally {
     clearInterval(typing);

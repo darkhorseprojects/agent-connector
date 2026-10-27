@@ -2,9 +2,7 @@ import { z } from "zod";
 import { deriveThreadTitle, splitDiscordMessages } from "./format.ts";
 
 const Id = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
-const Frame = z.object({
-  type: z.enum(["start", "display", "result"]),
-  final: z.literal(true).optional(),
+const Frame = z.strictObject({
   kind: z.string(),
   run: Id,
   branch: Id,
@@ -12,55 +10,45 @@ const Frame = z.object({
   prompt: Id.nullable(),
   related: Id.nullable(),
   status: z.string(),
-  execution: z.string(),
+  request: z.string().min(1),
   persist: z.boolean(),
   sequence: Id,
-  event: Id.nullable(),
-  world: z.object({ path: z.string(), blob: z.string(), ref: z.string().nullish(), revision: z.string().nullish() }),
-  root: z.boolean(),
-  body: z.string().nullish(),
-  language: z.string().regex(/^[a-z0-9_+-]+$/).nullish(),
+  world: z.strictObject({ path: z.string(), blob: z.string(), ref: z.string().nullish() }),
+  body: z.string(),
 });
-export function render(value: unknown, terminal = false) {
+export function render(value: unknown) {
   const frame = Frame.parse(value);
-  if (terminal ? frame.type !== "result" || !frame.final : frame.type === "result") {
-    throw new Error("result requires final terminal delivery");
-  }
-  if (frame.type !== "display" || !frame.body?.trim()) return { frame, messages: [] };
-  const label = frame.persist ? `#${frame.event}` : `local ${frame.sequence}`;
+  if (!frame.body.trim()) return { frame, messages: [] };
+  const model = frame.prompt !== null;
+  const point = frame.prompt ?? frame.sequence;
+  const label = frame.persist ? `#${point}` : `local ${point}`;
   const origin = [
     `${frame.world.path}@${frame.world.blob.slice(0, 7)}`,
     frame.world.ref?.replace(/^refs\/heads\//, ""),
   ]
     .filter(Boolean).map((part) => deriveThreadTitle(part!, 48).replace(/[\\`*_~|[\]<>]/g, "\\$&")).join(" · ");
-  const kind = new Map([
-    ["code-admission", "code"],
-    ["tool-result", "tool result"],
-    ["tool-ambiguity", "tool"],
-    ["completed", "result"],
-    ["model-outcome", "model"],
-  ]).get(frame.kind) ?? frame.kind;
+  const kind = model ? "model" : frame.kind.replaceAll("-", " ");
   const footer = "-# " + [
     `call ${frame.branch}${frame.caller ? ` ← ${frame.caller}` : ""}`,
     frame.kind === "summary" ? frame.body : `${kind} ${label}`,
     frame.related && `→ ${frame.persist ? "#" : "local "}${frame.related}`,
-    !["complete", "tools"].includes(frame.status) && frame.status,
-    frame.prompt && `${frame.persist ? "prompt #" : "local prompt "}${frame.prompt}`,
+    !model && !["complete", "tools"].includes(frame.status) && frame.status,
     origin,
     !frame.persist && "temporary",
-    (frame.kind === "error" || frame.status === "failed") && `incident ${frame.execution.split("/")[0]}`,
+    (frame.kind === "error" || frame.status === "failed") && `incident ${frame.request}`,
   ].filter(Boolean).join(" · ");
+  const maximum = 2000 - footer.length - 2;
   const parts = frame.kind === "summary" ? [{ content: "" }] : splitDiscordMessages(
     frame.body,
-    2000 - footer.length - ` · ${frame.body.length}/${frame.body.length}`.length - 2,
-    frame.language ?? undefined,
+    maximum,
+    frame.kind === "code-admission" ? "janet" : frame.kind === "tool-result" ? "text" : undefined,
   );
+  if (frame.status === "streaming" && parts.at(-1)?.content.length !== maximum) parts.pop();
   return {
     frame,
     messages: parts.map((part, index) => ({
-      content: [part.content, footer + (parts.length > 1 ? ` · ${index + 1}/${parts.length}` : "")]
-        .filter(Boolean).join("\n\n"),
-      key: `${frame.execution}:${frame.sequence}:body:${index}`,
+      content: [part.content, footer].filter(Boolean).join("\n\n"),
+      key: `${frame.request}/${frame.branch}:${point}:body:${index}`,
       persistent: frame.persist,
     })),
   };
