@@ -123,12 +123,6 @@ export class Store {
             AND (p.replacing OR json_type(p.facts,'$.preparation_started') IS NOT NULL)
           GROUP BY p.id;
       END;
-      CREATE VIEW queue AS WITH ranked AS (
-        SELECT *,row_number() OVER (PARTITION BY lane ORDER BY replacing DESC,length(message),message,sequence) position
-        FROM request_rows WHERE is_open
-      ) SELECT r.*,id||iif(abort,':abort','') observation_key,
-        (abort OR position=1 AND NOT EXISTS(SELECT 1 FROM request_rows b WHERE b.is_open AND b.abort
-          AND b.policy=r.policy AND b.member=r.member AND (b.channel=r.channel OR b.destination=r.channel))) ready FROM ranked r;
       CREATE TABLE cursors(source TEXT PRIMARY KEY,message TEXT NOT NULL) STRICT;
       CREATE TABLE capabilities (
         scope TEXT PRIMARY KEY,request TEXT NOT NULL UNIQUE REFERENCES requests(id),maximum_bytes INTEGER NOT NULL
@@ -354,9 +348,18 @@ export class Store {
       WHERE is_open AND persistent=0 AND json_type(facts,'$.invocation_attempted') IS NULL
       AND json_type(facts,'$.abort_requested') IS NULL AND id NOT IN (SELECT value FROM json_each(?))`)
       .run(JSON.stringify([...this.#temporary.keys()]));
-    return this.#db.prepare(`SELECT record,ready,abort,observation_key FROM queue
+    return this.#db.prepare(`WITH ranked AS (
+      SELECT *,row_number() OVER (PARTITION BY lane ORDER BY
+        (json_type(facts,'$.preparation_started') IS NOT NULL) DESC,replacing DESC,sequence) position
+      FROM request_rows WHERE is_open OR abort AND json_type(facts,'$.cancelled') IS NULL
+    ) SELECT record,abort,id||iif(abort,':abort','') observation_key,
+      CASE WHEN abort THEN (SELECT kind FROM request_events
+        WHERE request=r.id AND kind IN ('abort_requested','failure') ORDER BY id DESC LIMIT 1)='abort_requested'
+      ELSE position=1 AND NOT EXISTS(SELECT 1 FROM ranked b WHERE b.abort
+        AND b.policy=r.policy AND b.member=r.member AND (b.channel=r.channel OR b.destination=r.channel)) END ready
+      FROM ranked r
       WHERE :policy IS NULL OR policy=:policy AND member=:member AND (channel=:channel OR destination=:channel)
-      ORDER BY replacing DESC,length(message),message,sequence`)
+      ORDER BY replacing DESC,sequence`)
       .all({ policy: context?.policy ?? null, member: context?.member ?? null, channel: context?.channel ?? null }).map(
         (row) => {
           const request: Request = JSON.parse(row.record as string);

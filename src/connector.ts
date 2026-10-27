@@ -18,7 +18,7 @@ import { ByteSliceStream } from "@std/streams/byte-slice-stream";
 import { z } from "zod";
 import { diagnostic, formatDiagnostic, runAgent } from "./agent.ts";
 import { type ConnectorConfig, invocationConfig, optionValues } from "./config.ts";
-import { deriveThreadTitle } from "./discord/format.ts";
+import { deriveThreadTitle, splitDiscordMessages } from "./discord/format.ts";
 import { route, selectPolicy } from "./route.ts";
 import { type Request, Store } from "./store.ts";
 
@@ -234,20 +234,32 @@ export async function runConnector({ token, config }: { token: string; config: C
           }`
           : `Prompt #${point} · ${action}`;
         if (editing) return content;
-        const text = action === "render" ? result.request!.body : result.source ?? JSON.stringify(value, null, 2);
+        const text = action === "world"
+          ? z.string().parse(result.source)
+          : action === "render"
+          ? result.request!.body
+          : JSON.stringify(value, null, 2);
         const data = new TextEncoder().encode(text);
         if (data.length > config.limits.rpc_bytes) {
           throw new Error("Inspection exceeds rpc_bytes; increase the configured limit.");
         }
+        const messages = action === "world" ? splitDiscordMessages(text, 2000 - content.length - 1, "clojure") : [];
         await api.interactions.editReply(source.application_id, source.token, {
-          content,
-          files: [{
-            name: action === "world" ? "world.janet" : `${action}-${point}.json`,
+          content: content + (action === "world" ? `\n${messages.shift()!.content}` : ""),
+          files: action === "world" ? [] : [{
+            name: `${action}-${point}.json`,
             data,
-            contentType: action === "world" ? "text/plain; charset=utf-8" : "application/json; charset=utf-8",
+            contentType: "application/json; charset=utf-8",
           }],
           allowed_mentions: { parse: [] },
         });
+        for (const message of messages) {
+          await api.interactions.followUp(source.application_id, source.token, {
+            ...message,
+            flags: MessageFlags.Ephemeral,
+            allowed_mentions: { parse: [] },
+          });
+        }
       } finally {
         observations.delete(source.id);
         drain();
@@ -260,7 +272,11 @@ export async function runConnector({ token, config }: { token: string; config: C
       if (subcommand === "list") {
         return requests.length
           ? requests.map((item) => {
-            const state = item.abort ? "interrupting" : observations.has(item.id) ? "active" : "queued";
+            const state = item.abort
+              ? item.facts.failure && !observations.has(item.observationKey) ? "paused; retry /abort" : "interrupting"
+              : observations.has(item.id)
+              ? "active"
+              : "queued";
             return `${item.id} · ${state}`;
           }).join("\n").slice(0, 2000)
           : "Queue is empty.";
@@ -571,14 +587,15 @@ async function execute(
     const branch = store.last<{ branch: number }>(admission.id, "application_accepted")?.branch;
     const failure = diagnostic(error);
     store.event(admission.id, "failure", { stage, branch, code: failure.code }, failure);
+    if (!abort && store.last(admission.id, "invocation_attempted")) store.event(admission.id, "abort_requested");
     console.error(
       `${formatDiagnostic(failure, admission.id, stage)}\nInspect with: agc incident ${admission.id} ${
         JSON.stringify(config.directory)
       } --debug`,
     );
-    if (!store.last(admission.id, "application_failed")) {
+    if (abort || !store.last(admission.id, "application_failed")) {
       await api.channels.createMessage(context.channel, {
-        content: `Request failed: ${
+        content: `${abort ? "Interruption failed; lane paused. Retry /abort." : "Request failed:"} ${
           String(error instanceof Error ? error.message : error).slice(0, 1200)
         }\n-# incident ${admission.id}`,
         allowed_mentions: { parse: [] },

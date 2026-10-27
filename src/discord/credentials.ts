@@ -126,7 +126,7 @@ export async function registerCommand(
             {
               type: 1,
               name: "view",
-              description: "Download the current world or a historical snapshot",
+              description: "Show the current world or a historical snapshot",
               options: [{ type: 4, name: "point", description: "Historical event ID", min_value: 1 }],
             },
             ...(exposed.some((agent) => agent.user)

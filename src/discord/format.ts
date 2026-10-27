@@ -2,6 +2,9 @@ import { fromMarkdown } from "mdast-util-from-markdown";
 
 export function splitDiscordMessages(text: string, maximum = 2000, language?: string) {
   if (!Number.isSafeInteger(maximum) || maximum < 64) throw new RangeError("maximum must be an integer of at least 64");
+  if (text === "" && language !== undefined) {
+    return [{ content: `\`\`\`${language === "janet" ? "clojure" : language.slice(0, 32)}\n\n\`\`\`` }];
+  }
   const sections: { text: string; language?: string; quote?: boolean }[] = [];
   if (language !== undefined) sections.push({ text, language });
   else {

@@ -70,16 +70,16 @@ grants.
 
 ## Discord behavior
 
-- Messages and `/agent` interrupt current work here; `/queue add` queues FIFO. `/queue list`, `/queue abort request`,
-  and `/abort` manage admissions.
+- Messages and `/agent` interrupt current work here; `/queue add` queues FIFO by admission without interrupting. Waiting
+  queued requests survive replacements. `/queue list`, `/queue abort request`, and `/abort` manage admissions.
 - `/agent` options without a prompt update in-memory member/channel defaults; `/reset` restores YAML settings, not
   history or world files.
 - A standalone `janet` fence selects allowlisted direct execution. Historical fences and surrounding prose are never
   evaluated.
-- `/world view [point]` downloads current or historical source. `/world save message`, `/world discard`, and
-  `/world switch commit` control the current world without call IDs. Editing requires direct-execution authority;
-  viewing requires inspection or direct-execution authority. Switch requires saved/discarded changes; saving after
-  rewind forks automatically. `/save` is removed.
+- `/world view [point]` shows current or historical source in ephemeral `clojure` code blocks. `/world save message`,
+  `/world discard`, and `/world switch commit` control the current world without call IDs. Editing requires
+  direct-execution authority; viewing requires inspection or direct-execution authority. Switch requires saved/discarded
+  changes; saving after rewind forks automatically. `/save` is removed.
 - `/views point` downloads recorded memory windows; `/render point` downloads the exact provider request. Both require
   `discord.inspect` and stay ephemeral.
 
@@ -97,9 +97,10 @@ repeated. Stderr is not subject to a cumulative per-frame byte limit. Discord hi
 
 ## Recovery and platform requirements
 
-Admissions, cancellation and delivery receipts survive restart. Delivery, cancellation or failure closes a request;
-timeouts and failed cancellation never hold the queue. Failure does not prove the worker stopped. Passive context uses
-`record`, never executable turns; known deliveries are not copied back into history.
+Admissions, cancellation and delivery receipts survive restart. Failed observations request cancellation before the lane
+advances. Failed cancellation pauses the lane until `/abort` or `/queue abort request` succeeds; failure does not prove
+the worker stopped. Passive context uses `record`, never executable turns; known deliveries are not copied back into
+history.
 
 Presentation and capability sends share receipts, not queued batches. Each message is reserved immediately before
 sending; unacknowledged sends are uncertain and never automatically resent. Independent requests do not block one
