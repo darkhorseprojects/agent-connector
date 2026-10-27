@@ -12,6 +12,7 @@ type Facts = Partial<{
   preparation_started: Record<string, never>;
   invocation_attempted: Record<string, never>;
   application_accepted: { run: number; branch: number };
+  application_failed: Record<string, never>;
   abort_requested: { replacement?: string; member?: string };
   cancelled: { run?: number; state?: "cancelled" | "completed" };
   delivered: Record<string, never>;
@@ -254,6 +255,7 @@ export class Store {
         if (!accepted) this.event(request, "application_accepted", { run: frame.run, branch: frame.branch });
       }
       await this.deliver(request, parts, channel, api, signal);
+      if (frame.caller === null && frame.kind === "error") this.event(request, "application_failed");
     }
   }
 
@@ -274,7 +276,7 @@ export class Store {
           SELECT id,'delivery_attempt',CASE WHEN persistent=1 AND json_extract(:data,'$.persistent')
             THEN json(:data) ELSE json_remove(:data,'$.content') END FROM requests
           WHERE id=:request AND is_open AND json_type(facts,'$.abort_requested') IS NULL
-            AND (SELECT count(*) FROM request_events WHERE request=:request AND kind='delivery_attempt')<:maximum
+            AND (:maximum=0 OR (SELECT count(*) FROM request_events WHERE request=:request AND kind='delivery_attempt')<:maximum)
           ON CONFLICT DO NOTHING RETURNING id`).get({
           request,
           maximum: this.config.limits.output_messages,
@@ -283,7 +285,17 @@ export class Store {
         id = reserved?.id ?? this.#db.prepare(
           "SELECT id FROM request_events WHERE request=? AND kind='delivery_attempt' AND json_extract(data,'$.key')=?",
         ).get(request, message.key)?.id;
-        if (id === undefined) throw new Error("Request closed or configured message limit exceeded");
+        if (id === undefined) {
+          const open = this.#db.prepare(
+            "SELECT id FROM requests WHERE id=? AND is_open AND json_type(facts,'$.abort_requested') IS NULL",
+          ).get(request);
+          throw new AgentError(
+            open ? "OutputMessageLimit" : "RequestClosed",
+            open
+              ? `output_messages=${this.config.limits.output_messages} exhausted; set 0 for unlimited`
+              : "Request closed",
+          );
+        }
         if (reserved) {
           this.#db.prepare("INSERT INTO sending(id,expires) VALUES(?,?)")
             .run(id, Date.now() + this.config.limits.stop_ms);

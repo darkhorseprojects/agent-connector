@@ -118,22 +118,40 @@ export async function registerCommand(
           options: [{ type: 4, name: "point", description: "Model-admission event ID", required: true, min_value: 1 }],
         }))
         : []),
-      ...(exposed.some((agent) => agent.user)
+      ...(exposed.some((agent) => agent.inspect || agent.user)
         ? [{
-          name: "save",
-          description: "Save a world source file with your own permission",
+          name: "world",
+          description: "Inspect, save, discard, or rewind the current world",
           options: [
-            { type: 3, name: "message", description: "Git commit message", required: true, max_length: 2048 },
             {
-              type: 4,
-              name: "call",
-              description: "Call whose world source should be saved",
-              required: true,
-              min_value: 1,
+              type: 1,
+              name: "view",
+              description: "Download the current world or a historical snapshot",
+              options: [{ type: 4, name: "point", description: "Historical event ID", min_value: 1 }],
             },
-            { type: 3, name: "branch", description: "Destination branch", max_length: 256 },
-            { type: 3, name: "merge", description: "World source branch to merge", max_length: 256 },
-            { type: 5, name: "push", description: "Push to the granted remote" },
+            ...(exposed.some((agent) => agent.user)
+              ? [
+                {
+                  type: 1,
+                  name: "save",
+                  description: "Commit changes; rewound worlds fork automatically",
+                  options: [{
+                    type: 3,
+                    name: "message",
+                    description: "Commit message",
+                    required: true,
+                    max_length: 2048,
+                  }],
+                },
+                { type: 1, name: "discard", description: "Restore the last saved commit" },
+                {
+                  type: 1,
+                  name: "switch",
+                  description: "Switch to a commit; save or discard changes first",
+                  options: [{ type: 3, name: "commit", description: "Git commit or revision", required: true }],
+                },
+              ]
+              : []),
           ],
         }]
         : []),

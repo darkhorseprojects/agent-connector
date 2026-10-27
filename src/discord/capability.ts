@@ -9,7 +9,7 @@ const Request = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("context") }),
   z.strictObject({
     type: z.literal("listMessages"),
-    limit: z.number().int().min(1).max(50).optional(),
+    limit: z.number().int().min(1).max(100).optional(),
     before: Id.optional(),
   }),
   z.strictObject({ type: z.literal("getMessage"), message: Id }),
@@ -37,15 +37,11 @@ export async function discord(
         limit: request.limit ?? 20,
         before: request.before,
       }, { signal });
-      return messages.map((item) => {
-        const content = item.content.slice(0, 300);
-        return {
-          id: item.id,
-          author: { id: item.author.id, username: item.author.username },
-          content: /[\uD800-\uDBFF]$/.test(content) ? content.slice(0, -1) : content,
-          truncated: content.length < item.content.length,
-        };
-      });
+      return messages.map(({ id, author, content }) => ({
+        id,
+        author: { id: author.id, username: author.username },
+        content,
+      }));
     }
     case "getMessage":
       return await api.channels.getMessage(context.channel, request.message, { signal });

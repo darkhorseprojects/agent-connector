@@ -39,7 +39,7 @@ const Root = z.strictObject({
     observation_ms: Positive.default(600000),
     stop_ms: Positive,
     rpc_bytes: Positive.default(8388608),
-    output_messages: Positive.default(32),
+    output_messages: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0),
     grant_lifetime_ms: Positive.max(2147483647),
   }),
   agents: z.record(Text.regex(/^[a-z0-9_-]{1,32}$/), AgentSource),

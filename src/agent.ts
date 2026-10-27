@@ -90,10 +90,7 @@ export async function runAgent(options: {
   const signal = AbortSignal.any([failure.signal, ...(options.signal ? [options.signal] : [])]);
   const writing = ReadableStream.from([request]).pipeTo(child.stdin, { signal }).catch((error) => failure.abort(error));
   const logs = (async () => {
-    let bytes = 0;
     for await (const text of child.stderr.pipeThrough(new TextDecoderStream(), { signal })) {
-      bytes += encoder.encode(text).length;
-      if (bytes > agent.limits.frameBytes) throw new AgentError("StderrTooLarge", "stderr exceeds frameBytes");
       if (options.observe) await options.observe({ type: "stderr", text });
       else console.error(stripVTControlCharacters(text));
     }

@@ -26,7 +26,7 @@
 
 (each [name operation fields help]
   [["context" "context" [] "(discord/context) — Return the current Discord context."]
-   ["list-messages" "listMessages" [:limit :before] "(discord/list-messages limit before) — List message excerpts (up to 300 UTF-16 code units each). limit is 1–50 (nil selects 20); before is a message ID or nil."]
+   ["list-messages" "listMessages" [:limit :before] "(discord/list-messages limit before) — List full messages. limit is 1–100 (nil selects 20); before is a message ID or nil."]
    ["get-message" "getMessage" [:message] "(discord/get-message id) — Return a message from the current channel."]
    ["create-message" "createMessage" [:content] "(discord/create-message text) — Send text (1–2000 Unicode code points) to the current channel; return {:id string}."]
    ["edit-message" "editMessage" [:message :content] "(discord/edit-message id text) — Edit a message created by this request."]

@@ -76,8 +76,10 @@ grants.
   history or world files.
 - A standalone `janet` fence selects allowlisted direct execution. Historical fences and surrounding prose are never
   evaluated.
-- `/save message call` saves the selected call's source with optional branch/merge/push settings; Zinc's grants remain
-  authoritative.
+- `/world view [point]` downloads current or historical source. `/world save message`, `/world discard`, and
+  `/world switch commit` control the current world without call IDs. Editing requires direct-execution authority;
+  viewing requires inspection or direct-execution authority. Switch requires saved/discarded changes; saving after
+  rewind forks automatically. `/save` is removed.
 - `/views point` downloads recorded memory windows; `/render point` downloads the exact provider request. Both require
   `discord.inspect` and stay ephemeral.
 
@@ -85,7 +87,13 @@ Zinc presents only through stdout records identified by `kind`; return values ar
 splits stream during generation; the unfinished tail waits. Footers retain stable prompt/world coordinates, code fences
 stay closed, and Janet uses Discord's `clojure` alias. Temporary coordinates are local; reranking stays hidden. Delivery
 completion requires a PA terminal result, EOF and successful worker exit. Early text is provisional; stderr is drained.
-Deploy matching Zinc and Connector; their existing contract identifier and schema versions are unchanged.
+Deploy matching Zinc and Connector. Their contract and presentation versions are unchanged; Zinc upgrades its history
+database to version 2. Stop its workers and back up history before upgrading.
+
+`limits.output_messages` defaults to `0` (unlimited); finite budgets remain supported. Delivery failures after admission
+are reported in Discord with an incident ID, even when the output budget is exhausted. A delivered root error is not
+repeated. Stderr is not subject to a cumulative per-frame byte limit. Discord history reads return full messages, up to
+100 per page.
 
 ## Recovery and platform requirements
 

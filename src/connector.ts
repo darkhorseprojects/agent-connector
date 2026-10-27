@@ -136,6 +136,7 @@ export async function runConnector({ token, config }: { token: string; config: C
       : [];
     const args = Object.fromEntries(fields.flatMap((item) => "value" in item ? [[item.name, item.value]] : []));
     const action = command ? source.data.name : "message";
+    const subcommand = command ? source.data.options?.[0]?.name : undefined;
     if (command && source.type === InteractionType.ApplicationCommandAutocomplete) {
       if (!policy || !["agent", "queue"].includes(action)) {
         await api.interactions.createAutocompleteResponse(source.id, source.token, { choices: [] });
@@ -196,15 +197,19 @@ export async function runConnector({ token, config }: { token: string; config: C
       if (command) throw new Error("This command is not configured here.");
       return;
     }
-    if (command && ["views", "render"].includes(action)) {
-      if (!policy.inspect) throw new Error("Prompt inspection is not granted here.");
+    if (command && ["views", "render", "world"].includes(action)) {
+      const editing = action === "world" && subcommand !== "view";
+      const permitted = policy.user?.members.includes(member);
+      if (editing ? !permitted : !policy.inspect && !(action === "world" && permitted)) {
+        throw new Error(editing ? "World editing is not granted to you here." : "Inspection is not granted here.");
+      }
       if (
         [...observations.values()].filter((item) => !item.abort && !item.controller.signal.aborted).length >=
           config.concurrency
       ) {
         throw new Error("All observation slots are occupied; retry shortly.");
       }
-      const point = Id.parse(args.point);
+      const point = args.point === undefined ? undefined : Id.parse(args.point);
       const controller = new AbortController();
       observations.set(source.id, { abort: false, controller });
       try {
@@ -212,31 +217,35 @@ export async function runConnector({ token, config }: { token: string; config: C
           agent: policy,
           context,
           entry: action,
-          input: JSON.stringify({ event: point }),
+          input: JSON.stringify(action === "world" ? { ...args, action: subcommand } : { event: Id.parse(point) }),
+          view: editing ? "user" : "agent",
           signal: AbortSignal.any([controller.signal, AbortSignal.timeout(config.limits.observation_ms)]),
         });
         const result = z.object({
-          event: Id,
           request: z.object({ method: z.string(), url: z.string(), body: z.string() }).optional(),
-          views: z.object({
-            chronological: z.object({ records: z.array(z.unknown()) }),
-            semantic: z.object({ records: z.array(z.unknown()), candidates: z.array(z.unknown()), cutoff: z.number() }),
-          }).optional(),
+          source: z.string().optional(),
+          base: z.string().optional(),
+          ref: z.string().optional(),
+          dirty: z.boolean().optional(),
         }).parse(value);
-        const text = action === "render" ? result.request!.body : JSON.stringify(value, null, 2);
+        const content = action === "world"
+          ? `World ${subcommand} · ${result.ref} @ ${result.base?.slice(0, 7)}${
+            result.dirty ? " · unsaved changes" : ""
+          }`
+          : `Prompt #${point} · ${action}`;
+        if (editing) return content;
+        const text = action === "render" ? result.request!.body : result.source ?? JSON.stringify(value, null, 2);
         const data = new TextEncoder().encode(text);
         if (data.length > config.limits.rpc_bytes) {
           throw new Error("Inspection exceeds rpc_bytes; increase the configured limit.");
         }
         await api.interactions.editReply(source.application_id, source.token, {
-          content: action === "render"
-            ? `${result.request!.method} ${result.request!.url}\nExact request body · prompt #${point}`
-            : `Prompt #${point} · chronological: ${result.views!.chronological.records.length} nodes · semantic: ${
-              result.views!.semantic.records.length
-            }/${result.views!.semantic.candidates.length} candidates · cutoff ${
-              result.views!.semantic.cutoff
-            }\nRecorded window text, source ranges, IDs and scores are in the JSON.`,
-          files: [{ name: `${action}-${point}.json`, data, contentType: "application/json; charset=utf-8" }],
+          content,
+          files: [{
+            name: action === "world" ? "world.janet" : `${action}-${point}.json`,
+            data,
+            contentType: action === "world" ? "text/plain; charset=utf-8" : "application/json; charset=utf-8",
+          }],
           allowed_mentions: { parse: [] },
         });
       } finally {
@@ -246,7 +255,6 @@ export async function runConnector({ token, config }: { token: string; config: C
       return;
     }
     const session = JSON.stringify([context.application, context.policy, member, context.channel]);
-    const subcommand = command && action === "queue" ? source.data.options?.[0]?.name : undefined;
     if (action === "abort" || action === "queue" && subcommand !== "add") {
       const requests = store.open(context);
       if (subcommand === "list") {
@@ -312,16 +320,6 @@ export async function runConnector({ token, config }: { token: string; config: C
         if (!code.trim()) throw new Error("The Janet block is empty.");
         view = "user";
       }
-    }
-    if (action === "save") {
-      if (!Number.isSafeInteger(args.call) || Number(args.call) < 1) {
-        throw new Error("Choose the call whose world you want to save.");
-      }
-      view = "user";
-      const settings = Object.entries(args).filter(([name]) => ["call", "branch", "merge", "push"].includes(name))
-        .map(([name, value]) => `:${name} ${JSON.stringify(value)}`);
-      const message = z.string().trim().min(1).max(2048).parse(args.message);
-      code = `(save ${JSON.stringify(message)} {${settings.join(" ")}})`;
     }
     if (view === "user") {
       if (!policy.user?.members.includes(member)) throw new Error("Direct execution is not granted to you here.");
@@ -391,7 +389,7 @@ export async function runConnector({ token, config }: { token: string; config: C
           else if (
             source.type === InteractionType.ApplicationCommand &&
             source.data.type === ApplicationCommandType.ChatInput &&
-            ["agent", "queue", "reset", "save", "abort", "views", "render"].includes(source.data.name)
+            ["agent", "queue", "reset", "world", "abort", "views", "render"].includes(source.data.name)
           ) {
             await api.interactions.defer(source.id, source.token, { flags: MessageFlags.Ephemeral });
             let content;
@@ -407,6 +405,12 @@ export async function runConnector({ token, config }: { token: string; config: C
       }
     } catch (error) {
       console.error(formatDiagnostic(diagnostic(error)));
+      if (packet.t === GatewayDispatchEvents.MessageCreate) {
+        await api.channels.createMessage(packet.d.channel_id, {
+          content: `Request rejected: ${String(error).slice(0, 1600)}`,
+          allowed_mentions: { parse: [] },
+        }).catch(console.error);
+      }
     }
   });
   gateway.on(WebSocketShardEvents.Error, console.error);
@@ -572,8 +576,8 @@ async function execute(
         JSON.stringify(config.directory)
       } --debug`,
     );
-    if (!abort && (branch === undefined || timeout)) {
-      void api.channels.createMessage(context.channel, {
+    if (!store.last(admission.id, "application_failed")) {
+      await api.channels.createMessage(context.channel, {
         content: `Request failed: ${
           String(error instanceof Error ? error.message : error).slice(0, 1200)
         }\n-# incident ${admission.id}`,
