@@ -87,8 +87,8 @@ Zinc presents only through stdout records identified by `kind`; return values ar
 splits stream during generation; the unfinished tail waits. Footers retain stable prompt/world coordinates, code fences
 stay closed, and Janet uses Discord's `clojure` alias. Temporary coordinates are local; reranking stays hidden. Delivery
 completion requires a PA terminal result, EOF and successful worker exit. Early text is provisional; stderr is drained.
-Deploy matching Zinc and Connector. Their contract and presentation versions are unchanged; Zinc upgrades its history
-database to version 2. Stop its workers and back up history before upgrading.
+Deploy matching 0.2.0 Zinc and Connector. All schemas remain 1. Preserve incompatible databases and provision fresh
+stores; there is no migration.
 
 `limits.output_messages` defaults to `0` (unlimited); finite budgets remain supported. Delivery failures after admission
 are reported in Discord with an incident ID, even when the output budget is exhausted. A delivered root error is not

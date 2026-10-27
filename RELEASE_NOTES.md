@@ -8,5 +8,5 @@
   requests.
 - Stderr is no longer capped by cumulative frame bytes. Discord history reads return full messages, up to 100 per page.
 - Admission, ownership, delivery receipts and detached worker lifetime remain unchanged.
-- Deploy matching Zinc; stop workers and back up history before its version-2 database upgrade. PA wire, presentation,
-  ac.yaml and Connector ledger versions remain 1.
+- Deploy matching 0.2.0 Zinc. All schemas remain 1; preserve incompatible databases and provision fresh stores without
+  migration.
