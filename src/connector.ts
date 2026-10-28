@@ -17,7 +17,8 @@ import {
 import { ByteSliceStream } from "@std/streams/byte-slice-stream";
 import { z } from "zod";
 import { diagnostic, formatDiagnostic, runAgent } from "./agent.ts";
-import { type ConnectorConfig, invocationConfig, optionValues } from "./config.ts";
+import { type ConnectorConfig, invocationConfig, optionValues, parseConfig } from "./config.ts";
+import { join } from "node:path";
 import { deriveThreadTitle, splitDiscordMessages } from "./discord/format.ts";
 import { route, selectPolicy } from "./route.ts";
 import { type Request, Store } from "./store.ts";
@@ -64,6 +65,9 @@ export async function runConnector({ token, config }: { token: string; config: C
   const parents = new Map<string, string | null>();
   const observations = new Map<string, { abort: boolean; controller: AbortController }>();
   const sessions = new Map<string, Record<string, unknown>>();
+  for (const request of store.open()) {
+    if (request.persistent && request.detached && !request.abort) store.event(request.id, "observation_resumed");
+  }
 
   const drain = () => {
     let occupied = [...observations.values()].filter((item) => !item.abort && !item.controller.signal.aborted).length;
@@ -78,7 +82,9 @@ export async function runConnector({ token, config }: { token: string; config: C
       const controller = new AbortController();
       const observing = AbortSignal.any([
         controller.signal,
-        AbortSignal.timeout(abort ? config.limits.stop_ms : config.limits.observation_ms),
+        ...(abort || config.limits.observation_ms
+          ? [AbortSignal.timeout(abort ? config.limits.stop_ms : config.limits.observation_ms)]
+          : []),
       ]);
       if (!abort) {
         occupied++;
@@ -100,7 +106,15 @@ export async function runConnector({ token, config }: { token: string; config: C
     shardId: number,
   ): Promise<string | void> => {
     const command = "token" in source;
-    if (!command && (source.author.bot || source.webhook_id !== undefined)) return;
+    if (!command && source.webhook_id !== undefined) return;
+    if (!command && source.author.bot) {
+      if (!source.mentions.some((user) => user.id === config.identity.bot)) return;
+      let trusted = false;
+      for (const peer of Object.values(config.peers)) {
+        if (peer.mention && !peer.temporary && peer.bot === source.author.id) trusted = true;
+      }
+      if (!trusted) return;
+    }
     if ((await gateway.fetchStatus()).get(shardId) !== WebSocketShardStatus.Ready) {
       if (!command) return;
       if (source.type !== InteractionType.ApplicationCommandAutocomplete) {
@@ -219,11 +233,14 @@ export async function runConnector({ token, config }: { token: string; config: C
           entry: action,
           input: JSON.stringify(action === "world" ? { ...args, action: subcommand } : { event: Id.parse(point) }),
           view: editing ? "user" : "agent",
-          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(config.limits.observation_ms)]),
+          signal: AbortSignal.any([
+            controller.signal,
+            ...(config.limits.observation_ms ? [AbortSignal.timeout(config.limits.observation_ms)] : []),
+          ]),
         });
         const result = z.object({
           request: z.object({ method: z.string(), url: z.string(), body: z.string() }).optional(),
-          source: z.string().optional(),
+          bindings: z.array(z.unknown()).optional(),
           base: z.string().optional(),
           ref: z.string().optional(),
           dirty: z.boolean().optional(),
@@ -235,7 +252,7 @@ export async function runConnector({ token, config }: { token: string; config: C
           : `Prompt #${point} · ${action}`;
         if (editing) return content;
         const text = action === "world"
-          ? z.string().parse(result.source)
+          ? JSON.stringify(result.bindings ?? [], null, 2)
           : action === "render"
           ? result.request!.body
           : JSON.stringify(value, null, 2);
@@ -243,7 +260,7 @@ export async function runConnector({ token, config }: { token: string; config: C
         if (data.length > config.limits.rpc_bytes) {
           throw new Error("Inspection exceeds rpc_bytes; increase the configured limit.");
         }
-        const messages = action === "world" ? splitDiscordMessages(text, 2000 - content.length - 1, "clojure") : [];
+        const messages = action === "world" ? splitDiscordMessages(text, 2000 - content.length - 1, "janet") : [];
         await api.interactions.editReply(source.application_id, source.token, {
           content: content + (action === "world" ? `\n${messages.shift()!.content}` : ""),
           files: action === "world" ? [] : [{
@@ -276,6 +293,8 @@ export async function runConnector({ token, config }: { token: string; config: C
               ? item.facts.failure && !observations.has(item.observationKey) ? "paused; retry /abort" : "interrupting"
               : observations.has(item.id)
               ? "active"
+              : item.detached
+              ? "detached; /queue resume"
               : "queued";
             return `${item.id} · ${state}`;
           }).join("\n").slice(0, 2000)
@@ -286,6 +305,16 @@ export async function runConnector({ token, config }: { token: string; config: C
         id ? item.id === id : item.source.replace || !!item.facts.preparation_started || !!item.facts.thread_attempt
       );
       if (id && !targets.length) throw new Error("Request is not in your queue.");
+      if (subcommand === "resume") {
+        for (const item of targets) {
+          if (!item.persistent || !item.detached || item.abort) {
+            throw new Error("Only detached durable requests can reattach.");
+          }
+          store.event(item.id, "observation_resumed");
+        }
+        drain();
+        return `Reattached ${targets.length} request(s).`;
+      }
       for (const item of targets) store.event(item.id, "abort_requested", { member });
       drain();
       return targets.length
@@ -346,7 +375,10 @@ export async function runConnector({ token, config }: { token: string; config: C
       ...inputOptions,
       ...(view === "user" ? { code } : {
         text: request.input || "Describe each attached image.",
-        images: await loadImages(attachments, AbortSignal.timeout(config.limits.observation_ms)),
+        images: await loadImages(
+          attachments,
+          AbortSignal.any(config.limits.observation_ms ? [AbortSignal.timeout(config.limits.observation_ms)] : []),
+        ),
       }),
       request: id,
       author: member,
@@ -355,7 +387,7 @@ export async function runConnector({ token, config }: { token: string; config: C
     const admitted = store.admit({
       id,
       deployment: policy.deployment,
-      grantExpiresAt: Date.now() + config.limits.grant_lifetime_ms,
+      grantExpiresAt: config.limits.grant_lifetime_ms ? Date.now() + config.limits.grant_lifetime_ms : null,
       context,
       input,
       persistent: inputOptions.persist !== false,
@@ -438,7 +470,7 @@ export async function runConnector({ token, config }: { token: string; config: C
   await gateway.connect();
 }
 
-async function execute(
+export async function execute(
   admission: Request,
   config: ConnectorConfig,
   api: API,
@@ -481,6 +513,24 @@ async function execute(
     }
     if (admission.input === null) throw new Error("Temporary input is unavailable");
     const input = JSON.parse(admission.input);
+    if (admission.source.peer) {
+      const caller = admission.context.caller;
+      const directories = await Promise.all(
+        Object.values(config.peers).map(async (peer) => ({ ...peer, directory: await Deno.realPath(peer.directory) })),
+      );
+      const grant = directories.find((peer) => peer.directory === caller?.agent);
+      if (!grant || input.code && !grant.code) throw new Error("target peer authority is not granted");
+      const source = admission.source.peer.directory;
+      if (source !== caller?.agent) throw new Error("peer caller changed");
+      const origin = new Store(parseConfig(await Deno.readTextFile(join(source, "ac.yaml")), source));
+      try {
+        if (origin.authority(admission.source.peer.scope).request !== caller.request) {
+          throw new Error("peer request changed");
+        }
+      } finally {
+        origin.close();
+      }
+    }
     if (admission.source.view === "user" && !policy.user?.members.includes(context.member)) {
       throw new Error("Saved user authority revoked");
     }
@@ -553,7 +603,7 @@ async function execute(
       const head = page.at(-1)?.id ?? context.message;
       store.advance(lane, BigInt(head) > BigInt(context.message) ? head : context.message);
     }
-    const service = policy.discord ? store.grant(admission.id) : undefined;
+    const service = policy.discord || Object.keys(policy.peers).length ? store.grant(admission.id) : undefined;
     stage = "request.ready";
     typing = setInterval(() => {
       if (!signal.aborted) void api.channels.showTyping(context.channel).catch(() => {});
@@ -563,9 +613,10 @@ async function execute(
     if (store.last(admission.id, "abort_requested")) return;
     store.event(admission.id, "invocation_attempted");
     stage = "request.observe";
-    await runAgent({
+    const value = await runAgent({
       ...invocation,
-      input: admission.input,
+      input: admission.facts.invocation_attempted ? JSON.stringify({ request: admission.id }) : admission.input,
+      entry: admission.facts.invocation_attempted ? "observe" : admission.source.peer ? "self" : undefined,
       service,
       observe: async (event) => {
         if (event.type === "stderr") {
@@ -580,10 +631,15 @@ async function execute(
       },
     });
     if (!store.last(admission.id, "application_accepted")) throw new Error("Missing application admission");
-    store.event(admission.id, "delivered");
+    store.event(admission.id, "delivered", { value });
+    return value;
   } catch (error) {
     const timeout = signal.aborted && signal.reason?.name === "TimeoutError";
     if (signal.aborted && !timeout || !abort && store.last(admission.id, "abort_requested")) return;
+    if (timeout && !abort && admission.persistent) {
+      store.event(admission.id, "observation_detached");
+      return;
+    }
     const branch = store.last<{ branch: number }>(admission.id, "application_accepted")?.branch;
     const failure = diagnostic(error);
     store.event(admission.id, "failure", { stage, branch, code: failure.code }, failure);

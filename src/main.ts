@@ -1,5 +1,5 @@
 import manifest from "../deno.json" with { type: "json" };
-import { diagnostic, formatDiagnostic, materializeDiscordLibrary, runAgent } from "./agent.ts";
+import { diagnostic, formatDiagnostic, materializeLibraries, runAgent } from "./agent.ts";
 import { join, resolve } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 
@@ -7,11 +7,16 @@ async function main(): Promise<void> {
   const [command, ...args] = Deno.args.filter((value) => !["--debug", "--json"].includes(value));
   if (!command || ["help", "--help", "-h"].includes(command)) {
     console.log(
-      "Usage: agc connect [DIRECTORY]\n       agc check [DIRECTORY]\n       agc run [DIRECTORY]\n       agc incident ID [DIRECTORY] [--json]\nOptions: --debug prints full diagnostics",
+      "Usage: agc create DIRECTORY --from INSTANCE\n       agc connect [DIRECTORY]\n       agc init [DIRECTORY]\n       agc check [DIRECTORY]\n       agc run [DIRECTORY]\n       agc incident ID [DIRECTORY] [--json]\nOptions: --debug prints full diagnostics",
     );
     return;
   }
   if (["--version", "-V"].includes(command)) return console.log(manifest.version);
+  if (command === "create" && args.length === 3 && args[1] === "--from") {
+    const { createInstance } = await import("./instance.ts");
+    console.log(await createInstance(resolve(args[0]), resolve(args[2])));
+    return;
+  }
   if (command === "incident" && args.length >= 1 && args.length <= 2) {
     const { DatabaseSync } = await import("node:sqlite");
     const db = new DatabaseSync(join(resolve(args[1] ?? "."), ".agc", "requests.db"), { readOnly: true });
@@ -52,8 +57,8 @@ async function main(): Promise<void> {
     await capability(await Deno.realPath(resolve(args[0])));
     Deno.exit(Deno.exitCode);
   }
-  if (!["connect", "check", "run"].includes(command) || args.length > 1) {
-    throw new Error(`usage: agc connect|check|run [DIRECTORY]`);
+  if (!["connect", "init", "check", "run"].includes(command) || args.length > 1) {
+    throw new Error(`usage: agc connect|init|check|run [DIRECTORY]`);
   }
   const directory = resolve(args[0] ?? ".");
   if (command === "connect") await Deno.mkdir(directory, { recursive: true });
@@ -70,9 +75,7 @@ async function main(): Promise<void> {
     await Deno.writeTextFile(configPath, source, { createNew: true, mode: 0o600 });
   }
   const config = parseConfig(source, path, command === "connect");
-  if (Object.values(config.agents).some((agent) => agent.discord)) {
-    await materializeDiscordLibrary(path);
-  }
+  await materializeLibraries(path);
   for (const [name, agent] of Object.entries(config.agents)) {
     agents[name] = configureParameters(
       agent,
@@ -80,12 +83,16 @@ async function main(): Promise<void> {
         agent,
         entry: "describe",
         input: "",
-        signal: AbortSignal.timeout(config.limits.observation_ms),
+        signal: config.limits.observation_ms ? AbortSignal.timeout(config.limits.observation_ms) : undefined,
       }),
     );
+    if (command === "init") {
+      if (!agents[name].initialize) throw new Error("application does not expose instance initialization");
+      await runAgent({ agent: agents[name], entry: agents[name].initialize, input: "{}" });
+    }
     if (command === "check") console.log(`${name}: ${agent.program.sourceDir}#${agent.program.entryModule}`);
   }
-  if (command === "check") return;
+  if (["init", "check"].includes(command)) return;
   const { botInviteUrl, loadCredential, readSecret, registerCommand, saveCredential, validateToken } = await import(
     "./discord/credentials.ts"
   );

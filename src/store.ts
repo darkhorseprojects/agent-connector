@@ -15,7 +15,9 @@ type Facts = Partial<{
   application_failed: Record<string, never>;
   abort_requested: { replacement?: string; member?: string };
   cancelled: { run?: number; state?: "cancelled" | "completed" };
-  delivered: Record<string, never>;
+  delivered: { value?: unknown };
+  observation_detached: Record<string, never>;
+  observation_resumed: Record<string, never>;
   failure: { stage?: string; branch?: number; code?: string };
   thread_attempt: Record<string, never>;
   thread_ready: { channel: string };
@@ -26,7 +28,7 @@ type Facts = Partial<{
 export type Authority = {
   request: string;
   context: CapabilityContext;
-  expires: number;
+  expires: number | null;
   maximumBytes: number;
   deployment: string;
 };
@@ -34,7 +36,7 @@ export type Request = {
   facts: Facts;
   id: string;
   deployment: string;
-  grantExpiresAt: number;
+  grantExpiresAt: number | null;
   context: InvocationContext;
   input: string | null;
   persistent: boolean;
@@ -46,9 +48,16 @@ export type Request = {
     replace: boolean;
     parent?: string;
     createThread: boolean;
+    peer?: { directory: string; scope: string };
   };
 };
-export type Delivery = { content: string; key: string; persistent?: boolean };
+export type Delivery = {
+  content: string;
+  key: string;
+  persistent?: boolean;
+  mentions?: string[];
+  presentation?: { agent: string; request: string; branch: number; kind: string; event: number };
+};
 
 export class Store {
   readonly #db: DatabaseSync;
@@ -79,7 +88,7 @@ export class Store {
         context TEXT GENERATED ALWAYS AS (json_extract(admission,'$.context')) VIRTUAL NOT NULL CHECK(json_valid(context)),
         source TEXT GENERATED ALWAYS AS (json_extract(admission,'$.source')) VIRTUAL NOT NULL CHECK(json_valid(source)),
         deployment TEXT GENERATED ALWAYS AS (json_extract(admission,'$.deployment')) VIRTUAL NOT NULL CHECK(json_valid(deployment)),
-        grant_expires_at INTEGER GENERATED ALWAYS AS (json_extract(admission,'$.grantExpiresAt')) VIRTUAL NOT NULL,
+        grant_expires_at INTEGER GENERATED ALWAYS AS (json_extract(admission,'$.grantExpiresAt')) VIRTUAL,
         facts TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(facts)),
         is_open INTEGER GENERATED ALWAYS AS (json_type(facts,'$.cancelled') IS NULL AND
           json_type(facts,'$.delivered') IS NULL AND json_type(facts,'$.failure') IS NULL) STORED,
@@ -138,7 +147,11 @@ export class Store {
         }
         this.#db.exec("COMMIT");
       }
-      if (!this.#db.prepare("SELECT name FROM sqlite_schema WHERE name='sending'").get()) {
+      if (
+        !this.#db.prepare(
+          `SELECT name FROM pragma_table_xinfo('requests') WHERE name='grant_expires_at' AND "notnull"=0`,
+        ).get()
+      ) {
         throw new Error("incompatible Connector layout; preserve it and provision a fresh deployment");
       }
     } catch (error) {
@@ -190,7 +203,7 @@ export class Store {
       config: {
         scope,
         maximumBytes: authority.maximumBytes,
-        timeoutMs: Math.min(authority.expires - Date.now(), this.config.limits.observation_ms),
+        timeoutMs: authority.expires === null ? 0 : Math.max(1, authority.expires - Date.now()),
         command: [Deno.execPath(), "capability", this.config.directory],
       },
     };
@@ -198,7 +211,7 @@ export class Store {
 
   authority(scope: string): Authority {
     const row = this.#db.prepare(
-      "SELECT json_set(authority,'$.maximumBytes',min(maximum_bytes,?)) authority FROM authorities WHERE scope=? AND json_extract(authority,'$.expires')>?",
+      "SELECT json_set(authority,'$.maximumBytes',min(maximum_bytes,?)) authority FROM authorities WHERE scope=? AND (json_extract(authority,'$.expires') IS NULL OR json_extract(authority,'$.expires')>?)",
     ).get(this.config.limits.rpc_bytes, scope, Date.now());
     if (!row) throw new Error("Capability scope expired or revoked");
     return JSON.parse(row.authority as string);
@@ -238,7 +251,8 @@ export class Store {
   ): Promise<void> {
     for (const value of values) {
       const { frame, messages: parts } = render(value);
-      if (frame.caller === null) {
+      const root = frame.caller === null || frame.caller.agent !== frame.agent;
+      if (root) {
         const accepted = this.last<{ run: number; branch: number }>(request, "application_accepted");
         if (
           frame.request !== request ||
@@ -249,7 +263,7 @@ export class Store {
         if (!accepted) this.event(request, "application_accepted", { run: frame.run, branch: frame.branch });
       }
       await this.deliver(request, parts, channel, api, signal);
-      if (frame.caller === null && frame.kind === "error") this.event(request, "application_failed");
+      if (root && frame.kind === "error") this.event(request, "application_failed");
     }
   }
 
@@ -324,7 +338,7 @@ export class Store {
           }
           const sent = await api.channels.createMessage(channel, {
             content: message.content,
-            allowed_mentions: { parse: [] },
+            allowed_mentions: { parse: [], users: message.mentions },
           }, { signal });
           this.event(request, "delivery_ack", { key: message.key, message: sent.id });
         }
@@ -342,7 +356,7 @@ export class Store {
 
   open(
     context?: Pick<InvocationContext, "policy" | "member" | "channel">,
-  ): (Request & { ready: boolean; abort: boolean; observationKey: string })[] {
+  ): (Request & { ready: boolean; abort: boolean; detached: boolean; observationKey: string })[] {
     this.#db.prepare(`INSERT INTO request_events(request,kind,data)
       SELECT id,'failure',json_object('code','TemporaryInputLost','stage','admission') FROM requests
       WHERE is_open AND persistent=0 AND json_type(facts,'$.invocation_attempted') IS NULL
@@ -353,9 +367,10 @@ export class Store {
         (json_type(facts,'$.preparation_started') IS NOT NULL) DESC,replacing DESC,sequence) position
       FROM request_rows WHERE is_open OR abort AND json_type(facts,'$.cancelled') IS NULL
     ) SELECT record,abort,id||iif(abort,':abort','') observation_key,
+      (SELECT kind FROM request_events WHERE request=r.id AND kind IN ('observation_detached','observation_resumed') ORDER BY id DESC LIMIT 1)='observation_detached' detached,
       CASE WHEN abort THEN (SELECT kind FROM request_events
         WHERE request=r.id AND kind IN ('abort_requested','failure') ORDER BY id DESC LIMIT 1)='abort_requested'
-      ELSE position=1 AND NOT EXISTS(SELECT 1 FROM ranked b WHERE b.abort
+      ELSE position=1 AND (SELECT kind FROM request_events WHERE request=r.id AND kind IN ('observation_detached','observation_resumed') ORDER BY id DESC LIMIT 1) IS NOT 'observation_detached' AND NOT EXISTS(SELECT 1 FROM ranked b WHERE b.abort
         AND b.policy=r.policy AND b.member=r.member AND (b.channel=r.channel OR b.destination=r.channel)) END ready
       FROM ranked r
       WHERE :policy IS NULL OR policy=:policy AND member=:member AND (channel=:channel OR destination=:channel)
@@ -368,10 +383,37 @@ export class Store {
             input: this.#temporary.get(request.id) ?? request.input,
             ready: !!row.ready,
             abort: !!row.abort,
+            detached: !!row.detached,
             observationKey: row.observation_key as string,
           };
         },
       );
+  }
+
+  provenance(message: string, peers: string[] = []): Record<string, unknown> | undefined {
+    for (const directory of [this.config.directory, ...peers]) {
+      const path = join(directory, ".agc", "requests.db");
+      if (directory !== this.config.directory) {
+        try {
+          Deno.statSync(path);
+        } catch (error) {
+          if (error instanceof Deno.errors.NotFound) continue;
+          throw error;
+        }
+      }
+      const db = directory === this.config.directory ? this.#db : new DatabaseSync(path, { readOnly: true });
+      try {
+        const row = db.prepare(`SELECT json_extract(d.data,'$.presentation') presentation
+          FROM request_events a JOIN request_events d ON d.request=a.request AND d.kind='delivery_attempt'
+            AND json_extract(d.data,'$.key')=json_extract(a.data,'$.key')
+          WHERE a.kind='delivery_ack' AND json_extract(a.data,'$.message')=?`).get(message);
+        if (row) {
+          return row.presentation ? JSON.parse(row.presentation as string) : { kind: "capability", agent: directory };
+        }
+      } finally {
+        if (db !== this.#db) db.close();
+      }
+    }
   }
 
   known(messages: string[], context: InvocationContext): Set<string> {

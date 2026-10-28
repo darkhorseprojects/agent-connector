@@ -11,7 +11,11 @@ type Observation = { type: "stderr"; text: string } | { type: "output"; value: u
 
 export function diagnostic(error: unknown): Diagnostic {
   return {
-    code: error instanceof Error ? "code" in error ? String(error.code) : error.name : "UnknownFailure",
+    code: error instanceof DOMException
+      ? error.name
+      : error instanceof Error
+      ? "code" in error ? String(error.code) : error.name
+      : "UnknownFailure",
     message: error instanceof Error ? error.message : String(error),
     detail: error instanceof Error
       ? [error instanceof AgentError && error.detail, error.stack].filter(Boolean).join("\n")
@@ -34,18 +38,20 @@ export function formatDiagnostic(value: Diagnostic, request?: string, stage?: st
   );
 }
 
-export async function materializeDiscordLibrary(directory: string): Promise<void> {
+export async function materializeLibraries(directory: string): Promise<void> {
   const path = join(directory, ".agc", "libraries");
   await Deno.mkdir(path, { recursive: true, mode: 0o700 });
-  const output = join(path, "discord.janet");
-  const source = await Deno.readTextFile(new URL("../packages/discord.janet", import.meta.url));
-  const staged = `${output}.${crypto.randomUUID()}`;
-  await Deno.writeTextFile(staged, source);
-  await Deno.rename(staged, output);
+  for (const name of ["capability", "discord", "agent"]) {
+    const output = join(path, `${name}.janet`);
+    const source = await Deno.readTextFile(new URL(`../packages/${name}.janet`, import.meta.url));
+    const staged = `${output}.${crypto.randomUUID()}`;
+    await Deno.writeTextFile(staged, source);
+    await Deno.rename(staged, output);
+  }
 }
 
 export async function runAgent(options: {
-  agent: Deployment;
+  agent: Deployment & { profileField?: string };
   context?: InvocationContext;
   input: string;
   override?: Overrides;
@@ -63,19 +69,40 @@ export async function runAgent(options: {
     "discord.capability": agent.discord && options.entry !== "models" ? service : undefined,
   };
   const discovery = options.entry === "describe";
+  const config = discovery
+    ? Object.fromEntries(Object.entries(agent.config).filter(([, value]) => !JSON.stringify(value).includes("${")))
+    : invocationConfig(agent, variables, options.override, options.view);
+  for (
+    const profile of [
+      config,
+      ...(agent.profileField && config[agent.profileField]
+        ? [config[agent.profileField] as Record<string, unknown>]
+        : []),
+    ]
+  ) {
+    profile.identity = agent.directory;
+    if (context?.caller) profile.caller = context.caller;
+    if (!discovery && service && profile.repl) {
+      const repl = profile.repl as { modules?: Record<string, unknown> };
+      repl.modules = {
+        ...repl.modules,
+        ...Object.fromEntries(
+          Object.keys(agent.peers).map((
+            target,
+          ) => [target, {
+            module: join(agent.directory, ".agc", "libraries", "agent.janet"),
+            export: "self",
+            config: { ...service.config, target },
+          }]),
+        ),
+      };
+    }
+  }
   options.signal?.throwIfAborted();
   const request = encodeRequest(
     { ...agent.program, entry: options.entry ?? agent.program.entry },
     encoder.encode(options.input),
-    encoder.encode(
-      JSON.stringify(
-        discovery
-          ? Object.fromEntries(
-            Object.entries(agent.config).filter(([, value]) => !JSON.stringify(value).includes("${")),
-          )
-          : invocationConfig(agent, variables, options.override, options.view),
-      ),
-    ),
+    encoder.encode(JSON.stringify(config)),
     agent.limits.frameBytes,
   );
   const child = new Deno.Command("agent", {

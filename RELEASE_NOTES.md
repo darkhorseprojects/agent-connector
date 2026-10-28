@@ -1,12 +1,14 @@
 # Agent Connector 0.2.0
 
-- `/world view [point]`, `/world save message`, `/world discard` and `/world switch commit` replace `/save`. No call IDs
-  are needed.
-- World editing requires direct-execution authority. Rewind requires a clean draft; subsequent saves fork automatically.
-- Post-admission and pre-admission failures are visible in Discord. Fully delivered backend errors are not repeated.
-- `output_messages` defaults to 0 (unlimited); finite exhaustion reports `OutputMessageLimit`, separately from closed
-  requests.
-- Stderr is no longer capped by cumulative frame bytes. Discord history reads return full messages, up to 100 per page.
-- Admission, ownership, delivery receipts and detached worker lifetime remain unchanged.
-- Deploy matching 0.2.0 Zinc. All schemas remain 1; preserve incompatible databases and provision fresh stores without
-  migration.
+- Isolated instance provisioning retains immutable code, never copies mutable state or credentials.
+- Configured peer callables reuse target admission and render through target identity. Owned temporary instances join
+  before cleanup.
+- Discord and peers share bounded capability transport and stable operation-derived identities.
+- Unlimited observation by default; finite durable observation detaches without cancellation. Queue resume/restart
+  reattaches without code replay.
+- Presentation retains agent/caller coordinates and provenance; capability presentation uses acknowledged deltas.
+- Bot mentions require configured peer IDs, explicit mentions and normal routing. Ordinary sends keep mentions disabled.
+- World operations include binding removal and native binding inspection; direct code inherits the language environment.
+- Inquiry-v1 and ledger schema 1 remain at package version 0.2.0; use matching Zinc 0.2.0 and fresh stores for
+  incompatible layouts. Preserve old ledgers/databases/world repositories; no compatibility layer or automatic
+  conversion. PA wire remains 1.

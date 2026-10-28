@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { API } from "@discordjs/core/http-only";
 import type { Authority, Store } from "../store.ts";
+import type { Deployment } from "../config.ts";
 
 const Id = z.string().regex(/^\d{17,20}$/);
 const Text = z.string().min(1).regex(/^[^\0]+$/);
@@ -14,6 +15,7 @@ const Request = z.discriminatedUnion("type", [
   }),
   z.strictObject({ type: z.literal("getMessage"), message: Id }),
   z.strictObject({ type: z.literal("createMessage"), content: Content }),
+  z.strictObject({ type: z.literal("mentionPeer"), peer: Text, content: Content }),
   z.strictObject({ type: z.literal("editMessage"), message: Id, content: Content }),
   z.strictObject({ type: z.literal("deleteMessage"), message: Id }),
   z.strictObject({ type: z.literal("addReaction"), message: Id, emoji: Text }),
@@ -26,9 +28,12 @@ export async function discord(
   value: unknown,
   store: Store,
   signal: AbortSignal,
+  operation: string,
+  peers: Deployment["peers"],
 ): Promise<unknown> {
   const request = Request.parse(value);
   const context = authority.context;
+  const directories = Object.values(peers).map((peer) => peer.directory);
   switch (request.type) {
     case "context":
       return context;
@@ -41,12 +46,25 @@ export async function discord(
         id,
         author: { id: author.id, username: author.username },
         content,
+        presentation: store.provenance(id, directories),
       }));
     }
-    case "getMessage":
-      return await api.channels.getMessage(context.channel, request.message, { signal });
+    case "getMessage": {
+      const message = await api.channels.getMessage(context.channel, request.message, { signal });
+      return { ...message, presentation: store.provenance(message.id, directories) };
+    }
+    case "mentionPeer":
     case "createMessage": {
-      const message = { key: `capability:${crypto.randomUUID()}`, content: request.content };
+      const peer = request.type === "mentionPeer" ? peers[request.peer] : undefined;
+      if (request.type === "mentionPeer" && (!peer?.mention || !peer.bot || peer.temporary)) {
+        throw new Error("peer mentions are not granted");
+      }
+      const message = {
+        key: `capability:${operation}`,
+        content: peer ? `<@${peer.bot}> ${request.content}` : request.content,
+        mentions: peer?.bot ? [peer.bot] : undefined,
+      };
+      if ([...message.content].length > 2000) throw new Error("message exceeds Discord limit");
       const [id] = await store.deliver(authority.request, [message], context.channel, api, signal);
       return { id };
     }

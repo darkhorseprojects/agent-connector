@@ -6,7 +6,8 @@ const Frame = z.strictObject({
   kind: z.string(),
   run: Id,
   branch: Id,
-  caller: Id.nullable(),
+  agent: z.string().min(1),
+  caller: z.strictObject({ agent: z.string().min(1), request: z.string().min(1), branch: Id }).nullable(),
   prompt: Id.nullable(),
   related: Id.nullable(),
   status: z.string(),
@@ -29,7 +30,9 @@ export function render(value: unknown) {
     .filter(Boolean).map((part) => deriveThreadTitle(part!, 48).replace(/[\\`*_~|[\]<>]/g, "\\$&")).join(" · ");
   const kind = model ? "model" : frame.kind.replaceAll("-", " ");
   const footer = "-# " + [
-    `call ${frame.branch}${frame.caller ? ` ← ${frame.caller}` : ""}`,
+    `${frame.agent.split(/[\\/]/).at(-1)} · call ${frame.branch}${
+      frame.caller ? ` ← ${frame.caller.agent.split(/[\\/]/).at(-1)}/${frame.caller.branch}` : ""
+    }`,
     frame.kind === "summary" ? frame.body : `${kind} ${label}`,
     frame.related && `→ ${frame.persist ? "#" : "local "}${frame.related}`,
     !model && !["complete", "tools"].includes(frame.status) && frame.status,
@@ -48,7 +51,14 @@ export function render(value: unknown) {
     frame,
     messages: parts.map((part, index) => ({
       content: [part.content, footer].filter(Boolean).join("\n\n"),
-      key: `${frame.request}/${frame.branch}:${point}:body:${index}`,
+      key: `${frame.agent}/${frame.request}/${frame.branch}:${point}:body:${index}`,
+      presentation: {
+        agent: frame.agent,
+        request: frame.request,
+        branch: frame.branch,
+        kind: frame.kind,
+        event: point,
+      },
       persistent: frame.persist,
     })),
   };

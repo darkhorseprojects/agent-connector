@@ -99,12 +99,14 @@ export async function registerCommand(
         options: [
           { type: 1, name: "add", description: "Run an inquiry after current work", options },
           { type: 1, name: "list", description: "List your waiting or active requests" },
-          {
+          ...["abort", "resume"].map((name) => ({
             type: 1,
-            name: "abort",
-            description: "Cancel without rolling back performed effects",
-            options: [{ type: 3, name: "request", description: "Queued request ID", required: true }],
-          },
+            name,
+            description: name === "abort"
+              ? "Cancel without rolling back performed effects"
+              : "Reattach to a detached durable request",
+            options: [{ type: 3, name: "request", description: "Request ID", required: true }],
+          })),
         ],
       },
       { name: "abort", description: "Interrupt current work without submitting an inquiry" },
@@ -121,7 +123,7 @@ export async function registerCommand(
       ...(exposed.some((agent) => agent.inspect || agent.user)
         ? [{
           name: "world",
-          description: "Inspect, save, discard, or rewind the current world",
+          description: "Inspect, save, discard, switch, or remove a world binding",
           options: [
             {
               type: 1,
@@ -144,6 +146,12 @@ export async function registerCommand(
                   }],
                 },
                 { type: 1, name: "discard", description: "Restore the last saved commit" },
+                {
+                  type: 1,
+                  name: "remove",
+                  description: "Delete a world binding",
+                  options: [{ type: 3, name: "name", description: "Binding name", required: true }],
+                },
                 {
                   type: 1,
                   name: "switch",

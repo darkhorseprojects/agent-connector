@@ -34,14 +34,25 @@ const AgentSource = z.strictObject({
 const Root = z.strictObject({
   version: z.literal(1),
   concurrency: Positive.default(4),
+  owner: Text.optional(),
   limits: z.strictObject({
     pending_requests: Positive.default(32),
-    observation_ms: Positive.default(600000),
+    observation_ms: z.number().int().min(0).max(2147483647).default(0),
     stop_ms: Positive,
     rpc_bytes: Positive.default(8388608),
     output_messages: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0),
-    grant_lifetime_ms: Positive.max(2147483647),
+    grant_lifetime_ms: z.number().int().min(0).max(2147483647).default(86400000),
   }),
+  peers: z.record(
+    Text.regex(/^(?!discord$)[a-z][a-z0-9_-]{0,31}$/),
+    z.strictObject({
+      directory: Text,
+      mention: z.boolean().default(false),
+      bot: Id.optional(),
+      code: z.boolean().default(false),
+      temporary: z.boolean().default(false),
+    }),
+  ).default({}),
   agents: z.record(Text.regex(/^[a-z0-9_-]{1,32}$/), AgentSource),
   routes: z.strictObject({ members: Routes, channels: Routes, guilds: Routes }),
 });
@@ -60,6 +71,8 @@ const Parameter = z.strictObject({
 });
 const Description = z.strictObject({
   contract: z.literal("inquiry-v1"),
+  initialize: ProfileField.optional(),
+  settle: ProfileField.optional(),
   profile: z.strictObject({ field: ProfileField, inference: ProfileField.optional() }).optional(),
   parameters: z.array(Parameter),
 });
@@ -78,15 +91,23 @@ export type InvocationContext = Readonly<{
   channel: string;
   guild?: string;
   message: string;
+  caller?: { agent: string; request: string; branch: number };
+  ancestry?: string[];
 }>;
 
 export function parseConfig(source: string, directory: string, allowEmpty = false) {
   const root = Root.parse(parseYaml(source));
+  const peers = Object.fromEntries(
+    Object.entries(root.peers).map((
+      [name, peer],
+    ) => [name, { ...peer, directory: resolve(directory, peer.directory) }]),
+  );
   const agents = Object.fromEntries(
     Object.entries(root.agents).map(([name, input]) => {
       const location = resolve(directory, input.directory ?? ".");
       const agent = {
         directory: location,
+        peers,
         environment: expandTemplate(input.environment, { directory: location }) as Record<string, string> | undefined,
         program: {
           sourceDir: resolve(location, input.source),
@@ -118,7 +139,7 @@ export function parseConfig(source: string, directory: string, allowEmpty = fals
       if (!Object.hasOwn(agents, selected)) throw new TypeError(`unknown agent: ${selected}`);
     }
   }
-  return { ...root, directory, agents };
+  return { ...root, owner: root.owner ? resolve(directory, root.owner) : undefined, peers, directory, agents };
 }
 
 export function emptyConfig(): string {
@@ -188,7 +209,13 @@ export function configureParameters(agent: Deployment, source: unknown) {
       }];
     }),
   );
-  return { ...agent, parameters, profileField: profile?.field };
+  return {
+    ...agent,
+    parameters,
+    initialize: description.initialize,
+    settle: description.settle,
+    profileField: profile?.field,
+  };
 }
 
 export function optionValues(agent: Agent, values: Overrides): Overrides {
