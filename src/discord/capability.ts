@@ -42,16 +42,17 @@ export async function discord(
         limit: request.limit ?? 20,
         before: request.before,
       }, { signal });
+      const provenance = store.provenance(messages.map((message) => message.id), directories);
       return messages.map(({ id, author, content }) => ({
         id,
         author: { id: author.id, username: author.username },
         content,
-        presentation: store.provenance(id, directories),
+        presentation: provenance.get(id),
       }));
     }
     case "getMessage": {
       const message = await api.channels.getMessage(context.channel, request.message, { signal });
-      return { ...message, presentation: store.provenance(message.id, directories) };
+      return { ...message, presentation: store.provenance([message.id], directories).get(message.id) };
     }
     case "mentionPeer":
     case "createMessage": {
@@ -71,7 +72,7 @@ export async function discord(
     default: {
       const reaction = request.type === "addReaction" || request.type === "removeReaction";
       const original = reaction && context.messageChannel !== undefined && request.message === context.message;
-      const owned = store.last(authority.request, "delivery_ack", "message", request.message);
+      const owned = store.owns(authority.request, request.message);
       if (!original && !owned) throw new Error("message is outside this capability scope");
       const channel = original ? context.messageChannel! : context.channel;
       switch (request.type) {

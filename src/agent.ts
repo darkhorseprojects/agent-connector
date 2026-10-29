@@ -1,7 +1,13 @@
-import { AgentError, decodeOutput, encodeRequest } from "@darkhorseprojects/portable-agents";
+import { AgentError, decodeOutput, encodeRequest, LineDecoder } from "@darkhorseprojects/portable-agents";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
-import { type Deployment, invocationConfig, type InvocationContext, type Overrides } from "./config.ts";
+import {
+  type Deployment,
+  invocationConfig,
+  type InvocationContext,
+  libraryDirectory,
+  type Overrides,
+} from "./config.ts";
 import type { Store } from "./store.ts";
 
 const encoder = new TextEncoder();
@@ -41,7 +47,7 @@ export function formatDiagnostic(value: Diagnostic, request?: string, stage?: st
 export async function runAgent(options: {
   agent: Deployment & { profileField?: string };
   context?: InvocationContext;
-  input: string;
+  input?: unknown;
   override?: Overrides;
   service?: ReturnType<Store["grant"]>;
   entry?: string;
@@ -78,7 +84,7 @@ export async function runAgent(options: {
           Object.keys(agent.peers).map((
             target,
           ) => [target, {
-            module: join(agent.directory, ".agc", "libraries", "agent.janet"),
+            module: join(libraryDirectory, "agent.janet"),
             export: "self",
             config: { ...service.config, target },
           }]),
@@ -89,7 +95,7 @@ export async function runAgent(options: {
   options.signal?.throwIfAborted();
   const request = encodeRequest(
     { ...agent.program, entry: options.entry ?? agent.program.entry },
-    encoder.encode(options.input),
+    encoder.encode(options.input === undefined ? "" : JSON.stringify(options.input)),
     encoder.encode(JSON.stringify(config)),
     agent.limits.frameBytes,
   );
@@ -116,26 +122,15 @@ export async function runAgent(options: {
     () => failure.abort(new AgentError("AdmissionTimeout", "Execution may have accepted the request")),
     agent.limits.admissionSeconds * 1000,
   );
-  const output = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-  let pending = "";
+  const output = new LineDecoder(agent.limits.frameBytes);
   let result: unknown;
   try {
     for await (const event of decodeOutput(child.stdout, agent.limits.frameBytes, signal)) {
       if (event.type === "ready") clearTimeout(admission);
       else if (event.type === "result") result = JSON.parse(decoder.decode(event.output));
       else {
-        pending += output.decode(event.output, { stream: true });
-        let newline: number;
-        while ((newline = pending.indexOf("\n")) !== -1) {
-          const line = pending.slice(0, newline);
-          pending = pending.slice(newline + 1);
-          if (encoder.encode(line).length + 1 > agent.limits.frameBytes) {
-            throw new AgentError("InvalidPresentation", "Application record exceeds frameBytes");
-          }
+        for (const line of output.push(event.output)) {
           await options.observe?.({ type: "output", value: JSON.parse(line) });
-        }
-        if (encoder.encode(pending).length > agent.limits.frameBytes) {
-          throw new AgentError("InvalidPresentation", "Application record exceeds frameBytes");
         }
       }
     }
@@ -143,7 +138,7 @@ export async function runAgent(options: {
     await writing;
     signal.throwIfAborted();
     if (!status.success) throw new AgentError("ProcessFailure", `agent exited ${status.code}`);
-    if (pending + output.decode()) throw new AgentError("InvalidPresentation", "Partial application record");
+    output.finish();
     return result;
   } catch (error) {
     throw signal.aborted ? signal.reason : error;

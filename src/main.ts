@@ -14,7 +14,7 @@ async function main(): Promise<void> {
   if (["--version", "-V"].includes(command)) return console.log(manifest.version);
   if (command === "create" && args.length === 3 && args[1] === "--from") {
     const { createInstance } = await import("./instance.ts");
-    console.log(await createInstance(resolve(args[0]), resolve(args[2])));
+    console.log((await createInstance(resolve(args[0]), resolve(args[2]))).directory);
     return;
   }
   if (command === "incident" && args.length >= 1 && args.length <= 2) {
@@ -78,7 +78,7 @@ async function main(): Promise<void> {
   for (const [name, agent] of Object.entries(agents)) {
     if (command === "init") {
       if (!agent.initialize) throw new Error("application does not expose instance initialization");
-      await runAgent({ agent, entry: agent.initialize, input: "{}" });
+      await runAgent({ agent, entry: agent.initialize, input: {} });
     }
     if (command === "check") console.log(`${name}: ${agent.program.sourceDir}#${agent.program.entryModule}`);
   }
@@ -96,10 +96,11 @@ async function main(): Promise<void> {
     );
   } else {
     const credential = await loadCredential(path);
-    await registerCommand(credential.token, credential.application, agents);
+    const commands = await registerCommand(credential.token, credential.application, agents);
     const { runConnector } = await import("./connector.ts");
     await runConnector({
       token: credential.token,
+      commands,
       config: { ...config, agents, identity: { application: credential.application, bot: credential.bot } },
     });
   }

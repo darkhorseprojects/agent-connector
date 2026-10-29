@@ -1,10 +1,47 @@
 import { z } from "zod";
+import type { APIApplicationCommandBasicOption } from "discord-api-types/v10";
 import type { Agent } from "../config.ts";
 
 const encoder = new TextEncoder();
 const Id = z.string().regex(/^\d{17,20}$/);
 const Credential = z.strictObject({ token: z.string().max(8192).regex(/^[^\s\0]+$/), application: Id, bot: Id });
 export type DiscordCredential = z.infer<typeof Credential>;
+const point = {
+  type: 4 as const,
+  name: "point",
+  description: "Model-admission event ID",
+  required: true,
+  min_value: 1,
+};
+export const inspections: Record<string, {
+  permission: "inspect" | "world" | "user";
+  description: string;
+  options?: APIApplicationCommandBasicOption[];
+}> = {
+  views: { permission: "inspect", description: "Inspect the memory windows used by a model request", options: [point] },
+  render: { permission: "inspect", description: "Download the exact full model request", options: [point] },
+  "world view": {
+    permission: "world",
+    description: "Show the current world or a historical snapshot",
+    options: [{ ...point, description: "Historical event ID", required: false }],
+  },
+  "world save": {
+    permission: "user",
+    description: "Commit changes; rewound worlds fork automatically",
+    options: [{ type: 3, name: "message", description: "Commit message", required: true, max_length: 2048 }],
+  },
+  "world discard": { permission: "user", description: "Restore the last saved commit" },
+  "world remove": {
+    permission: "user",
+    description: "Delete a world binding",
+    options: [{ type: 3, name: "name", description: "Binding name", required: true }],
+  },
+  "world switch": {
+    permission: "user",
+    description: "Switch to a commit; save or discard changes first",
+    options: [{ type: 3, name: "commit", description: "Git commit or revision", required: true }],
+  },
+};
 
 async function discordKeyring(directory: string) {
   const digest = await crypto.subtle.digest("SHA-256", encoder.encode(await Deno.realPath(directory)));
@@ -62,14 +99,8 @@ export async function validateToken(token: string) {
   return { bot: user.id, application: application.id, botName: user.username };
 }
 
-export async function registerCommand(
-  token: string,
-  application: string,
-  agents: Readonly<Record<string, Agent>>,
-): Promise<void> {
+export async function registerCommand(token: string, application: string, agents: Readonly<Record<string, Agent>>) {
   const { REST } = await import("@discordjs/rest");
-  const rest = new REST({ version: "10" }).setToken(token);
-  const route = `/applications/${application}/commands` as const;
   const exposed = Object.values(agents);
   const parameters = new Map<string, Agent["parameters"][string]["option"]>();
   for (const agent of exposed) {
@@ -89,82 +120,48 @@ export async function registerCommand(
     ...parameters.values(),
   ];
   if (options.length > 25) throw new TypeError("Discord permits at most 25 /agent options");
-  await rest.put(route, {
-    body: [
-      ...(exposed.length ? [{ name: "agent", description: "Run the agent or change your settings", options }] : []),
-      { name: "reset", description: "Restore ac.yaml settings for your messages here" },
-      {
-        name: "queue",
-        description: "Queue an inquiry or manage requests",
-        options: [
-          { type: 1, name: "add", description: "Run an inquiry after current work", options },
-          { type: 1, name: "list", description: "List your waiting or active requests" },
-          ...["abort", "resume"].map((name) => ({
-            type: 1,
-            name,
-            description: name === "abort"
-              ? "Cancel without rolling back performed effects"
-              : "Reattach to a detached durable request",
-            options: [{ type: 3, name: "request", description: "Request ID", required: true }],
-          })),
-        ],
-      },
-      { name: "abort", description: "Interrupt current work without submitting an inquiry" },
-      ...(exposed.some((agent) => agent.inspect)
-        ? [
-          ["views", "Inspect the memory windows used by a model request"],
-          ["render", "Download the exact full model request"],
-        ].map(([name, description]) => ({
+  const available = Object.entries(inspections).filter(([, command]) =>
+    exposed.some((agent) =>
+      command.permission === "user" ? agent.user : agent.inspect || command.permission === "world" && agent.user
+    )
+  );
+  const world = available.filter(([name]) => name.startsWith("world ")).map(([name, command]) => ({
+    type: 1,
+    name: name.slice(6),
+    description: command.description,
+    options: command.options,
+  }));
+  const body = [
+    ...(exposed.length ? [{ name: "agent", description: "Run the agent or change your settings", options }] : []),
+    { name: "reset", description: "Restore ac.yaml settings for your messages here" },
+    {
+      name: "queue",
+      description: "Queue an inquiry or manage requests",
+      options: [
+        { type: 1, name: "add", description: "Run an inquiry after current work", options },
+        { type: 1, name: "list", description: "List your waiting or active requests" },
+        ...["abort", "resume"].map((name) => ({
+          type: 1,
           name,
-          description,
-          options: [{ type: 4, name: "point", description: "Model-admission event ID", required: true, min_value: 1 }],
-        }))
-        : []),
-      ...(exposed.some((agent) => agent.inspect || agent.user)
-        ? [{
-          name: "world",
-          description: "Inspect, save, discard, switch, or remove a world binding",
-          options: [
-            {
-              type: 1,
-              name: "view",
-              description: "Show the current world or a historical snapshot",
-              options: [{ type: 4, name: "point", description: "Historical event ID", min_value: 1 }],
-            },
-            ...(exposed.some((agent) => agent.user)
-              ? [
-                {
-                  type: 1,
-                  name: "save",
-                  description: "Commit changes; rewound worlds fork automatically",
-                  options: [{
-                    type: 3,
-                    name: "message",
-                    description: "Commit message",
-                    required: true,
-                    max_length: 2048,
-                  }],
-                },
-                { type: 1, name: "discard", description: "Restore the last saved commit" },
-                {
-                  type: 1,
-                  name: "remove",
-                  description: "Delete a world binding",
-                  options: [{ type: 3, name: "name", description: "Binding name", required: true }],
-                },
-                {
-                  type: 1,
-                  name: "switch",
-                  description: "Switch to a commit; save or discard changes first",
-                  options: [{ type: 3, name: "commit", description: "Git commit or revision", required: true }],
-                },
-              ]
-              : []),
-          ],
-        }]
-        : []),
-    ],
-  });
+          description: name === "abort"
+            ? "Cancel without rolling back performed effects"
+            : "Reattach to a detached durable request",
+          options: [{ type: 3, name: "request", description: "Request ID", required: true }],
+        })),
+      ],
+    },
+    { name: "abort", description: "Interrupt current work without submitting an inquiry" },
+    ...available.filter(([name]) => !name.includes(" ")).map(([name, command]) => ({
+      name,
+      description: command.description,
+      options: command.options,
+    })),
+    ...(world.length
+      ? [{ name: "world", description: "Inspect, save, discard, switch, or remove a world binding", options: world }]
+      : []),
+  ];
+  await new REST({ version: "10" }).setToken(token).put(`/applications/${application}/commands`, { body });
+  return new Set(body.map((command) => command.name));
 }
 
 export async function botInviteUrl(application: string): Promise<string> {

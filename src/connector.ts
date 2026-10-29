@@ -20,6 +20,7 @@ import { diagnostic, formatDiagnostic, runAgent } from "./agent.ts";
 import { type ConnectorConfig, invocationConfig, optionValues, parseConfig } from "./config.ts";
 import { join } from "node:path";
 import { deriveThreadTitle, splitDiscordMessages } from "./discord/format.ts";
+import { inspections } from "./discord/credentials.ts";
 import { route, selectPolicy } from "./route.ts";
 import { type Request, Store } from "./store.ts";
 
@@ -52,7 +53,11 @@ async function loadImages(attachments: readonly APIAttachment[], signal: AbortSi
   return images;
 }
 
-export async function runConnector({ token, config }: { token: string; config: ConnectorConfig }) {
+export async function runConnector({ token, config, commands }: {
+  token: string;
+  config: ConnectorConfig;
+  commands: ReadonlySet<string>;
+}) {
   const store = new Store(config);
   const rest = new REST({ version: "10" }).setToken(token);
   const api = new API(rest);
@@ -69,32 +74,34 @@ export async function runConnector({ token, config }: { token: string; config: C
     if (request.persistent && request.detached && !request.abort) store.event(request.id, "observation_resumed");
   }
 
+  const observe = (key: string, abort = false, timeout = config.limits.observation_ms) => {
+    observations.get(key)?.controller.abort();
+    if (
+      !abort &&
+      [...observations.values()].filter((item) => !item.abort && !item.controller.signal.aborted).length >=
+        config.concurrency
+    ) return;
+    const controller = new AbortController();
+    observations.set(key, { abort, controller });
+    return {
+      controller,
+      signal: AbortSignal.any([controller.signal, ...(timeout ? [AbortSignal.timeout(timeout)] : [])]),
+      [Symbol.dispose]() {
+        if (observations.get(key)?.controller === controller) observations.delete(key);
+        drain();
+      },
+    };
+  };
   const drain = () => {
-    let occupied = [...observations.values()].filter((item) => !item.abort && !item.controller.signal.aborted).length;
     for (const admission of store.open()) {
       const { abort, observationKey: key } = admission;
-      const previous = observations.get(admission.id)?.controller;
-      if (abort && previous && !previous.signal.aborted) {
-        previous.abort();
-        occupied--;
-      }
-      if (!admission.ready || observations.has(key) || !abort && occupied >= config.concurrency) continue;
-      const controller = new AbortController();
-      const observing = AbortSignal.any([
-        controller.signal,
-        ...(abort || config.limits.observation_ms
-          ? [AbortSignal.timeout(abort ? config.limits.stop_ms : config.limits.observation_ms)]
-          : []),
-      ]);
-      if (!abort) {
-        occupied++;
-        store.event(admission.id, "preparation_started");
-      }
-      observations.set(key, { abort, controller });
-      void execute(admission, config, api, store, sessions, observing, abort).catch(console.error).finally(() => {
-        observations.delete(key);
-        drain();
-      });
+      if (abort) observations.get(admission.id)?.controller.abort();
+      if (!admission.ready || observations.has(key)) continue;
+      const observing = observe(key, abort, abort ? config.limits.stop_ms : config.limits.observation_ms);
+      if (!observing) continue;
+      if (!abort) store.event(admission.id, "preparation_started");
+      void execute(admission, config, api, store, sessions, observing.signal, abort)
+        .catch(console.error).finally(() => observing[Symbol.dispose]());
     }
   };
 
@@ -157,18 +164,11 @@ export async function runConnector({ token, config }: { token: string; config: C
         return;
       }
       const key = `catalog:${member}:${context.channel}`;
-      const previous = observations.get(key);
-      previous?.controller.abort();
-      if (
-        [...observations.values()].filter((item) => !item.abort && !item.controller.signal.aborted).length >=
-          config.concurrency
-      ) {
+      using observing = observe(key, false, 2000);
+      if (!observing) {
         await api.interactions.createAutocompleteResponse(source.id, source.token, { choices: [] });
         return;
       }
-      const controller = new AbortController();
-      const observing = AbortSignal.any([controller.signal, AbortSignal.timeout(2000)]);
-      observations.set(key, { abort: false, controller });
       try {
         const focused = fields.find((item) => "focused" in item && item.focused);
         const field = focused && policy.parameters[focused.name];
@@ -178,8 +178,8 @@ export async function runConnector({ token, config }: { token: string; config: C
             agent: policy,
             context,
             entry: "models",
-            input: JSON.stringify({ role: field.autocomplete }),
-            signal: observing,
+            input: { role: field.autocomplete },
+            signal: observing.signal,
           }),
         );
         const query = String(args[focused!.name]).toLowerCase();
@@ -188,18 +188,15 @@ export async function runConnector({ token, config }: { token: string; config: C
           25,
         );
         if (matches.some((model) => model.ref.length > 100)) throw new Error("model reference exceeds Discord limit");
-        observing.throwIfAborted();
+        observing.signal.throwIfAborted();
         await api.interactions.createAutocompleteResponse(source.id, source.token, {
           choices: matches.map((model) => ({ name: model.ref, value: model.ref })),
         });
       } catch (error) {
-        if (!controller.signal.aborted) {
+        if (!observing.controller.signal.aborted) {
           console.error(formatDiagnostic(diagnostic(error), source.id, "models.autocomplete"));
           await api.interactions.createAutocompleteResponse(source.id, source.token, { choices: [] });
         }
-      } finally {
-        if (observations.get(key)?.controller === controller) observations.delete(key);
-        drain();
       }
       return;
     }
@@ -211,32 +208,25 @@ export async function runConnector({ token, config }: { token: string; config: C
       if (command) throw new Error("This command is not configured here.");
       return;
     }
-    if (command && ["views", "render", "world"].includes(action)) {
-      const editing = action === "world" && subcommand !== "view";
+    if (command && (action === "world" || Object.hasOwn(inspections, action))) {
+      const inspection = inspections[action === "world" ? `${action} ${subcommand}` : action];
+      if (!inspection) throw new Error("Unknown inspection command.");
+      const editing = inspection.permission === "user";
       const permitted = policy.user?.members.includes(member);
-      if (editing ? !permitted : !policy.inspect && !(action === "world" && permitted)) {
+      if (editing ? !permitted : !policy.inspect && !(inspection.permission === "world" && permitted)) {
         throw new Error(editing ? "World editing is not granted to you here." : "Inspection is not granted here.");
       }
-      if (
-        [...observations.values()].filter((item) => !item.abort && !item.controller.signal.aborted).length >=
-          config.concurrency
-      ) {
-        throw new Error("All observation slots are occupied; retry shortly.");
-      }
+      using observing = observe(source.id);
+      if (!observing) throw new Error("All observation slots are occupied; retry shortly.");
       const point = args.point === undefined ? undefined : Id.parse(args.point);
-      const controller = new AbortController();
-      observations.set(source.id, { abort: false, controller });
-      try {
+      {
         const value = await runAgent({
           agent: policy,
           context,
           entry: action,
-          input: JSON.stringify(action === "world" ? { ...args, action: subcommand } : { event: Id.parse(point) }),
+          input: action === "world" ? { ...args, action: subcommand } : { event: Id.parse(point) },
           view: editing ? "user" : "agent",
-          signal: AbortSignal.any([
-            controller.signal,
-            ...(config.limits.observation_ms ? [AbortSignal.timeout(config.limits.observation_ms)] : []),
-          ]),
+          signal: observing.signal,
         });
         const result = z.object({
           request: z.object({ method: z.string(), url: z.string(), body: z.string() }).optional(),
@@ -277,9 +267,6 @@ export async function runConnector({ token, config }: { token: string; config: C
             allowed_mentions: { parse: [] },
           });
         }
-      } finally {
-        observations.delete(source.id);
-        drain();
       }
       return;
     }
@@ -370,8 +357,7 @@ export async function runConnector({ token, config }: { token: string; config: C
       if (!policy.user?.members.includes(member)) throw new Error("Direct execution is not granted to you here.");
       if (attachments.length) throw new Error("Direct execution does not accept images.");
     }
-    const id = crypto.randomUUID();
-    const input = JSON.stringify({
+    const input = {
       ...inputOptions,
       ...(view === "user" ? { code } : {
         text: request.input || "Describe each attached image.",
@@ -380,17 +366,11 @@ export async function runConnector({ token, config }: { token: string; config: C
           AbortSignal.any(config.limits.observation_ms ? [AbortSignal.timeout(config.limits.observation_ms)] : []),
         ),
       }),
-      request: id,
-      author: member,
       at: new Date(command ? DiscordSnowflake.timestampFrom(source.id) : source.timestamp).toISOString(),
-    });
+    };
     const admitted = store.admit({
-      id,
-      deployment: policy.deployment,
-      grantExpiresAt: config.limits.grant_lifetime_ms ? Date.now() + config.limits.grant_lifetime_ms : null,
       context,
       input,
-      persistent: inputOptions.persist !== false,
       overrides: Object.fromEntries(
         Object.entries(overrides).filter(([name]) => policy.parameters[name].path[0] === "config"),
       ),
@@ -437,7 +417,7 @@ export async function runConnector({ token, config }: { token: string; config: C
           else if (
             source.type === InteractionType.ApplicationCommand &&
             source.data.type === ApplicationCommandType.ChatInput &&
-            ["agent", "queue", "reset", "world", "abort", "views", "render"].includes(source.data.name)
+            commands.has(source.data.name)
           ) {
             await api.interactions.defer(source.id, source.token, { flags: MessageFlags.Ephemeral });
             let content;
@@ -504,7 +484,7 @@ export async function execute(
       const receipt = z.object({ run: Id, state: z.enum(["cancelled", "completed"]) }).parse(
         await runAgent({
           ...invocation,
-          input: JSON.stringify({ request: admission.id, reason: "requested by the caller" }),
+          input: { request: admission.id, reason: "requested by the caller" },
           entry: "abort",
         }),
       );
@@ -514,22 +494,15 @@ export async function execute(
     if (admission.input === null) throw new Error("Temporary input is unavailable");
     const input = JSON.parse(admission.input);
     if (admission.source.peer) {
-      const caller = admission.context.caller;
+      const caller = admission.context.caller!;
       const directories = await Promise.all(
         Object.values(config.peers).map(async (peer) => ({ ...peer, directory: await Deno.realPath(peer.directory) })),
       );
       const grant = directories.find((peer) => peer.directory === caller?.agent);
       if (!grant || input.code && !grant.code) throw new Error("target peer authority is not granted");
-      const source = admission.source.peer.directory;
-      if (source !== caller?.agent) throw new Error("peer caller changed");
-      const origin = new Store(parseConfig(await Deno.readTextFile(join(source, "ac.yaml")), source));
-      try {
-        if (origin.authority(admission.source.peer.scope).request !== caller.request) {
-          throw new Error("peer request changed");
-        }
-      } finally {
-        origin.close();
-      }
+      const source = caller.agent;
+      using origin = new Store(parseConfig(await Deno.readTextFile(join(source, "ac.yaml")), source));
+      if (origin.authority(admission.source.peer).request !== caller.request) throw new Error("peer request changed");
     }
     if (admission.source.view === "user" && !policy.user?.members.includes(context.member)) {
       throw new Error("Saved user authority revoked");
@@ -594,7 +567,7 @@ export async function execute(
             agent: policy,
             context,
             entry: "record",
-            input: JSON.stringify({ records }),
+            input: { records },
             signal,
           }),
         );
@@ -615,7 +588,7 @@ export async function execute(
     stage = "request.observe";
     const value = await runAgent({
       ...invocation,
-      input: admission.facts.invocation_attempted ? JSON.stringify({ request: admission.id }) : admission.input,
+      input: admission.facts.invocation_attempted ? { request: admission.id } : input,
       entry: admission.facts.invocation_attempted ? "observe" : admission.source.peer ? "self" : undefined,
       service,
       observe: async (event) => {

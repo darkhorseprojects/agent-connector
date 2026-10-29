@@ -5,8 +5,9 @@ and state; PA supplies bounded process transport. Connector 0.2.0 expects inquir
 
 ## Install and run
 
-Keep agc and agent on PATH. Extract Zinc to an immutable `~/.agents/shared/zinc/BUILD_ID/` directory. Configure Git
-author identity.
+Keep agent on PATH. Extract the complete Connector release to an immutable directory and put its agc executable on PATH
+through a symlink or equivalent; retain `lib/agc/0.2.0/` beside it. Extract Zinc to an immutable
+`~/.agents/shared/zinc/BUILD_ID/` directory. Configure Git author identity.
 
 1. Create `~/.agents/zinc/ac.yaml` from [examples/zinc.yaml](examples/zinc.yaml).
 2. Resolve BUILD_ID; set member/model IDs and provider credentials.
@@ -30,8 +31,8 @@ initialization. Applications advertise optional initialize/settle entries; Conne
 application-specific database schemas.
 
 Zinc packages already contain Cygnet and stopwords under assets/. Do not copy them into each instance. Source builds
-require Deno 2.9.7 and sibling PA sources: `deno task check`, then `deno task compile`. Capabilities require compiled
-agc.
+require Deno 2.9.7 and sibling PA sources: `deno task check`, then `deno task compile`. Deploy the complete `dist/`
+directory, including its libraries. Capabilities require compiled agc; configuration discovery does not install code.
 
 Linux needs libcurl, CA certificates and a Secret Service keyring session. macOS needs curl. Windows needs matching
 Janet/curl DLLs beside agent.exe and the Visual C++ runtime; retain bundled licenses. Unix file modes are not Windows
@@ -99,8 +100,9 @@ but remains revocable when the request closes. Admission, delivery and stop leas
 Reasoning, parallel tools and completed streaming splits remain visible. Footers retain agent/request/run/branch/caller
 coordinates; temporary identities are marked. Known Discord history returns presentation provenance and full content,
 separately from capability-created conversation. Presentation uses acknowledged deltas, not repeated whole-run prefixes.
-Both kinds of sends share delivery intents/receipts; unacknowledged external effects remain uncertain, never
-automatically resent. Output_messages defaults to zero/unlimited; failures retain incident IDs.
+Both kinds of sends share delivery intents/receipts and atomic lease reservation; unacknowledged external effects remain
+uncertain, never automatically resent. Provenance is indexed and batched across each history page. Output_messages
+defaults to zero/unlimited; failures retain incident IDs.
 
 Connect registers commands and stores tokens in the platform keyring. Check only discovers the contract, not
 resources/providers. Incident ID DIRECTORY --json and --debug expose private diagnostics. Accepted workers survive
@@ -108,4 +110,5 @@ Connector exit unless a supervisor kills descendants; use /abort, not Ctrl+C, to
 
 **Ledger schema 1; matching Zinc/Connector 0.2.0 required.** Stop admissions, settle old work, and preserve old
 databases/world Git repositories before provisioning fresh image-based state. No silent migration, code replay or
-compatibility mode. Moving a canonical instance directory requires reconnecting its path-derived keyring entry.
+compatibility mode. Older schema-1 layouts are rejected; preserve them and provision fresh state. Moving a canonical
+instance directory requires reconnecting its path-derived keyring entry.

@@ -1,7 +1,10 @@
+import manifest from "../deno.json" with { type: "json" };
 import { createHash } from "node:crypto";
-import { resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
 import { z } from "zod";
+
+export const libraryDirectory = join(dirname(Deno.realPathSync(Deno.execPath())), "lib", "agc", manifest.version);
 
 const Text = z.string().min(1).regex(/^[^\0]+$/);
 const Positive = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);

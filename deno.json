@@ -2,8 +2,8 @@
   "version": "0.2.0",
   "license": "AGPL-3.0-only",
   "tasks": {
-    "check": "deno fmt --check && deno lint && deno check --frozen src/main.ts",
-    "compile": "deno compile --no-check --frozen --allow-read --allow-write --allow-net --allow-run --allow-env --allow-ffi --allow-sys=uid,gid --include packages --output dist/agc src/main.ts"
+    "check": "deno fmt --check && deno lint && deno check --frozen src/main.ts src/package.ts",
+    "compile": "deno run --allow-read --allow-write src/package.ts && deno compile --no-check --frozen --allow-read --allow-write --allow-net --allow-run --allow-env --allow-ffi --allow-sys=uid,gid --output dist/agc src/main.ts"
   },
   "imports": {
     "@darkhorseprojects/portable-agents": "../portable-agents/sdk/mod.ts",

@@ -4,23 +4,14 @@ import { configureParameters, parseConfig } from "./config.ts";
 import { runAgent } from "./agent.ts";
 
 export async function configureInstance(config: ReturnType<typeof parseConfig>, signal?: AbortSignal) {
-  const libraries = join(config.directory, ".agc", "libraries");
-  await Deno.mkdir(libraries, { recursive: true, mode: 0o700 });
-  for (const name of ["capability", "discord", "agent"]) {
-    const output = join(libraries, `${name}.janet`);
-    const source = await Deno.readTextFile(new URL(`../packages/${name}.janet`, import.meta.url));
-    const staged = `${output}.${crypto.randomUUID()}`;
-    await Deno.writeTextFile(staged, source);
-    await Deno.rename(staged, output);
-  }
   const agents: Record<string, import("./config.ts").Agent> = {};
   for (const [name, agent] of Object.entries(config.agents)) {
-    agents[name] = configureParameters(agent, await runAgent({ agent, entry: "describe", input: "", signal }));
+    agents[name] = configureParameters(agent, await runAgent({ agent, entry: "describe", signal }));
   }
   return { ...config, agents };
 }
 
-export async function createInstance(directory: string, from: string, owner?: string): Promise<string> {
+export async function createInstance(directory: string, from: string, owner?: string) {
   const temporary = owner !== undefined;
   const origin = await Deno.realPath(from);
   const source = await Deno.readTextFile(join(origin, "ac.yaml"));
@@ -61,11 +52,11 @@ export async function createInstance(directory: string, from: string, owner?: st
       )
       : {};
     await Deno.writeTextFile(join(path, "ac.yaml"), stringifyYaml(document), { createNew: true, mode: 0o600 });
-    const target =
-      (await configureInstance(parseConfig(await Deno.readTextFile(join(path, "ac.yaml")), path))).agents[name];
+    const configured = await configureInstance(parseConfig(await Deno.readTextFile(join(path, "ac.yaml")), path));
+    const target = configured.agents[name];
     if (!target.initialize) throw new Error("the application does not expose instance initialization");
-    await runAgent({ agent: target, entry: target.initialize, input: "{}" });
-    return path;
+    await runAgent({ agent: target, entry: target.initialize, input: {} });
+    return { directory: path, config: configured };
   } catch (error) {
     await Deno.remove(path, { recursive: true });
     throw error;

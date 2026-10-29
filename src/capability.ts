@@ -12,7 +12,7 @@ import { Store } from "./store.ts";
 
 export async function capability(directory: string): Promise<void> {
   const config = parseConfig(await Deno.readTextFile(join(directory, "ac.yaml")), directory);
-  const store = new Store(config);
+  using store = new Store(config);
   const encoder = new TextEncoder();
   const controller = new AbortController();
   let watcher: ReturnType<typeof setInterval> | undefined;
@@ -44,6 +44,7 @@ export async function capability(directory: string): Promise<void> {
     const credential = await loadCredential(config.owner ?? directory);
     if (credential.application !== context.application) throw new Error("capability application changed");
     maximumBytes = authority.maximumBytes;
+    if (bytes.length > maximumBytes) throw new Error("capability input exceeds granted byte limit");
     const signal = AbortSignal.any([
       controller.signal,
       ...(authority.expires === null ? [] : [AbortSignal.timeout(Math.max(1, authority.expires - Date.now()))]),
@@ -72,14 +73,17 @@ export async function capability(directory: string): Promise<void> {
       const id = createHash("sha256").update(JSON.stringify([authority.request, request.operation, request.target]))
         .digest("hex");
       let path = await Deno.realPath(peer.directory);
+      let target: Awaited<ReturnType<typeof configureInstance>>;
       if (peer.temporary) {
         const root = resolve(directory, "..", ".ephemeral");
         await Deno.mkdir(root, { recursive: true, mode: 0o700 });
-        temporary = await createInstance(join(root, id.slice(0, 32)), path, directory);
+        const instance = await createInstance(join(root, id.slice(0, 32)), path, directory);
+        temporary = path = instance.directory;
+        target = instance.config;
         settled = true;
-        path = temporary;
+      } else {
+        target = await configureInstance(parseConfig(await Deno.readTextFile(join(path, "ac.yaml")), path), signal);
       }
-      const target = await configureInstance(parseConfig(await Deno.readTextFile(join(path, "ac.yaml")), path), signal);
       const entries = Object.entries(target.agents);
       if (entries.length !== 1) throw new Error("peer invocation requires one named target deployment");
       const [name, agent] = entries[0];
@@ -89,8 +93,6 @@ export async function capability(directory: string): Promise<void> {
       const caller = { agent: directory, request: authority.request, branch: Number(request.operation.split("/")[1]) };
       targetStore.admit({
         id,
-        deployment: agent.deployment,
-        grantExpiresAt: target.limits.grant_lifetime_ms ? Date.now() + target.limits.grant_lifetime_ms : null,
         context: {
           ...context,
           application: identity.application,
@@ -98,21 +100,13 @@ export async function capability(directory: string): Promise<void> {
           member: credential.bot,
           caller,
         },
-        input: JSON.stringify({
-          ...input,
-          queue: false,
-          request: id,
-          author: credential.bot,
-          at: new Date().toISOString(),
-        }),
-        persistent: true,
-        overrides: {},
+        input: { ...input, queue: false },
         source: {
           command: false,
           view: "agent",
           replace: false,
           createThread: false,
-          peer: { directory, scope: request.scope },
+          peer: request.scope,
         },
       }, `peer:${id}`);
       settled = false;
@@ -136,12 +130,12 @@ export async function capability(directory: string): Promise<void> {
           agent,
           context: { ...context, caller },
           entry: "abort",
-          input: JSON.stringify({ request: id, reason: "linked caller cancelled" }),
+          input: { request: id, reason: "linked caller cancelled" },
           signal: AbortSignal.timeout(target.limits.stop_ms),
         });
       }
       if (temporary && agent.settle) {
-        await runAgent({ agent, entry: agent.settle, input: "{}" });
+        await runAgent({ agent, entry: agent.settle, input: {} });
         settled = true;
       }
       const outcome = targetStore.last<{ value?: unknown }>(id, "delivered");
@@ -174,8 +168,7 @@ export async function capability(directory: string): Promise<void> {
   } finally {
     clearInterval(watcher);
     controller.abort();
-    targetStore?.close();
-    store.close();
+    targetStore?.[Symbol.dispose]();
     if (temporary && settled) await Deno.remove(temporary, { recursive: true });
   }
   let offset = 0;
