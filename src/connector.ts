@@ -228,36 +228,41 @@ export async function runConnector({ token, config, commands }: {
           view: editing ? "user" : "agent",
           signal: observing.signal,
         });
-        const result = z.object({
+        const { text, ...result } = z.object({
+          text: z.string(),
           request: z.object({ method: z.string(), url: z.string(), body: z.string() }).optional(),
-          bindings: z.array(z.unknown()).optional(),
           base: z.string().optional(),
           ref: z.string().optional(),
           dirty: z.boolean().optional(),
-        }).parse(value);
+        }).passthrough().parse(value);
         const content = action === "world"
           ? `World ${subcommand} · ${result.ref} @ ${result.base?.slice(0, 7)}${
             result.dirty ? " · unsaved changes" : ""
           }`
           : `Prompt #${point} · ${action}`;
         if (editing) return content;
-        const text = action === "world"
-          ? JSON.stringify(result.bindings ?? [], null, 2)
-          : action === "render"
-          ? result.request!.body
-          : JSON.stringify(value, null, 2);
         const data = new TextEncoder().encode(text);
-        if (data.length > config.limits.rpc_bytes) {
+        const files = action === "world" ? [] : [{
+          name: `${action}-${point}.md`,
+          data,
+          contentType: "text/markdown; charset=utf-8",
+        }, {
+          name: `${action}-${point}.json`,
+          data: new TextEncoder().encode(
+            action === "render" ? result.request!.body : JSON.stringify(result, null, 2),
+          ),
+          contentType: "application/json; charset=utf-8",
+        }];
+        if (
+          (action === "world" ? data.length : files.reduce((size, file) => size + file.data.length, 0)) >
+            config.limits.rpc_bytes
+        ) {
           throw new Error("Inspection exceeds rpc_bytes; increase the configured limit.");
         }
         const messages = action === "world" ? splitDiscordMessages(text, 2000 - content.length - 1, "janet") : [];
         await api.interactions.editReply(source.application_id, source.token, {
           content: content + (action === "world" ? `\n${messages.shift()!.content}` : ""),
-          files: action === "world" ? [] : [{
-            name: `${action}-${point}.json`,
-            data,
-            contentType: "application/json; charset=utf-8",
-          }],
+          files,
           allowed_mentions: { parse: [] },
         });
         for (const message of messages) {
@@ -425,7 +430,7 @@ export async function runConnector({ token, config, commands }: {
               content = await receive(source as APIChatInputApplicationCommandInteraction, shardId);
             } catch (error) {
               console.error(formatDiagnostic(diagnostic(error), source.id, `command.${source.data.name}`));
-              content = String(error).slice(0, 2000);
+              content = formatDiagnostic(diagnostic(error)).slice(0, 2000);
             }
             if (content) await api.interactions.editReply(source.application_id, source.token, { content });
           }
