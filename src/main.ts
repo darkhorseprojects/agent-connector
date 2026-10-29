@@ -1,5 +1,5 @@
 import manifest from "../deno.json" with { type: "json" };
-import { diagnostic, formatDiagnostic, materializeLibraries, runAgent } from "./agent.ts";
+import { diagnostic, formatDiagnostic, runAgent } from "./agent.ts";
 import { join, resolve } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 
@@ -32,21 +32,16 @@ async function main(): Promise<void> {
         data: JSON.parse(data as string),
       }));
       if (Deno.args.includes("--json")) console.log(JSON.stringify(records, null, 2));
-      else {for (const row of records) {
-          console.log(
-            stripVTControlCharacters(
-              `${row.created_at} · #${row.id} · ${row.kind}\n` +
-                (Deno.args.includes("--debug") ? JSON.stringify(row.data, null, 2) : formatDiagnostic(
-                  {
-                    code: row.data.code ?? row.kind,
-                    message: row.data.message ?? "",
-                  },
-                  undefined,
-                  row.data.stage,
-                )),
-            ) + "\n",
+      else {
+        for (const row of records) {
+          const body = Deno.args.includes("--debug") ? JSON.stringify(row.data, null, 2) : formatDiagnostic(
+            { code: row.data.code ?? row.kind, message: row.data.message ?? "" },
+            undefined,
+            row.data.stage,
           );
-        }}
+          console.log(stripVTControlCharacters(`${row.created_at} · #${row.id} · ${row.kind}\n${body}\n`));
+        }
+      }
     } finally {
       db.close();
     }
@@ -64,8 +59,8 @@ async function main(): Promise<void> {
   if (command === "connect") await Deno.mkdir(directory, { recursive: true });
   const path = await Deno.realPath(directory);
   const configPath = join(path, "ac.yaml");
-  const { configureParameters, emptyConfig, parseConfig } = await import("./config.ts");
-  const agents: Record<string, import("./config.ts").Agent> = {};
+  const { emptyConfig, parseConfig } = await import("./config.ts");
+  const { configureInstance } = await import("./instance.ts");
   let source: string;
   try {
     source = await Deno.readTextFile(configPath);
@@ -74,21 +69,16 @@ async function main(): Promise<void> {
     source = emptyConfig();
     await Deno.writeTextFile(configPath, source, { createNew: true, mode: 0o600 });
   }
-  const config = parseConfig(source, path, command === "connect");
-  await materializeLibraries(path);
-  for (const [name, agent] of Object.entries(config.agents)) {
-    agents[name] = configureParameters(
-      agent,
-      await runAgent({
-        agent,
-        entry: "describe",
-        input: "",
-        signal: config.limits.observation_ms ? AbortSignal.timeout(config.limits.observation_ms) : undefined,
-      }),
-    );
+  const deployment = parseConfig(source, path, command === "connect");
+  const config = await configureInstance(
+    deployment,
+    deployment.limits.observation_ms ? AbortSignal.timeout(deployment.limits.observation_ms) : undefined,
+  );
+  const { agents } = config;
+  for (const [name, agent] of Object.entries(agents)) {
     if (command === "init") {
-      if (!agents[name].initialize) throw new Error("application does not expose instance initialization");
-      await runAgent({ agent: agents[name], entry: agents[name].initialize, input: "{}" });
+      if (!agent.initialize) throw new Error("application does not expose instance initialization");
+      await runAgent({ agent, entry: agent.initialize, input: "{}" });
     }
     if (command === "check") console.log(`${name}: ${agent.program.sourceDir}#${agent.program.entryModule}`);
   }

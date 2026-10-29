@@ -38,18 +38,6 @@ export function formatDiagnostic(value: Diagnostic, request?: string, stage?: st
   );
 }
 
-export async function materializeLibraries(directory: string): Promise<void> {
-  const path = join(directory, ".agc", "libraries");
-  await Deno.mkdir(path, { recursive: true, mode: 0o700 });
-  for (const name of ["capability", "discord", "agent"]) {
-    const output = join(path, `${name}.janet`);
-    const source = await Deno.readTextFile(new URL(`../packages/${name}.janet`, import.meta.url));
-    const staged = `${output}.${crypto.randomUUID()}`;
-    await Deno.writeTextFile(staged, source);
-    await Deno.rename(staged, output);
-  }
-}
-
 export async function runAgent(options: {
   agent: Deployment & { profileField?: string };
   context?: InvocationContext;

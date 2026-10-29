@@ -3,7 +3,9 @@
 - Isolated instance provisioning retains immutable code, never copies mutable state or credentials.
 - Configured peer callables reuse target admission and render through target identity. Owned temporary instances join
   before cleanup.
-- Discord and peers share bounded capability transport and stable operation-derived identities.
+- Discord and peers share bounded capability transport and stable operation-derived identities. Synchronous peers
+  try-start through the target's existing lease; busy targets reject instead of queuing. Cross-agent ancestry tracking
+  is removed.
 - Unlimited observation by default; finite durable observation detaches without cancellation. Queue resume/restart
   reattaches without code replay.
 - Presentation retains agent/caller coordinates and provenance; capability presentation uses acknowledged deltas.

@@ -1,9 +1,11 @@
+import { AgentError } from "@darkhorseprojects/portable-agents";
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import { ByteSliceStream } from "@std/streams/byte-slice-stream";
 import { z } from "zod";
-import { configureParameters, parseConfig } from "./config.ts";
-import { diagnostic, materializeLibraries, runAgent } from "./agent.ts";
+import { parseConfig } from "./config.ts";
+import { type Diagnostic, diagnostic, runAgent } from "./agent.ts";
+import { configureInstance, createInstance } from "./instance.ts";
 import { loadCredential } from "./discord/credentials.ts";
 import { selectPolicy } from "./route.ts";
 import { Store } from "./store.ts";
@@ -70,26 +72,18 @@ export async function capability(directory: string): Promise<void> {
       const id = createHash("sha256").update(JSON.stringify([authority.request, request.operation, request.target]))
         .digest("hex");
       let path = await Deno.realPath(peer.directory);
-      const ancestry = [...context.ancestry ?? [], directory];
       if (peer.temporary) {
         const root = resolve(directory, "..", ".ephemeral");
         await Deno.mkdir(root, { recursive: true, mode: 0o700 });
-        const { createInstance } = await import("./instance.ts");
         temporary = await createInstance(join(root, id.slice(0, 32)), path, directory);
         settled = true;
         path = temporary;
       }
-      if (ancestry.includes(path)) throw new Error("synchronous peer cycle rejected");
-      const target = parseConfig(await Deno.readTextFile(join(path, "ac.yaml")), path);
+      const target = await configureInstance(parseConfig(await Deno.readTextFile(join(path, "ac.yaml")), path), signal);
       const entries = Object.entries(target.agents);
       if (entries.length !== 1) throw new Error("peer invocation requires one named target deployment");
-      const [name, deployment] = entries[0];
-      const agent = configureParameters(
-        deployment,
-        await runAgent({ agent: deployment, entry: "describe", input: "", signal }),
-      );
+      const [name, agent] = entries[0];
       const identity = temporary ? credential : await loadCredential(path);
-      await materializeLibraries(path);
       targetStore = new Store(target);
       if (temporary && !agent.settle) throw new Error("temporary instances require an application settlement entry");
       const caller = { agent: directory, request: authority.request, branch: Number(request.operation.split("/")[1]) };
@@ -103,9 +97,14 @@ export async function capability(directory: string): Promise<void> {
           policy: name,
           member: credential.bot,
           caller,
-          ancestry,
         },
-        input: JSON.stringify({ ...input, request: id, author: credential.bot, at: new Date().toISOString() }),
+        input: JSON.stringify({
+          ...input,
+          queue: false,
+          request: id,
+          author: credential.bot,
+          at: new Date().toISOString(),
+        }),
         persistent: true,
         overrides: {},
         source: {
@@ -146,7 +145,11 @@ export async function capability(directory: string): Promise<void> {
         settled = true;
       }
       const outcome = targetStore.last<{ value?: unknown }>(id, "delivered");
-      if (!outcome) throw new Error(`Peer ${request.target} did not complete; inspect target request ${id}`);
+      if (!outcome) {
+        const failure = targetStore.last<Diagnostic>(id, "failure");
+        if (failure) throw new AgentError(failure.code, failure.message, failure.detail, failure.context);
+        throw new Error(`Peer ${request.target} has no terminal outcome; inspect target request ${id}`);
+      }
       value = {
         agent: path,
         request: id,

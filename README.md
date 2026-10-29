@@ -62,8 +62,11 @@ peers:
 Research must independently trust the caller's canonical directory too. Target routes must authorize the invoking
 bot/channel. Proxies expose `(research request)` and reuse target admission, configuration, state and rendering. Target
 resource limits are not caller-overridable. Code requires the target's explicit peer grant. Stable operation-derived
-request IDs retain independent target outcomes; caller coordinates and ancestry reject synchronous cycles. Cancellation
-links only that request. Persistent targets render using their own bot credentials.
+request IDs retain independent target outcomes and caller coordinates. Synchronous peers use `queue: false`: the target
+acquires its existing execution/world lease immediately or returns `AgentBusy`. Busy calls do not queue or retry,
+including after interruption; explicit resume is also nonqueued. This prevents nested and concurrent ownership cycles
+without ancestry tracking or a shared scheduler. Cancellation links only that request. Persistent targets render using
+their own bot credentials.
 
 Set `temporary: true` on a peer to create an owned computational instance from its configuration under .ephemeral/. The
 same provisioning path initializes it; it renders under the invoking bot with temporary identity. No bot token is

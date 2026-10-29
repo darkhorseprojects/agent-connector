@@ -92,7 +92,6 @@ export type InvocationContext = Readonly<{
   guild?: string;
   message: string;
   caller?: { agent: string; request: string; branch: number };
-  ancestry?: string[];
 }>;
 
 export function parseConfig(source: string, directory: string, allowEmpty = false) {

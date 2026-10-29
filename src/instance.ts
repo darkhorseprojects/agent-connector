@@ -1,7 +1,24 @@
 import { basename, join, relative } from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
 import { configureParameters, parseConfig } from "./config.ts";
-import { materializeLibraries, runAgent } from "./agent.ts";
+import { runAgent } from "./agent.ts";
+
+export async function configureInstance(config: ReturnType<typeof parseConfig>, signal?: AbortSignal) {
+  const libraries = join(config.directory, ".agc", "libraries");
+  await Deno.mkdir(libraries, { recursive: true, mode: 0o700 });
+  for (const name of ["capability", "discord", "agent"]) {
+    const output = join(libraries, `${name}.janet`);
+    const source = await Deno.readTextFile(new URL(`../packages/${name}.janet`, import.meta.url));
+    const staged = `${output}.${crypto.randomUUID()}`;
+    await Deno.writeTextFile(staged, source);
+    await Deno.rename(staged, output);
+  }
+  const agents: Record<string, import("./config.ts").Agent> = {};
+  for (const [name, agent] of Object.entries(config.agents)) {
+    agents[name] = configureParameters(agent, await runAgent({ agent, entry: "describe", input: "", signal }));
+  }
+  return { ...config, agents };
+}
 
 export async function createInstance(directory: string, from: string, owner?: string): Promise<string> {
   const temporary = owner !== undefined;
@@ -44,11 +61,10 @@ export async function createInstance(directory: string, from: string, owner?: st
       )
       : {};
     await Deno.writeTextFile(join(path, "ac.yaml"), stringifyYaml(document), { createNew: true, mode: 0o600 });
-    await materializeLibraries(path);
-    const target = parseConfig(await Deno.readTextFile(join(path, "ac.yaml")), path).agents[name];
-    const discovered = configureParameters(target, await runAgent({ agent: target, entry: "describe", input: "" }));
-    if (!discovered.initialize) throw new Error("the application does not expose instance initialization");
-    await runAgent({ agent: discovered, entry: discovered.initialize, input: "{}" });
+    const target =
+      (await configureInstance(parseConfig(await Deno.readTextFile(join(path, "ac.yaml")), path))).agents[name];
+    if (!target.initialize) throw new Error("the application does not expose instance initialization");
+    await runAgent({ agent: target, entry: target.initialize, input: "{}" });
     return path;
   } catch (error) {
     await Deno.remove(path, { recursive: true });
