@@ -22,9 +22,7 @@ export async function capability(directory: string): Promise<void> {
   let temporary: string | undefined;
   let settled = false;
   try {
-    const bytes = new Uint8Array(
-      await new Response(Deno.stdin.readable.pipeThrough(new ByteSliceStream(0, maximumBytes + 1))).arrayBuffer(),
-    );
+    const bytes = await new Response(Deno.stdin.readable.pipeThrough(new ByteSliceStream(0, maximumBytes + 1))).bytes();
     if (bytes.length > maximumBytes) throw new Error("capability input exceeds byte limit");
     const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
     if (!text.endsWith("\n") || text.indexOf("\n") !== text.length - 1) throw new Error("invalid capability input");

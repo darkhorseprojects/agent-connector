@@ -290,11 +290,6 @@ export class Store {
     const receipts: string[] = [];
     for (const message of messages) {
       signal.throwIfAborted();
-      const receipt = this.#sql.get`SELECT message FROM deliveries WHERE request=${request} AND key=${message.key}`;
-      if (receipt?.message) {
-        receipts.push(receipt.message as string);
-        continue;
-      }
       const maximum = this.config.limits.output_messages;
       const reserved = this.#sql.get`INSERT INTO request_events(request,kind,data)
         SELECT r.id,'delivery_attempt',CASE WHEN persistent=1 AND json_extract(d.value,'$.persistent')
@@ -303,9 +298,8 @@ export class Store {
         WHERE r.id=${request} AND is_open AND json_type(facts,'$.abort_requested') IS NULL
           AND (${maximum}=0 OR (SELECT count(*) FROM request_events WHERE request=${request} AND kind='delivery_attempt')<${maximum})
         ON CONFLICT DO NOTHING RETURNING id`;
-      const id = reserved?.id ??
-        this.#sql.get`SELECT id FROM deliveries WHERE request=${request} AND key=${message.key}`?.id;
-      if (id === undefined) {
+      let row = this.#sql.get`SELECT * FROM deliveries WHERE request=${request} AND key=${message.key}`;
+      if (!row) {
         const available = this.#sql
           .get`SELECT is_open AND json_type(facts,'$.abort_requested') IS NULL available FROM requests WHERE id=${request}`
           ?.available;
@@ -314,13 +308,13 @@ export class Store {
           available ? `output_messages=${maximum} exhausted; set 0 for unlimited` : "Request closed",
         );
       }
+      const id = row.id;
       const heartbeat = reserved && setInterval(() => {
         this.#sql.run`UPDATE sending SET expires=${Date.now() + this.config.limits.stop_ms} WHERE id=${id}`;
       }, Math.max(1, Math.floor(this.config.limits.stop_ms / 3)));
       try {
         while (true) {
           signal.throwIfAborted();
-          const row = this.#sql.get`SELECT * FROM deliveries WHERE request=${request} AND key=${message.key}`!;
           if (row.message) {
             receipts.push(row.message as string);
             break;
@@ -331,6 +325,7 @@ export class Store {
               throw new Error(`AMBIGUOUS delivery ${message.key}; inspect before resending`);
             }
             await setTimeout(Math.min(100, this.config.limits.stop_ms), undefined, { signal });
+            row = this.#sql.get`SELECT * FROM deliveries WHERE request=${request} AND key=${message.key}`!;
             continue;
           }
           const sent = await api.channels.createMessage(channel, {

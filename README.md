@@ -87,9 +87,9 @@ expiry, cancellation, identity and ownership. Keep trusted modules outside writa
 
 Messages and /agent replace current work; /queue add queues without replacement. Queue list/abort/resume and /abort
 manage admissions. A standalone Janet fence is allowlisted direct execution; surrounding prose/history is never
-executed. World view returns bounded binding inventory; save/discard/switch/remove use the same application operations
-as code. Editing requires execution authority; viewing requires inspection or execution authority. Views/render download
-recorded windows or exact requests privately.
+executed. World view displays Janet definition source; save/discard/switch/remove use the same application operations as
+code. Editing requires execution authority; viewing requires inspection or execution authority. Views/render show
+application-provided summaries and download readable recorded windows or exact requests privately.
 
 Observation defaults to unlimited (observation_ms: 0). A finite durable observation timeout detaches, not fails or
 cancels execution. Queue resume or Connector restart reattaches using the same immutable ID. Observe does not rerun

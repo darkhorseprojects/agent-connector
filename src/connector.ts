@@ -43,9 +43,7 @@ async function loadImages(attachments: readonly APIAttachment[], signal: AbortSi
     }
     const response = await fetch(url, { redirect: "error", signal });
     if (!response.ok || !response.body) throw new Error(`image download failed: HTTP ${response.status}`);
-    const data = new Uint8Array(
-      await new Response(response.body.pipeThrough(new ByteSliceStream(0, remaining + 1))).arrayBuffer(),
-    );
+    const data = await new Response(response.body.pipeThrough(new ByteSliceStream(0, remaining + 1))).bytes();
     if (!data.length || data.length > remaining) throw new Error("invalid image length");
     total += data.length;
     images.push({ type: type!, data: data.toBase64() });
@@ -116,11 +114,9 @@ export async function runConnector({ token, config, commands }: {
     if (!command && source.webhook_id !== undefined) return;
     if (!command && source.author.bot) {
       if (!source.mentions.some((user) => user.id === config.identity.bot)) return;
-      let trusted = false;
-      for (const peer of Object.values(config.peers)) {
-        if (peer.mention && !peer.temporary && peer.bot === source.author.id) trusted = true;
-      }
-      if (!trusted) return;
+      if (
+        !Object.values(config.peers).some((peer) => peer.mention && !peer.temporary && peer.bot === source.author.id)
+      ) return;
     }
     if ((await gateway.fetchStatus()).get(shardId) !== WebSocketShardStatus.Ready) {
       if (!command) return;
@@ -159,17 +155,10 @@ export async function runConnector({ token, config, commands }: {
     const action = command ? source.data.name : "message";
     const subcommand = command ? source.data.options?.[0]?.name : undefined;
     if (command && source.type === InteractionType.ApplicationCommandAutocomplete) {
-      if (!policy || !["agent", "queue"].includes(action)) {
-        await api.interactions.createAutocompleteResponse(source.id, source.token, { choices: [] });
-        return;
-      }
-      const key = `catalog:${member}:${context.channel}`;
-      using observing = observe(key, false, 2000);
-      if (!observing) {
-        await api.interactions.createAutocompleteResponse(source.id, source.token, { choices: [] });
-        return;
-      }
+      using observing = observe(`catalog:${member}:${context.channel}`, false, 2000);
+      let choices: { name: string; value: string }[] = [];
       try {
+        if (!policy || !["agent", "queue"].includes(action) || !observing) return;
         const focused = fields.find((item) => "focused" in item && item.focused);
         const field = focused && policy.parameters[focused.name];
         if (!field?.autocomplete) throw new Error("autocomplete option is not enabled");
@@ -189,13 +178,12 @@ export async function runConnector({ token, config, commands }: {
         );
         if (matches.some((model) => model.ref.length > 100)) throw new Error("model reference exceeds Discord limit");
         observing.signal.throwIfAborted();
-        await api.interactions.createAutocompleteResponse(source.id, source.token, {
-          choices: matches.map((model) => ({ name: model.ref, value: model.ref })),
-        });
+        choices = matches.map((model) => ({ name: model.ref, value: model.ref }));
       } catch (error) {
-        if (!observing.controller.signal.aborted) {
-          console.error(formatDiagnostic(diagnostic(error), source.id, "models.autocomplete"));
-          await api.interactions.createAutocompleteResponse(source.id, source.token, { choices: [] });
+        console.error(formatDiagnostic(diagnostic(error), source.id, "models.autocomplete"));
+      } finally {
+        if (!observing?.controller.signal.aborted) {
+          await api.interactions.createAutocompleteResponse(source.id, source.token, { choices });
         }
       }
       return;
@@ -228,19 +216,12 @@ export async function runConnector({ token, config, commands }: {
           view: editing ? "user" : "agent",
           signal: observing.signal,
         });
-        const { text, ...result } = z.object({
+        const { text, summary, ...result } = z.object({
           text: z.string(),
-          request: z.object({ method: z.string(), url: z.string(), body: z.string() }).optional(),
-          base: z.string().optional(),
-          ref: z.string().optional(),
-          dirty: z.boolean().optional(),
+          summary: z.string(),
+          request: z.object({ body: z.string() }).optional(),
         }).passthrough().parse(value);
-        const content = action === "world"
-          ? `World ${subcommand} · ${result.ref} @ ${result.base?.slice(0, 7)}${
-            result.dirty ? " · unsaved changes" : ""
-          }`
-          : `Prompt #${point} · ${action}`;
-        if (editing) return content;
+        if (editing) return summary;
         const data = new TextEncoder().encode(text);
         const files = action === "world" ? [] : [{
           name: `${action}-${point}.md`,
@@ -259,9 +240,9 @@ export async function runConnector({ token, config, commands }: {
         ) {
           throw new Error("Inspection exceeds rpc_bytes; increase the configured limit.");
         }
-        const messages = action === "world" ? splitDiscordMessages(text, 2000 - content.length - 1, "janet") : [];
+        const messages = action === "world" ? splitDiscordMessages(text, 2000 - summary.length - 1, "janet") : [];
         await api.interactions.editReply(source.application_id, source.token, {
-          content: content + (action === "world" ? `\n${messages.shift()!.content}` : ""),
+          content: summary + (action === "world" ? `\n${messages.shift()!.content}` : ""),
           files,
           allowed_mentions: { parse: [] },
         });
