@@ -56,7 +56,14 @@ export async function runConnector({ token, config, commands }: {
   config: ConnectorConfig;
   commands: ReadonlySet<string>;
 }) {
-  const store = new Store(config);
+  using store = new Store(config);
+  using lock = await Deno.open(join(config.directory, ".agc", "connector.lock"), {
+    create: true,
+    write: true,
+    mode: 0o600,
+  });
+  if (!await lock.tryLock(true)) throw new Error("Connector is already running for this instance");
+  store.recover();
   const rest = new REST({ version: "10" }).setToken(token);
   const api = new API(rest);
   const gateway = new WebSocketManager({
@@ -97,7 +104,6 @@ export async function runConnector({ token, config, commands }: {
       if (!admission.ready || observations.has(key)) continue;
       const observing = observe(key, abort, abort ? config.limits.stop_ms : config.limits.observation_ms);
       if (!observing) continue;
-      if (!abort) store.event(admission.id, "preparation_started");
       void execute(admission, config, api, store, sessions, observing.signal, abort)
         .catch(console.error).finally(() => observing[Symbol.dispose]());
     }
@@ -144,8 +150,10 @@ export async function runConnector({ token, config, commands }: {
       application: config.identity.application,
       policy: "",
       message: source.id,
+      messageChannel: command ? undefined : channelId,
+      parent,
     };
-    const selected = selectPolicy(config, { ...context, parent });
+    const selected = selectPolicy(config, context);
     context.policy = selected.policy!;
     const policy = config.agents[context.policy];
     const fields = command
@@ -361,11 +369,9 @@ export async function runConnector({ token, config, commands }: {
         Object.entries(overrides).filter(([name]) => policy.parameters[name].path[0] === "config"),
       ),
       source: {
-        command,
         view,
         replace: action !== "queue",
         preferences: request.createThread ? preferences : undefined,
-        parent,
         createThread: request.createThread,
       },
     }, `${command ? "interaction" : "message"}:${config.identity.application}:${source.id}`);
@@ -434,6 +440,7 @@ export async function runConnector({ token, config, commands }: {
   });
   gateway.on(WebSocketShardEvents.Resumed, drain);
   await gateway.connect();
+  await new Promise<never>(() => {});
 }
 
 export async function execute(
@@ -446,7 +453,7 @@ export async function execute(
   abort: boolean,
 ) {
   let stage = abort ? "request.abort" : "message.prepare";
-  const context = { ...admission.context, channel: admission.facts.thread_ready?.channel ?? admission.context.channel };
+  const context = store.context(admission);
   const policy = config.agents[admission.context.policy];
   let typing: ReturnType<typeof setInterval> | undefined;
   try {
@@ -455,17 +462,15 @@ export async function execute(
       store.event(admission.id, "cancelled");
       return;
     }
-    if (
-      !policy ||
-      selectPolicy(config, { ...admission.context, parent: admission.source.parent }).policy !==
-        admission.context.policy
-    ) {
-      throw new Error("Saved request is no longer authorized here.");
-    }
-    if (policy.deployment !== admission.deployment) {
-      throw new Error("Saved deployment changed; inspect the original request.");
-    }
-    const invocation = { agent: policy, context, override: admission.overrides, view: admission.source.view, signal };
+    store.authorize(admission.id, false);
+    const invocation = {
+      agent: policy,
+      context,
+      override: admission.overrides,
+      view: admission.source.view,
+      signal,
+      credentialDirectory: config.credentialDirectory,
+    };
     if (abort) {
       const receipt = z.object({ run: Id, state: z.enum(["cancelled", "completed"]) }).parse(
         await runAgent({
@@ -477,10 +482,11 @@ export async function execute(
       store.event(admission.id, "cancelled", receipt);
       return;
     }
+    if (!admission.facts.invocation_attempted && !store.prepare(admission.id)) return;
     if (admission.input === null) throw new Error("Temporary input is unavailable");
     const input = JSON.parse(admission.input);
-    if (admission.source.peer) {
-      const caller = admission.context.caller!;
+    if (admission.context.caller) {
+      const caller = admission.context.caller;
       const directories = await Promise.all(
         Object.values(config.peers).map(async (peer) => ({ ...peer, directory: await Deno.realPath(peer.directory) })),
       );
@@ -488,10 +494,7 @@ export async function execute(
       if (!grant || input.code && !grant.code) throw new Error("target peer authority is not granted");
       const source = caller.agent;
       using origin = new Store(parseConfig(await Deno.readTextFile(join(source, "ac.yaml")), source));
-      if (origin.authority(admission.source.peer).request !== caller.request) throw new Error("peer request changed");
-    }
-    if (admission.source.view === "user" && !policy.user?.members.includes(context.member)) {
-      throw new Error("Saved user authority revoked");
+      origin.authorize(caller.request);
     }
     if (admission.source.createThread && !admission.facts.thread_ready) {
       const source = await api.channels.getMessage(admission.context.channel, admission.context.message);
@@ -562,7 +565,6 @@ export async function execute(
       const head = page.at(-1)?.id ?? context.message;
       store.advance(lane, BigInt(head) > BigInt(context.message) ? head : context.message);
     }
-    const service = policy.discord || Object.keys(policy.peers).length ? store.grant(admission.id) : undefined;
     stage = "request.ready";
     typing = setInterval(() => {
       if (!signal.aborted) void api.channels.showTyping(context.channel).catch(() => {});
@@ -575,8 +577,9 @@ export async function execute(
     const value = await runAgent({
       ...invocation,
       input: admission.facts.invocation_attempted ? { request: admission.id } : input,
-      entry: admission.facts.invocation_attempted ? "observe" : admission.source.peer ? "self" : undefined,
-      service,
+      entry: admission.facts.invocation_attempted ? "observe" : admission.context.caller ? "self" : undefined,
+      request: admission.id,
+      expires: admission.grantExpiresAt,
       observe: async (event) => {
         if (event.type === "stderr") {
           const value = { code: "AgentStderr", message: event.text };
@@ -595,7 +598,7 @@ export async function execute(
   } catch (error) {
     const timeout = signal.aborted && signal.reason?.name === "TimeoutError";
     if (signal.aborted && !timeout || !abort && store.last(admission.id, "abort_requested")) return;
-    if (timeout && !abort && admission.persistent) {
+    if (timeout && !abort && admission.persistent && store.last(admission.id, "invocation_attempted")) {
       store.event(admission.id, "observation_detached");
       return;
     }

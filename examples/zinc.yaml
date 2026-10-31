@@ -24,8 +24,8 @@ agents:
       repl:
         bindings: ["*"]
         values: ["*"]
-        modules:
-          discord: "${discord.capability}"
+        imports:
+          discord: { module: "@connector/discord" }
       memory-retrieval: true
       cygnet: "${directory}/../shared/zinc/BUILD_ID/assets/cygnet.db"
       stopwords: "${directory}/../shared/zinc/BUILD_ID/assets/stopwords.json"

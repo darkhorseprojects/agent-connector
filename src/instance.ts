@@ -11,8 +11,7 @@ export async function configureInstance(config: ReturnType<typeof parseConfig>, 
   return { ...config, agents };
 }
 
-export async function createInstance(directory: string, from: string, owner?: string) {
-  const temporary = owner !== undefined;
+export async function createInstance(directory: string, from: string, temporary = false) {
   const origin = await Deno.realPath(from);
   const source = await Deno.readTextFile(join(origin, "ac.yaml"));
   const config = parseConfig(source, origin);
@@ -26,7 +25,6 @@ export async function createInstance(directory: string, from: string, owner?: st
   try {
     const document = parseYaml(source) as Record<string, unknown>;
     const agent = (document.agents as Record<string, Record<string, unknown>>)[previous];
-    document.owner = owner;
     document.agents = {
       [name]: {
         ...agent,
@@ -35,7 +33,6 @@ export async function createInstance(directory: string, from: string, owner?: st
         dependencies: Object.fromEntries(
           Object.entries(deployment.program.dependencies).map(([name, target]) => [name, relative(path, target)]),
         ),
-        environment: deployment.environment,
         config: temporary ? { ...deployment.config, ephemeral: true } : deployment.config,
       },
     };

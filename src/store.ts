@@ -4,10 +4,10 @@ import type { Diagnostic } from "./agent.ts";
 import type { API } from "@discordjs/core/http-only";
 import { join } from "node:path";
 import { setTimeout } from "node:timers/promises";
-import { type InvocationContext, libraryDirectory, type Overrides, type parseConfig } from "./config.ts";
+import { type InvocationContext, type Overrides, type parseConfig } from "./config.ts";
+import { selectPolicy } from "./route.ts";
 import { render } from "./discord/renderer.ts";
 
-export type CapabilityContext = InvocationContext & { parent?: string; messageChannel?: string };
 type Facts = Partial<{
   preparation_started: Record<string, never>;
   invocation_attempted: Record<string, never>;
@@ -24,29 +24,20 @@ type Facts = Partial<{
   diagnostic: { code: string; level: string };
   delivery_ack: { key: string; message: string };
 }>;
-export type Authority = {
-  request: string;
-  context: CapabilityContext;
-  expires: number | null;
-  maximumBytes: number;
-  deployment: string;
-};
 export type Request = {
   facts: Facts;
   id: string;
   deployment: string;
+  grantExpiresAt: number | null;
   context: InvocationContext;
   input: string | null;
   persistent: boolean;
   overrides: Overrides;
   source: {
-    command: boolean;
     view: "agent" | "user";
     preferences?: Record<string, unknown>;
     replace: boolean;
-    parent?: string;
     createThread: boolean;
-    peer?: string;
   };
 };
 export type Delivery = {
@@ -138,16 +129,6 @@ export class Store {
           GROUP BY p.id;
       END;
       CREATE TABLE cursors(source TEXT PRIMARY KEY,message TEXT NOT NULL) STRICT;
-      CREATE TABLE capabilities (
-        scope TEXT PRIMARY KEY,request TEXT NOT NULL UNIQUE REFERENCES requests(id),maximum_bytes INTEGER NOT NULL
-      ) STRICT;
-      CREATE VIEW authorities AS SELECT c.scope,c.maximum_bytes,
-        json_object('request',r.id,'deployment',r.deployment,'expires',r.grant_expires_at,
-          'context',json_patch(r.context,json_object('channel',coalesce(json_extract(r.facts,'$.thread_ready.channel'),json_extract(r.context,'$.channel')),
-            'parent',CASE WHEN json_extract(r.source,'$.createThread') THEN json_extract(r.context,'$.channel') ELSE json_extract(r.source,'$.parent') END,
-            'messageChannel',CASE WHEN NOT json_extract(r.source,'$.command') THEN json_extract(r.context,'$.channel') END))) authority
-        FROM capabilities c JOIN requests r ON r.id=c.request
-        WHERE r.is_open AND json_type(r.facts,'$.abort_requested') IS NULL;
       PRAGMA user_version=1;`);
         }
         db.exec("COMMIT");
@@ -204,29 +185,26 @@ export class Store {
     return admitted;
   }
 
-  grant(request: string) {
-    if (!Deno.build.standalone) throw new Error("Discord capabilities require the compiled agc executable");
-    const scope = this.#sql.get`INSERT INTO capabilities(scope,request,maximum_bytes)
-      VALUES(${crypto.getRandomValues(new Uint8Array(32)).toHex()},${request},${this.config.limits.rpc_bytes})
-      ON CONFLICT(request) DO UPDATE SET request=excluded.request RETURNING scope`!.scope as string;
-    const authority = this.authority(scope);
-    return {
-      module: join(libraryDirectory, "discord.janet"),
-      config: {
-        scope,
-        maximumBytes: authority.maximumBytes,
-        timeoutMs: authority.expires === null ? 0 : Math.max(1, authority.expires - Date.now()),
-        command: [Deno.execPath(), "capability", this.config.directory],
-      },
-    };
-  }
-
-  authority(scope: string): Authority {
-    const row = this.#sql
-      .get`SELECT json_set(authority,'$.maximumBytes',min(maximum_bytes,${this.config.limits.rpc_bytes})) authority
-      FROM authorities WHERE scope=${scope} AND (json_extract(authority,'$.expires') IS NULL OR json_extract(authority,'$.expires')>${Date.now()})`;
-    if (!row) throw new Error("Capability scope expired or revoked");
-    return JSON.parse(row.authority as string);
+  authorize(id: string, active = true): Request {
+    const request = this.request(id);
+    if (
+      !request ||
+      !request.facts.abort_requested && request.grantExpiresAt !== null && request.grantExpiresAt <= Date.now() ||
+      active && (!request.facts.invocation_attempted || request.facts.abort_requested ||
+          request.facts.delivered || request.facts.cancelled || request.facts.failure)
+    ) {
+      throw new Error("Request authority expired or revoked");
+    }
+    const policy = this.config.agents[request.context.policy];
+    const context = this.context(request);
+    if (
+      !policy || policy.deployment !== request.deployment ||
+      selectPolicy(this.config, context).policy !== request.context.policy ||
+      request.source.view === "user" && !request.facts.abort_requested && !policy.user?.members.includes(context.member)
+    ) {
+      throw new Error("Request authority changed");
+    }
+    return { ...request, context };
   }
 
   event<K extends keyof Facts>(
@@ -346,24 +324,55 @@ export class Store {
     return receipts;
   }
 
-  open(
-    context?: Pick<InvocationContext, "policy" | "member" | "channel">,
-  ): (Request & { ready: boolean; abort: boolean; detached: boolean; observationKey: string })[] {
+  recover(): void {
     this.#sql.run`INSERT INTO request_events(request,kind,data)
       SELECT id,'failure',json_object('code','TemporaryInputLost','stage','admission') FROM requests
       WHERE is_open AND persistent=0 AND json_type(facts,'$.invocation_attempted') IS NULL
-        AND json_type(facts,'$.abort_requested') IS NULL AND id NOT IN (SELECT value FROM json_each(${
-      JSON.stringify([...this.#temporary.keys()])
-    }))`;
+        AND json_type(facts,'$.abort_requested') IS NULL`;
+    this.#sql.run`INSERT INTO request_events(request,kind,data)
+      SELECT id,'failure',json_object('code','PreparationInterrupted','stage','preparation') FROM requests
+      WHERE is_open AND json_type(context,'$.caller') IS NULL
+        AND json_type(facts,'$.preparation_started') IS NOT NULL
+        AND json_type(facts,'$.invocation_attempted') IS NULL
+        AND json_type(facts,'$.abort_requested') IS NULL`;
+  }
+
+  request(id: string): Request | undefined {
+    const row = this.#sql.get`SELECT record FROM request_rows WHERE id=${id}`;
+    if (!row) return;
+    const request: Request = JSON.parse(row.record as string);
+    return { ...request, input: this.#temporary.get(id) ?? request.input };
+  }
+
+  context(request: Request) {
+    return {
+      ...request.context,
+      channel: request.facts.thread_ready?.channel ?? request.context.channel,
+      parent: request.source.createThread ? request.context.channel : request.context.parent,
+    };
+  }
+
+  prepare(id: string): boolean {
+    return !!this.#sql.get`INSERT INTO request_events(request,kind,data)
+      SELECT id,'preparation_started','{}' FROM requests WHERE id=${id} AND is_open
+        AND json_type(facts,'$.preparation_started') IS NULL
+        AND json_type(facts,'$.abort_requested') IS NULL RETURNING id`;
+  }
+
+  open(
+    context?: Pick<InvocationContext, "policy" | "member" | "channel">,
+  ): (Request & { ready: boolean; abort: boolean; detached: boolean; observationKey: string })[] {
     return this.#sql.all`WITH ranked AS (
       SELECT *,row_number() OVER (PARTITION BY lane ORDER BY
         (json_type(facts,'$.preparation_started') IS NOT NULL) DESC,replacing DESC,sequence) position
-      FROM request_rows WHERE is_open OR abort AND json_type(facts,'$.cancelled') IS NULL
+      FROM request_rows WHERE is_open AND json_type(context,'$.caller') IS NULL
+        OR abort AND json_type(facts,'$.cancelled') IS NULL
     ) SELECT record,abort,id||iif(abort,':abort','') observation_key,
       (SELECT kind FROM request_events WHERE request=r.id AND kind IN ('observation_detached','observation_resumed') ORDER BY id DESC LIMIT 1)='observation_detached' detached,
       CASE WHEN abort THEN (SELECT kind FROM request_events
         WHERE request=r.id AND kind IN ('abort_requested','failure') ORDER BY id DESC LIMIT 1)='abort_requested'
-      ELSE position=1 AND (SELECT kind FROM request_events WHERE request=r.id AND kind IN ('observation_detached','observation_resumed') ORDER BY id DESC LIMIT 1) IS NOT 'observation_detached' AND NOT EXISTS(SELECT 1 FROM ranked b WHERE b.abort
+      ELSE position=1 AND (json_type(facts,'$.preparation_started') IS NULL OR json_type(facts,'$.invocation_attempted') IS NOT NULL)
+        AND (SELECT kind FROM request_events WHERE request=r.id AND kind IN ('observation_detached','observation_resumed') ORDER BY id DESC LIMIT 1) IS NOT 'observation_detached' AND NOT EXISTS(SELECT 1 FROM ranked b WHERE b.abort
         AND b.policy=r.policy AND b.member=r.member AND (b.channel=r.channel OR b.destination=r.channel)) END ready
       FROM ranked r WHERE ${context?.policy ?? null} IS NULL OR policy=${context?.policy ?? null}
         AND member=${context?.member ?? null} AND (channel=${context?.channel ?? null} OR destination=${

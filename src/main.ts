@@ -47,17 +47,20 @@ async function main(): Promise<void> {
     }
     return;
   }
-  if (command === "capability" && args.length === 1) {
-    const { capability } = await import("./capability.ts");
-    await capability(await Deno.realPath(resolve(args[0])));
+  if (command === "import" && args.length === 4) {
+    const { importModule } = await import("./imports.ts");
+    await importModule(await Deno.realPath(resolve(args[0])), args[1], args[2], await Deno.realPath(resolve(args[3])));
     Deno.exit(Deno.exitCode);
   }
   if (!["connect", "init", "check", "run"].includes(command) || args.length > 1) {
     throw new Error(`usage: agc connect|init|check|run [DIRECTORY]`);
   }
   const directory = resolve(args[0] ?? ".");
-  if (command === "connect") await Deno.mkdir(directory, { recursive: true });
+  if (command === "connect") await Deno.mkdir(directory, { recursive: true, mode: 0o700 });
   const path = await Deno.realPath(directory);
+  if (Deno.build.os !== "windows" && ((await Deno.stat(path)).mode! & 0o077)) {
+    throw new Error("instance directory must be private; run chmod 700 on the instance directory");
+  }
   const configPath = join(path, "ac.yaml");
   const { emptyConfig, parseConfig } = await import("./config.ts");
   const { configureInstance } = await import("./instance.ts");

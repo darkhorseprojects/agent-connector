@@ -1,5 +1,10 @@
-import { AgentError, decodeOutput, encodeRequest, LineDecoder } from "@darkhorseprojects/portable-agents";
-import { join } from "node:path";
+import {
+  AgentError,
+  decodeOutput,
+  encodeRequest,
+  type ForeignImport,
+  LineDecoder,
+} from "@darkhorseprojects/portable-agents";
 import { stripVTControlCharacters } from "node:util";
 import {
   type Deployment,
@@ -8,7 +13,6 @@ import {
   libraryDirectory,
   type Overrides,
 } from "./config.ts";
-import type { Store } from "./store.ts";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -49,18 +53,19 @@ export async function runAgent(options: {
   context?: InvocationContext;
   input?: unknown;
   override?: Overrides;
-  service?: ReturnType<Store["grant"]>;
+  request?: string;
+  expires?: number | null;
+  credentialDirectory?: string;
   entry?: string;
   view?: "agent" | "user";
   signal?: AbortSignal;
   observe?: (event: Observation) => Promise<void>;
 }): Promise<unknown> {
-  const { agent, service, context } = options;
+  const { agent, context } = options;
   const variables = {
     ...context,
     guild: context?.guild ?? "",
     directory: agent.directory,
-    "discord.capability": agent.discord && options.entry !== "models" ? service : undefined,
   };
   const discovery = options.entry === "describe";
   const config = discovery
@@ -74,27 +79,37 @@ export async function runAgent(options: {
         : []),
     ]
   ) {
-    profile.identity = agent.directory;
+    profile.identity = agent.instance;
     if (context?.caller) profile.caller = context.caller;
-    if (!discovery && service && profile.repl) {
-      const repl = profile.repl as { modules?: Record<string, unknown> };
-      repl.modules = {
-        ...repl.modules,
-        ...Object.fromEntries(
-          Object.keys(agent.peers).map((
-            target,
-          ) => [target, {
-            module: join(libraryDirectory, "agent.janet"),
-            export: "self",
-            config: { ...service.config, target },
-          }]),
-        ),
-      };
-    }
+  }
+  const imports: Record<string, ForeignImport> = {};
+  for (const target of [...(agent.discord ? ["discord"] : []), ...Object.keys(agent.peers)]) {
+    imports[target === "discord" ? "connector/discord" : target] = {
+      command: [
+        Deno.execPath(),
+        "import",
+        agent.instance,
+        options.request ?? "",
+        target,
+        options.credentialDirectory ?? agent.instance,
+      ],
+      timeoutSeconds: options.expires == null ? 0 : Math.max(0.001, (options.expires - Date.now()) / 1000),
+      exports: target === "discord"
+        ? { invoke: "Connector Discord operations; use the discord module." }
+        : { self: `(${target} request) invokes the peer's self entry with :text or explicitly permitted :code.` },
+    };
+  }
+  if (options.request && Object.keys(imports).length && !Deno.build.standalone) {
+    throw new Error("Connector imports require the compiled agc executable");
   }
   options.signal?.throwIfAborted();
   const request = encodeRequest(
-    { ...agent.program, entry: options.entry ?? agent.program.entry },
+    {
+      ...agent.program,
+      dependencies: { ...agent.program.dependencies, ...(agent.discord ? { connector: libraryDirectory } : {}) },
+      imports,
+      entry: options.entry ?? agent.program.entry,
+    },
     encoder.encode(options.input === undefined ? "" : JSON.stringify(options.input)),
     encoder.encode(JSON.stringify(config)),
     agent.limits.frameBytes,

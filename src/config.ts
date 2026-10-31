@@ -37,7 +37,6 @@ const AgentSource = z.strictObject({
 const Root = z.strictObject({
   version: z.literal(1),
   concurrency: Positive.default(4),
-  owner: Text.optional(),
   limits: z.strictObject({
     pending_requests: Positive.default(32),
     observation_ms: z.number().int().min(0).max(2147483647).default(0),
@@ -86,6 +85,7 @@ export type Overrides = Readonly<Record<string, unknown>>;
 export type ConnectorConfig = Omit<ReturnType<typeof parseConfig>, "agents"> & {
   agents: Record<string, Agent>;
   identity: { application: string; bot: string };
+  credentialDirectory?: string;
 };
 export type InvocationContext = Readonly<{
   application: string;
@@ -94,6 +94,8 @@ export type InvocationContext = Readonly<{
   channel: string;
   guild?: string;
   message: string;
+  parent?: string;
+  messageChannel?: string;
   caller?: { agent: string; request: string; branch: number };
 }>;
 
@@ -108,6 +110,7 @@ export function parseConfig(source: string, directory: string, allowEmpty = fals
     Object.entries(root.agents).map(([name, input]) => {
       const location = resolve(directory, input.directory ?? ".");
       const agent = {
+        instance: directory,
         directory: location,
         peers,
         environment: expandTemplate(input.environment, { directory: location }) as Record<string, string> | undefined,
@@ -141,7 +144,7 @@ export function parseConfig(source: string, directory: string, allowEmpty = fals
       if (!Object.hasOwn(agents, selected)) throw new TypeError(`unknown agent: ${selected}`);
     }
   }
-  return { ...root, owner: root.owner ? resolve(directory, root.owner) : undefined, peers, directory, agents };
+  return { ...root, peers, directory, agents };
 }
 
 export function emptyConfig(): string {

@@ -1,7 +1,8 @@
 # Agent Connector
 
 Connector owns Discord identity, routing, peer authorization, admission, presentation and delivery. Zinc owns execution
-and state; PA supplies bounded process transport. Connector 0.2.0 expects inquiry-v1. PA's wire remains version 1.
+and state; PA supplies bounded process transport and ordinary foreign imports. Connector 0.2.0 expects inquiry-v1. PA's
+wire remains version 1.
 
 ## Install and run
 
@@ -9,7 +10,8 @@ Keep agent on PATH. Extract the complete Connector release to an immutable direc
 through a symlink or equivalent; retain `lib/agc/0.2.0/` beside it. Extract Zinc to an immutable
 `~/.agents/shared/zinc/BUILD_ID/` directory. Configure Git author identity.
 
-1. Create `~/.agents/zinc/ac.yaml` from [examples/zinc.yaml](examples/zinc.yaml).
+1. Create a private instance directory (`mkdir -m 700 ~/.agents/zinc` on POSIX), then create its ac.yaml from
+   [examples/zinc.yaml](examples/zinc.yaml).
 2. Resolve BUILD_ID; set member/model IDs and provider credentials.
 3. Run `agc init ~/.agents/zinc` to initialize fresh state.
 4. Enable Message Content intent, run `agc connect ~/.agents/zinc`, and invite its bot.
@@ -32,11 +34,12 @@ application-specific database schemas.
 
 Zinc packages already contain Cygnet and stopwords under assets/. Do not copy them into each instance. Source builds
 require Deno 2.9.7 and sibling PA sources: `deno task check`, then `deno task compile`. Deploy the complete `dist/`
-directory, including its libraries. Capabilities require compiled agc; configuration discovery does not install code.
+directory, including its libraries. Foreign imports require compiled agc; configuration discovery does not install code.
 
 Linux needs libcurl, CA certificates and a Secret Service keyring session. macOS needs curl. Windows needs matching
 Janet/curl DLLs beside agent.exe and the Visual C++ runtime; retain bundled licenses. Unix file modes are not Windows
-ACLs. Native releases target glibc Linux, macOS 15 and Windows 11, on x86-64 and ARM64.
+ACLs; restrict Windows instance directories to their owning account. Existing POSIX instance roots must have mode 700.
+Native releases target glibc Linux, macOS 15 and Windows 11, on x86-64 and ARM64.
 
 ## Configuration and peers
 
@@ -47,8 +50,9 @@ retain members/channels/guilds profiles.
 
 Discord settings are capability, inspect, images, options and execute. An execute profile replaces top-level application
 fields and must disable inference; it should inherit the normal language environment. Only allowlisted members execute
-Janet. Describe advertises options; selectors expand deterministically with Discord's 25-option limit. Session
-preferences remain in memory; reset restores YAML defaults.
+Janet. Each view declares `repl.imports`; Connector never injects modules into that declaration. Discord uses
+`discord: { module: "@connector/discord" }`. Describe advertises options; selectors expand deterministically with
+Discord's 25-option limit. Session preferences remain in memory; reset restores YAML defaults.
 
 Explicit peer configuration in each instance:
 
@@ -61,27 +65,29 @@ peers:
 ```
 
 Research must independently trust the caller's canonical directory too. Target routes must authorize the invoking
-bot/channel. Proxies expose `(research request)` and reuse target admission, configuration, state and rendering. Target
-resource limits are not caller-overridable. Code requires the target's explicit peer grant. Stable operation-derived
-request IDs retain independent target outcomes and caller coordinates. Synchronous peers use `queue: false`: the target
-acquires its existing execution/world lease immediately or returns `AgentBusy`. Busy calls do not queue or retry,
-including after interruption; explicit resume is also nonqueued. This prevents nested and concurrent ownership cycles
-without ancestry tracking or a shared scheduler. Cancellation links only that request. Persistent targets render using
-their own bot credentials.
+bot/channel. Declare `research: { module: research, export: self }` in that view's `repl.imports` to expose
+`(research request)`. Imports reuse target admission, configuration, state and rendering. Target resource limits are not
+caller-overridable. Code requires the target's explicit peer grant. Stable operation-derived request IDs retain
+independent target outcomes and caller coordinates. Synchronous peers use `queue: false`: the target acquires its
+existing execution/world lease immediately or returns `AgentBusy`. Busy calls do not queue or retry, including after
+interruption; explicit resume is also nonqueued. This prevents nested and concurrent ownership cycles without ancestry
+tracking or a shared scheduler. Cancellation links only that request. Persistent targets render using their own bot
+credentials.
 
 Set `temporary: true` on a peer to create an owned computational instance from its configuration under .ephemeral/. The
 same provisioning path initializes it; it renders under the invoking bot with temporary identity. No bot token is
 copied. The creator joins accepted workers before removal. Unsettled effects preserve the directory for inspection. This
-is separate from an application's persist:false RAM payload option. The generated owner field is temporary lifetime
-metadata.
+is separate from an application's persist:false RAM payload option. Borrowed credentials are bound in runtime imports,
+not copied into configuration or world images.
 
 Bot messages require an explicit mention, normal routing and a configured peer with `mention: true` and its public `bot`
-ID. Webhooks stay rejected. Ordinary capability sends disable mentions; discord/mention-peer deliberately mentions only
+ID. Webhooks stay rejected. Ordinary imported sends disable mentions; discord/mention-peer deliberately mentions only
 that named configured bot. There is no channel-wide bot-to-bot response policy.
 
-Discord and peers share one bounded agc capability stdin/stdout transport. Zinc provides the admitted host-operation
-coordinate; delivery identities are stable. Authority remains scoped, revocable and checked against routing/deployment,
-expiry, cancellation, identity and ownership. Keep trusted modules outside writable grants.
+PA supplies command-backed imports before loading application code. Connector authorizes existing request records; there
+is no scope registry or Connector RPC layer. Zinc supplies admitted operation coordinates for stable receipts. Disabled
+providers are absent, and authorization precedes effects. The local command boundary is not a network API. Keep trusted
+modules outside writable grants.
 
 ## Observation, presentation and recovery
 
@@ -94,15 +100,19 @@ application-provided summaries and download readable recorded windows or exact r
 Observation defaults to unlimited (observation_ms: 0). A finite durable observation timeout detaches, not fails or
 cancels execution. Queue resume or Connector restart reattaches using the same immutable ID. Observe does not rerun
 completed code; receipts suppress duplicate presentation. Temporary payloads cannot reattach. Explicit replacement/abort
-still cancels. Failed cancellation pauses the lane. Grant lifetime defaults to 86400000 ms; explicit zero is unlimited
-but remains revocable when the request closes. Admission, delivery and stop leases stay finite.
+still cancels. One process owns gateway scheduling per instance; queue reads never recover another process's inputs.
+Synchronous peer imports own their target observations; the gateway does not schedule a second observer for them.
+Initial preparation is atomically claimed. Interrupted preparation without an invocation receipt is retained for
+inspection, not silently replayed. Failed cancellation pauses the lane. Grant lifetime defaults to 86400000 ms; explicit
+zero is unlimited but remains revocable when the request closes. Admission, delivery and stop leases stay finite.
 
 Reasoning, parallel tools and completed streaming splits remain visible. Footers retain agent/request/run/branch/caller
 coordinates; temporary identities are marked. Known Discord history returns presentation provenance and full content,
-separately from capability-created conversation. Presentation uses acknowledged deltas, not repeated whole-run prefixes.
-Both kinds of sends share delivery intents/receipts and atomic lease reservation; unacknowledged external effects remain
-uncertain, never automatically resent. Provenance is indexed and batched across each history page. Output_messages
-defaults to zero/unlimited; failures retain incident IDs.
+separately from explicitly created conversation. Presentation has one input: application stdout. Import calls never
+carry presentation frames. Delivery uses acknowledged deltas, not repeated whole-run prefixes. Both kinds of sends share
+delivery intents/receipts and atomic lease reservation; unacknowledged external effects remain uncertain, never
+automatically resent. Provenance is indexed and batched across each history page. Output_messages defaults to
+zero/unlimited; failures retain incident IDs.
 
 Connect registers commands and stores tokens in the platform keyring. Check only discovers the contract, not
 resources/providers. Incident ID DIRECTORY --json and --debug expose private diagnostics. Accepted workers survive

@@ -1,4 +1,4 @@
-(import ./capability)
+(import connector/discord :as host)
 
 (each [name operation fields help]
   [["context" "context" [] "(discord/context) returns the current Discord context."]
@@ -12,5 +12,5 @@
    ["remove-reaction" "removeReaction" [:message :emoji] "(discord/remove-reaction id emoji) removes this bot's reaction."]]
   (put (curenv) (symbol name)
        @{:doc help :value (fn [& args]
-                           (assert (= (length fields) (length args)) "invalid Discord capability arity")
-                           (capability/invoke "discord" (table :type operation ;(interleave fields args))))}))
+                           (assert (= (length fields) (length args)) "invalid Discord arity")
+                           (host/invoke (table :type operation ;(interleave fields args))))}))
