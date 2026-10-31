@@ -5,6 +5,7 @@ import {
   type ForeignImport,
   LineDecoder,
 } from "@darkhorseprojects/portable-agents";
+import { addAbortListener } from "node:events";
 import { stripVTControlCharacters } from "node:util";
 import {
   type Deployment,
@@ -149,7 +150,9 @@ export async function runAgent(options: {
         }
       }
     }
-    const status = await child.status;
+    const stopped = Promise.withResolvers<never>();
+    using _cancellation = addAbortListener(signal, () => stopped.reject(signal.reason));
+    const status = await Promise.race([child.status, stopped.promise]);
     await writing;
     signal.throwIfAborted();
     if (!status.success) throw new AgentError("ProcessFailure", `agent exited ${status.code}`);

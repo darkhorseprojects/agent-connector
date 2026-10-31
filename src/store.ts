@@ -60,7 +60,7 @@ export class Store {
     this.#sql = db.createTagStore();
     try {
       if (Deno.build.os !== "windows") Deno.chmodSync(path, 0o600);
-      db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000");
+      db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON");
       const version = Number(this.#sql.get`PRAGMA user_version`!.user_version);
       if (![0, 1].includes(version)) {
         throw new Error("incompatible Connector ledger; preserve it and provision a fresh deployment");
@@ -268,15 +268,16 @@ export class Store {
     const receipts: string[] = [];
     for (const message of messages) {
       signal.throwIfAborted();
+      let row = this.#sql.get`SELECT * FROM deliveries WHERE request=${request} AND key=${message.key}`;
       const maximum = this.config.limits.output_messages;
-      const reserved = this.#sql.get`INSERT INTO request_events(request,kind,data)
+      const reserved = row ? undefined : this.#sql.get`INSERT INTO request_events(request,kind,data)
         SELECT r.id,'delivery_attempt',CASE WHEN persistent=1 AND json_extract(d.value,'$.persistent')
           THEN json(d.value) ELSE json_remove(d.value,'$.content') END
         FROM requests r,json_each(${JSON.stringify([{ ...message, channel }])}) d
         WHERE r.id=${request} AND is_open AND json_type(facts,'$.abort_requested') IS NULL
           AND (${maximum}=0 OR (SELECT count(*) FROM request_events WHERE request=${request} AND kind='delivery_attempt')<${maximum})
         ON CONFLICT DO NOTHING RETURNING id`;
-      let row = this.#sql.get`SELECT * FROM deliveries WHERE request=${request} AND key=${message.key}`;
+      row ??= this.#sql.get`SELECT * FROM deliveries WHERE request=${request} AND key=${message.key}`;
       if (!row) {
         const available = this.#sql
           .get`SELECT is_open AND json_type(facts,'$.abort_requested') IS NULL available FROM requests WHERE id=${request}`

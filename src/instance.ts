@@ -22,6 +22,7 @@ export async function createInstance(directory: string, from: string, temporary 
   if (!/^[a-z0-9_-]{1,32}$/.test(name)) throw new Error("invalid instance name");
   await Deno.mkdir(directory, { mode: 0o700 });
   const path = await Deno.realPath(directory);
+  let initializing = false;
   try {
     const document = parseYaml(source) as Record<string, unknown>;
     const agent = (document.agents as Record<string, Record<string, unknown>>)[previous];
@@ -52,9 +53,11 @@ export async function createInstance(directory: string, from: string, temporary 
     const configured = await configureInstance(parseConfig(await Deno.readTextFile(join(path, "ac.yaml")), path));
     const target = configured.agents[name];
     if (!target.initialize) throw new Error("the application does not expose instance initialization");
+    initializing = true;
     await runAgent({ agent: target, entry: target.initialize, input: {} });
     return { directory: path, config: configured };
   } catch (error) {
+    if (initializing) throw new Error(`Initialization failed; inspect preserved instance ${path}`, { cause: error });
     await Deno.remove(path, { recursive: true });
     throw error;
   }

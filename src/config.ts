@@ -134,7 +134,19 @@ export function parseConfig(source: string, directory: string, allowEmpty = fals
       };
       return [name, {
         ...agent,
-        deployment: JSON.stringify(createHash("sha256").update(JSON.stringify(agent)).digest("hex")),
+        deployment: JSON.stringify(
+          createHash("sha256").update(
+            JSON.stringify(
+              agent,
+              (_key, value: unknown) =>
+                value && typeof value === "object" && !Array.isArray(value)
+                  ? Object.fromEntries(
+                    Object.entries(value).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0),
+                  )
+                  : value,
+            ),
+          ).digest("hex"),
+        ),
       }];
     }),
   );
