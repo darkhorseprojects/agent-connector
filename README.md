@@ -121,7 +121,10 @@ Messages and /agent replace current work; /queue add queues without replacement.
 manage admissions. A standalone Janet fence is allowlisted direct execution; surrounding prose/history is never
 executed. World view displays Janet definition source; save/discard/switch/remove use the same application operations as
 code. Editing requires execution authority; viewing requires inspection or execution authority. Views/render show
-application-provided summaries and download readable recorded windows or exact requests privately.
+application-provided composition bars and download readable recorded windows or exact requests privately.
+`/views mode:summaries` focuses on summary sources. Set `discord.images: true` to accept image attachments and expose
+`/agent image`; the Zinc example enables it. Request authority stays open until owned background work settles, even when
+an answer has already rendered.
 
 Observation defaults to unlimited (observation_ms: 0). A finite durable observation timeout detaches, not fails or
 cancels execution. Queue resume or Connector restart reattaches using the same immutable ID. Observe does not rerun

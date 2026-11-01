@@ -13,6 +13,7 @@ agents:
     discord:
       capability: true
       inspect: true
+      images: true
       options: [config/chat, config/rerank, config/thinking, config/rounds, input/parent, input/persist]
       execute:
         members: ["000000000000000000"]

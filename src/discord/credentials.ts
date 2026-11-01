@@ -19,7 +19,16 @@ export const inspections: Record<string, {
   description: string;
   options?: APIApplicationCommandBasicOption[];
 }> = {
-  views: { permission: "inspect", description: "Download readable memory windows and metadata", options: [point] },
+  views: {
+    permission: "inspect",
+    description: "Inspect memory composition, windows, or summaries",
+    options: [point, {
+      type: 3,
+      name: "mode",
+      description: "Memory windows or summary sources",
+      choices: ["memory", "summaries"].map((name) => ({ name, value: name })),
+    }],
+  },
   render: { permission: "inspect", description: "Download readable and exact model requests", options: [point] },
   "world view": {
     permission: "world",

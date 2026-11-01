@@ -40,7 +40,7 @@ export function render(value: unknown) {
     !frame.persist && "temporary",
     (frame.kind === "error" || frame.status === "failed") && `incident ${frame.request}`,
   ].filter(Boolean).join(" · ");
-  const maximum = 2000 - footer.length - 2;
+  const maximum = 2000 - footer.length - 1;
   const parts = frame.kind === "summary" ? [{ content: "" }] : splitDiscordMessages(
     frame.body,
     maximum,
@@ -50,7 +50,7 @@ export function render(value: unknown) {
   return {
     frame,
     messages: parts.map((part, index) => ({
-      content: [part.content, footer].filter(Boolean).join("\n\n"),
+      content: [part.content.trimEnd(), footer].filter(Boolean).join("\n"),
       key: `${frame.agent}/${frame.request}/${frame.branch}:${point}:body:${index}`,
       presentation: {
         agent: frame.agent,

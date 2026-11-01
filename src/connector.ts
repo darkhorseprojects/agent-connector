@@ -221,7 +221,9 @@ export async function runConnector({ token, config, commands }: {
           agent: policy,
           context,
           entry: action,
-          input: action === "world" ? { ...args, action: subcommand } : { event: Id.parse(point) },
+          input: action === "world"
+            ? { ...args, action: subcommand }
+            : { event: Id.parse(point), ...("mode" in args ? { mode: args.mode } : {}) },
           view: editing ? "user" : "agent",
           signal: observing.signal,
         });
