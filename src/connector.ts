@@ -105,7 +105,8 @@ export async function runConnector({ token, config, commands }: {
       const observing = observe(key, abort, abort ? config.limits.stop_ms : config.limits.observation_ms);
       if (!observing) continue;
       void execute(admission, config, api, store, sessions, observing.signal, abort)
-        .catch(console.error).finally(() => observing[Symbol.dispose]());
+        .catch((error) => console.error(formatDiagnostic(diagnostic(error))))
+        .finally(() => observing[Symbol.dispose]());
     }
   };
 
@@ -119,10 +120,8 @@ export async function runConnector({ token, config, commands }: {
     const command = "token" in source;
     if (!command && source.webhook_id !== undefined) return;
     if (!command && source.author.bot) {
+      if (source.author.id === config.identity.bot) return;
       if (!source.mentions.some((user) => user.id === config.identity.bot)) return;
-      if (
-        !Object.values(config.peers).some((peer) => peer.mention && !peer.temporary && peer.bot === source.author.id)
-      ) return;
     }
     if ((await gateway.fetchStatus()).get(shardId) !== WebSocketShardStatus.Ready) {
       if (!command) return;
@@ -188,7 +187,9 @@ export async function runConnector({ token, config, commands }: {
         observing.signal.throwIfAborted();
         choices = matches.map((model) => ({ name: model.ref, value: model.ref }));
       } catch (error) {
-        console.error(formatDiagnostic(diagnostic(error), source.id, "models.autocomplete"));
+        if (Deno.args.includes("--debug") && !observing?.signal.aborted) {
+          console.error(formatDiagnostic(diagnostic(error), source.id, "models.autocomplete"));
+        }
       } finally {
         if (!observing?.controller.signal.aborted) {
           await api.interactions.createAutocompleteResponse(source.id, source.token, { choices });
@@ -429,11 +430,11 @@ export async function runConnector({ token, config, commands }: {
         await api.channels.createMessage(packet.d.channel_id, {
           content: `Request rejected: ${String(error).slice(0, 1600)}`,
           allowed_mentions: { parse: [] },
-        }).catch(console.error);
+        }).catch((error) => console.error(formatDiagnostic(diagnostic(error))));
       }
     }
   });
-  gateway.on(WebSocketShardEvents.Error, console.error);
+  gateway.on(WebSocketShardEvents.Error, (error) => console.error(formatDiagnostic(diagnostic(error))));
   gateway.on(WebSocketShardEvents.Ready, (data) => {
     console.log(`Connected as ${data.user.username}`);
     drain();
@@ -584,7 +585,7 @@ export async function execute(
         if (event.type === "stderr") {
           const value = { code: "AgentStderr", message: event.text };
           store.event(admission.id, "diagnostic", { code: value.code, level: "info" }, value);
-          console.error(formatDiagnostic(value, admission.id));
+          if (Deno.args.includes("--debug")) console.error(formatDiagnostic(value, admission.id));
         } else {
           stage = "message.present";
           await store.present(admission.id, [event.value], context.channel, api, signal);
@@ -606,18 +607,15 @@ export async function execute(
     const failure = diagnostic(error);
     store.event(admission.id, "failure", { stage, branch, code: failure.code }, failure);
     if (!abort && store.last(admission.id, "invocation_attempted")) store.event(admission.id, "abort_requested");
-    console.error(
-      `${formatDiagnostic(failure, admission.id, stage)}\nInspect with: agc incident ${admission.id} ${
-        JSON.stringify(config.directory)
-      } --debug`,
-    );
+    console.error(formatDiagnostic(failure, admission.id, stage));
     if (abort || !store.last(admission.id, "application_failed")) {
       await api.channels.createMessage(context.channel, {
         content: `${abort ? "Interruption failed; lane paused. Retry /abort." : "Request failed:"} ${
           String(error instanceof Error ? error.message : error).slice(0, 1200)
         }\n-# incident ${admission.id}`,
         allowed_mentions: { parse: [] },
-      }, { signal: AbortSignal.timeout(config.limits.stop_ms) }).catch(console.error);
+      }, { signal: AbortSignal.timeout(config.limits.stop_ms) })
+        .catch((error) => console.error(formatDiagnostic(diagnostic(error))));
     }
   } finally {
     clearInterval(typing);

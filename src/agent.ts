@@ -129,7 +129,7 @@ export async function runAgent(options: {
   const logs = (async () => {
     for await (const text of child.stderr.pipeThrough(new TextDecoderStream(), { signal })) {
       if (options.observe) await options.observe({ type: "stderr", text });
-      else console.error(stripVTControlCharacters(text));
+      else if (Deno.args.includes("--debug")) console.error(stripVTControlCharacters(text));
     }
   })().catch((error) => {
     if (!signal.aborted) failure.abort(error);

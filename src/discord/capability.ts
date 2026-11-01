@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { AllowedMentionsTypes } from "discord-api-types/v10";
 import type { API } from "@discordjs/core/http-only";
 import type { Request as Admission, Store } from "../store.ts";
 import type { Deployment } from "../config.ts";
@@ -15,7 +16,6 @@ const Request = z.discriminatedUnion("type", [
   }),
   z.strictObject({ type: z.literal("getMessage"), message: Id }),
   z.strictObject({ type: z.literal("createMessage"), content: Content }),
-  z.strictObject({ type: z.literal("mentionPeer"), peer: Text, content: Content }),
   z.strictObject({ type: z.literal("editMessage"), message: Id, content: Content }),
   z.strictObject({ type: z.literal("deleteMessage"), message: Id }),
   z.strictObject({ type: z.literal("addReaction"), message: Id, emoji: Text }),
@@ -49,18 +49,12 @@ export async function discord(
       const message = await api.channels.getMessage(context.channel, request.message, { signal });
       return { ...message, presentation: store.provenance([message.id], directories).get(message.id) };
     }
-    case "mentionPeer":
     case "createMessage": {
-      const peer = request.type === "mentionPeer" ? peers[request.peer] : undefined;
-      if (request.type === "mentionPeer" && (!peer?.mention || !peer.bot || peer.temporary)) {
-        throw new Error("peer mentions are not granted");
-      }
       const message = {
         key: `import:${operation}`,
-        content: peer ? `<@${peer.bot}> ${request.content}` : request.content,
-        mentions: peer?.bot ? [peer.bot] : undefined,
+        content: request.content,
+        mentions: true,
       };
-      if ([...message.content].length > 2000) throw new Error("message exceeds Discord limit");
       const [id] = await store.deliver(admission.id, [message], context.channel, api, signal);
       return { id };
     }
@@ -74,7 +68,7 @@ export async function discord(
         case "editMessage":
           await api.channels.editMessage(channel, request.message, {
             content: request.content,
-            allowed_mentions: { parse: [] },
+            allowed_mentions: { parse: [AllowedMentionsTypes.User] },
           }, { signal });
           break;
         case "deleteMessage":

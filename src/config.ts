@@ -49,8 +49,6 @@ const Root = z.strictObject({
     Text.regex(/^(?!discord$)[a-z][a-z0-9_-]{0,31}$/),
     z.strictObject({
       directory: Text,
-      mention: z.boolean().default(false),
-      bot: Id.optional(),
       code: z.boolean().default(false),
       temporary: z.boolean().default(false),
     }),

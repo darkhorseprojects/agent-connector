@@ -7,11 +7,27 @@ async function main(): Promise<void> {
   const [command, ...args] = Deno.args.filter((value) => !["--debug", "--json"].includes(value));
   if (!command || ["help", "--help", "-h"].includes(command)) {
     console.log(
-      "Usage: agc create DIRECTORY --from INSTANCE\n       agc connect [DIRECTORY]\n       agc init [DIRECTORY]\n       agc check [DIRECTORY]\n       agc run [DIRECTORY]\n       agc incident ID [DIRECTORY] [--json]\nOptions: --debug prints full diagnostics",
+      "Usage: agc login codex\n       agc create DIRECTORY --from INSTANCE\n       agc connect [DIRECTORY]\n       agc init [DIRECTORY]\n       agc check [DIRECTORY]\n       agc run [DIRECTORY]\n       agc incident ID [DIRECTORY] [--json]\nOptions: --debug prints full diagnostics",
     );
     return;
   }
   if (["--version", "-V"].includes(command)) return console.log(manifest.version);
+  if (command === "login") {
+    if (args.length !== 1 || args[0] !== "codex") throw new Error("usage: agc login codex");
+    const { loginCodex } = await import("./codex.ts");
+    await loginCodex();
+    return;
+  }
+  if (command === "credential") {
+    if (args.length !== 1 || args[0] !== "codex") throw new Error("usage: agc credential codex");
+    const { codexCredential } = await import("./codex.ts");
+    const credential = await codexCredential();
+    console.log(JSON.stringify({
+      Authorization: `Bearer ${credential.access}`,
+      "ChatGPT-Account-Id": credential.account,
+    }));
+    return;
+  }
   if (command === "create" && args.length === 3 && args[1] === "--from") {
     const { createInstance } = await import("./instance.ts");
     console.log((await createInstance(resolve(args[0]), resolve(args[2]))).directory);

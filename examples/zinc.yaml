@@ -31,12 +31,41 @@ agents:
       stopwords: "${directory}/../shared/zinc/BUILD_ID/assets/stopwords.json"
       language: en
       providers:
+        codex:
+          url: https://chatgpt.com/backend-api/codex
+          protocol: responses
+          chat-path: /responses
+          credential-command: [/absolute/path/to/agc, credential, codex]
+          headers:
+            OpenAI-Beta: responses=experimental
+            originator: agc
+          cache-key: zinc
+          models:
+            gpt-5-codex:
+              role: chat
+              context: 32768
+              tools: true
+              parallel: true
+              images: true
+              control: reasoning
+              efforts: [low, medium, high]
+              reasoning-required: true
+              output-field: none
         openrouter:
           url: https://openrouter.ai/api
           token-env: OPENROUTER_API_KEY
-          models: [YOUR_MODEL, YOUR_RERANK_MODEL]
-      chat: openrouter:YOUR_MODEL
+          catalogue:
+            chat: /v1/models?output_modalities=text
+            rerank: /v1/models?output_modalities=rerank
+          parameters:
+            provider: { require_parameters: true, allow_fallbacks: false }
+          web-tools: [{ type: "openrouter:web_search" }]
+          models:
+            YOUR_MODEL: { role: chat }
+            YOUR_RERANK_MODEL: { role: rerank }
+      chat: codex:gpt-5-codex
       rerank: openrouter:YOUR_RERANK_MODEL
+      thinking: low
 routes:
   members: { "000000000000000000": zinc }
   channels: {}

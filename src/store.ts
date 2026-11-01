@@ -1,5 +1,6 @@
 import { DatabaseSync, type SQLTagStore } from "node:sqlite";
 import { AgentError } from "@darkhorseprojects/portable-agents";
+import { AllowedMentionsTypes } from "discord-api-types/v10";
 import type { Diagnostic } from "./agent.ts";
 import type { API } from "@discordjs/core/http-only";
 import { join } from "node:path";
@@ -44,7 +45,7 @@ export type Delivery = {
   content: string;
   key: string;
   persistent?: boolean;
-  mentions?: string[];
+  mentions?: boolean;
   presentation?: { agent: string; request: string; branch: number; kind: string; event: number };
 };
 
@@ -309,7 +310,7 @@ export class Store {
           }
           const sent = await api.channels.createMessage(channel, {
             content: message.content,
-            allowed_mentions: { parse: [], users: message.mentions },
+            allowed_mentions: { parse: message.mentions ? [AllowedMentionsTypes.User] : [] },
           }, { signal });
           this.event(request, "delivery_ack", { key: message.key, message: sent.id });
           receipts.push(sent.id);

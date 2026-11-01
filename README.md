@@ -1,8 +1,8 @@
 # Agent Connector
 
-Connector owns Discord identity, routing, peer authorization, admission, presentation and delivery. Zinc owns execution
-and state; PA supplies bounded process transport and ordinary foreign imports. Connector 0.2.0 expects inquiry-v1. PA's
-wire remains version 1.
+Connector owns Discord identity, routing, import authorization, admission, presentation, delivery and provider
+credentials. Zinc owns execution and state; PA supplies bounded process transport and ordinary foreign imports.
+Connector 0.2.0 expects inquiry-v1. PA's wire remains version 1.
 
 ## Install and run
 
@@ -12,7 +12,8 @@ through a symlink or equivalent; retain `lib/agc/0.2.0/` beside it. Extract Zinc
 
 1. Create a private instance directory (`mkdir -m 700 ~/.agents/zinc` on POSIX), then create its ac.yaml from
    [examples/zinc.yaml](examples/zinc.yaml).
-2. Resolve BUILD_ID; set member/model IDs and provider credentials.
+2. Resolve BUILD_ID; set member/model IDs, the absolute credential-command executable, and provider credentials. Run
+   `agc login codex` for ChatGPT subscription inference; the example also uses an API credential for reranking.
 3. Run `agc init ~/.agents/zinc` to initialize fresh state.
 4. Enable Message Content intent, run `agc connect ~/.agents/zinc`, and invite its bot.
 5. Run `agc check ~/.agents/zinc`, then `agc run ~/.agents/zinc`.
@@ -60,7 +61,6 @@ Explicit peer configuration in each instance:
 peers:
   research:
     directory: ../research
-    mention: false
     code: false
 ```
 
@@ -80,14 +80,40 @@ copied. The creator joins accepted workers before removal. Unsettled effects pre
 is separate from an application's persist:false RAM payload option. Borrowed credentials are bound in runtime imports,
 not copied into configuration or world images.
 
-Bot messages require an explicit mention, normal routing and a configured peer with `mention: true` and its public `bot`
-ID. Webhooks stay rejected. Ordinary imported sends disable mentions; discord/mention-peer deliberately mentions only
-that named configured bot. There is no channel-wide bot-to-bot response policy.
+Bot messages require an explicit mention and normal routing; self-messages and webhooks are rejected. Discord
+communication needs no local import grant. `discord/create-message` and `discord/edit-message` accept ordinary `<@id>`
+user/bot mentions. Generated presentation remains non-notifying; role and everyone notifications are disabled. The peers
+configuration grants local imports only; remove obsolete mention/bot fields.
 
 PA supplies command-backed imports before loading application code. Connector authorizes existing request records; there
 is no scope registry or Connector RPC layer. Zinc supplies admitted operation coordinates for stable receipts. Disabled
 providers are absent, and authorization precedes effects. The local command boundary is not a network API. Keep trusted
 modules outside writable grants.
+
+## Provider credentials and models
+
+`agc login codex` opens a loopback PKCE callback on port 1455 and prints a browser authorization URL. Sign in with an
+eligible ChatGPT account. Access/refresh tokens and the account ID are stored in the platform keyring, separately from
+Discord credentials and instance state. No API-key exchange or Codex harness is involved. A secret-free lock under
+`${XDG_STATE_HOME:-~/.local/state}/agc/` serializes refreshes across workers; keyring failures do not fall back to
+files.
+
+The trusted machine command `agc credential codex` prints credential headers to stdout. Do not run it for diagnostics or
+capture its output in logs. Zinc invokes it just before HTTP requests, so detached workers refresh expired tokens too.
+The helper executable must be absolute and outside writable grants. No tokens enter YAML, world images, or recorded
+request headers. Use `agc login codex` again when authorization is revoked.
+
+Providers and models live in the application's config in ac.yaml; see [examples/zinc.yaml](examples/zinc.yaml). Zinc
+accepts arbitrary provider names and Chat Completions, Responses and rerank protocols. Configured catalogue and
+properties endpoints retain live discovery; ID-keyed models maps restrict access and can supply explicit capabilities.
+Static models require a role and context capacity. Existing config/chat and config/rerank options select provider:model
+references, including session overrides and autocomplete. There is no separate provider selector or bundled model list.
+
+Codex Responses requests go directly to `chatgpt.com/backend-api/codex/responses` with ChatGPT credentials and consume
+subscription entitlement, not Platform API credits. Availability and limits depend on the account, and the backend is
+not a stable public API. The example grants a conservative 32k context budget, not a model maximum. The subscription
+backend does not support a hard output-token request limit; output-field: none makes that explicit. Local deadlines and
+summary validation cannot undo server-side usage. Reranking through a separately configured API remains API usage.
 
 ## Observation, presentation and recovery
 
@@ -115,8 +141,10 @@ automatically resent. Provenance is indexed and batched across each history page
 zero/unlimited; failures retain incident IDs.
 
 Connect registers commands and stores tokens in the platform keyring. Check only discovers the contract, not
-resources/providers. Incident ID DIRECTORY --json and --debug expose private diagnostics. Accepted workers survive
-Connector exit unless a supervisor kills descendants; use /abort, not Ctrl+C, to cancel application work.
+resources/providers. Routine agent stderr is retained in incidents and printed only with --debug; autocomplete failures
+are debug-only. Request failures retain a concise terminal diagnostic. `agc incident ID DIRECTORY --json` and --debug
+expose private diagnostics. Accepted workers survive Connector exit unless a supervisor kills descendants; use /abort,
+not Ctrl+C, to cancel application work.
 
 **Ledger schema 1; matching Zinc/Connector 0.2.0 required.** Stop admissions, settle old work, and preserve old
 databases/world Git repositories before provisioning fresh image-based state. No silent migration, code replay or

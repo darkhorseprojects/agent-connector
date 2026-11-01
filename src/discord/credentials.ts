@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { APIApplicationCommandBasicOption } from "discord-api-types/v10";
 import type { Agent } from "../config.ts";
+import { keyring } from "../credentials.ts";
 
 const encoder = new TextEncoder();
 const Id = z.string().regex(/^\d{17,20}$/);
@@ -43,24 +44,14 @@ export const inspections: Record<string, {
   },
 };
 
-async function discordKeyring(directory: string) {
-  const digest = await crypto.subtle.digest("SHA-256", encoder.encode(await Deno.realPath(directory)));
-  const { AsyncEntry } = await import("@napi-rs/keyring");
-  return new AsyncEntry(
-    "io.darkhorseprojects.agent-connector",
-    new Uint8Array(digest).toHex(),
-    Deno.build.os === "linux" ? { linux: { store: "secret-service" } } : undefined,
-  );
-}
-
 export async function loadCredential(directory: string): Promise<DiscordCredential> {
-  const source = await (await discordKeyring(directory)).getPassword();
+  const source = await (await keyring(await Deno.realPath(directory))).getPassword();
   if (source === undefined) throw new Error("no Discord credential; run 'agc connect' first");
   return Credential.parse(JSON.parse(source));
 }
 
 export async function saveCredential(directory: string, credential: DiscordCredential): Promise<void> {
-  await (await discordKeyring(directory)).setPassword(JSON.stringify(credential));
+  await (await keyring(await Deno.realPath(directory))).setPassword(JSON.stringify(credential));
 }
 
 export async function readSecret(label: string): Promise<string> {
