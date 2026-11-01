@@ -33,7 +33,11 @@ export async function codexCredential(grant?: Record<string, string>) {
   if (!grant) {
     const source = await entry.getPassword();
     if (source === undefined) throw new Error("no Codex credential; run 'agc login codex'");
-    saved = Credential.parse(JSON.parse(source));
+    try {
+      saved = Credential.parse(JSON.parse(source));
+    } catch {
+      throw new Error("invalid stored Codex credential; run 'agc login codex'");
+    }
     if (saved.expires > Date.now() + 60_000) return saved;
     grant = { grant_type: "refresh_token", refresh_token: saved.refresh };
   }
@@ -47,16 +51,20 @@ export async function codexCredential(grant?: Record<string, string>) {
   if (!response.ok) {
     throw new Error(`Codex token exchange failed: HTTP ${response.status}; run 'agc login codex'`);
   }
-  const token = Token.parse(await response.json());
-  const claims = JSON.parse(Buffer.from(token.access_token.split(".")[1], "base64url").toString("utf8"));
-  const account = z.string().min(1).parse(claims["https://api.openai.com/auth"]?.chatgpt_account_id);
-  if (saved && saved.account !== account) throw new Error("Codex account changed during refresh");
-  const credential = Credential.parse({
-    access: token.access_token,
-    refresh: token.refresh_token ?? saved?.refresh,
-    expires: Date.now() + token.expires_in * 1000,
-    account,
-  });
+  let credential: z.infer<typeof Credential>;
+  try {
+    const token = Token.parse(await response.json());
+    const claims = JSON.parse(Buffer.from(token.access_token.split(".")[1], "base64url").toString("utf8"));
+    credential = Credential.parse({
+      access: token.access_token,
+      refresh: token.refresh_token ?? saved?.refresh,
+      expires: Date.now() + token.expires_in * 1000,
+      account: claims["https://api.openai.com/auth"]?.chatgpt_account_id,
+    });
+  } catch {
+    throw new Error("invalid Codex token response");
+  }
+  if (saved && saved.account !== credential.account) throw new Error("Codex account changed during refresh");
   await entry.setPassword(JSON.stringify(credential));
   return credential;
 }
