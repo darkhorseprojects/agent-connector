@@ -112,7 +112,9 @@ export async function importModule(directory: string, id: string, target: string
           }
           while (!signal.aborted) {
             const facts = targetStore.request(request)!.facts;
-            if (facts.delivered || facts.failure || facts.cancelled || facts.abort_requested) break;
+            if (
+              facts.delivered || facts.failure || facts.cancelled || facts.abort_requested || facts.observation_detached
+            ) break;
             await setTimeout(100);
           }
           if (signal.aborted || targetStore.last(request, "abort_requested")) {

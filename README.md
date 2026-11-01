@@ -123,14 +123,16 @@ executed. World view displays Janet definition source; save/discard/switch/remov
 code. Editing requires execution authority; viewing requires inspection or execution authority. Views/render show
 application-provided composition bars and download readable recorded windows or exact requests privately.
 `/views mode:summaries` focuses on summary sources. Set `discord.images: true` to accept image attachments and expose
-`/agent image`; the Zinc example enables it. Request authority stays open until owned background work settles, even when
-an answer has already rendered.
+`/agent image`; the Zinc example enables it. Request authority stays open until owned execution settles.
+Zinc runs each model tool batch concurrently in a shared world and settles its native fibers before the next model round.
 
-Observation defaults to unlimited (observation_ms: 0). A finite durable observation timeout detaches, not fails or
-cancels execution. Queue resume or Connector restart reattaches using the same immutable ID. Observe does not rerun
-completed code; receipts suppress duplicate presentation. Temporary payloads cannot reattach. Explicit replacement/abort
-still cancels. One process owns gateway scheduling per instance; queue reads never recover another process's inputs.
+Observation defaults to unlimited (observation_ms: 0). After an invocation attempt, observation and presentation
+failures detach and retain diagnostics rather than closing request authority or implicitly cancelling execution.
+Queue resume or Connector restart reattaches durable payloads using the same immutable ID. Zinc observe only reads
+and waits; execution owns recovery and commits. Receipts suppress duplicate presentation. Temporary payloads cannot
+reattach. Explicit replacement/abort still cancels. One process owns gateway scheduling per instance; queue reads never recover another process's inputs.
 Synchronous peer imports own their target observations; the gateway does not schedule a second observer for them.
+A detached peer observation returns an inspection error, not an implicit abort or an indefinite wait.
 Initial preparation is atomically claimed. Interrupted preparation without an invocation receipt is retained for
 inspection, not silently replayed. Failed cancellation pauses the lane. Grant lifetime defaults to 86400000 ms; explicit
 zero is unlimited but remains revocable when the request closes. Admission, delivery and stop leases stay finite.

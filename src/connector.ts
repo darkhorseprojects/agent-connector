@@ -601,14 +601,20 @@ export async function execute(
   } catch (error) {
     const timeout = signal.aborted && signal.reason?.name === "TimeoutError";
     if (signal.aborted && !timeout || !abort && store.last(admission.id, "abort_requested")) return;
-    if (timeout && !abort && admission.persistent && store.last(admission.id, "invocation_attempted")) {
+    const branch = store.last<{ branch: number }>(admission.id, "application_accepted")?.branch;
+    const failure = diagnostic(error);
+    if (!abort && store.last(admission.id, "invocation_attempted")) {
+      if (!timeout) {
+        store.event(admission.id, "diagnostic", { code: failure.code, level: "error" }, {
+          ...failure,
+          context: { ...failure.context, stage, branch },
+        });
+        console.error(formatDiagnostic(failure, admission.id, stage));
+      }
       store.event(admission.id, "observation_detached");
       return;
     }
-    const branch = store.last<{ branch: number }>(admission.id, "application_accepted")?.branch;
-    const failure = diagnostic(error);
     store.event(admission.id, "failure", { stage, branch, code: failure.code }, failure);
-    if (!abort && store.last(admission.id, "invocation_attempted")) store.event(admission.id, "abort_requested");
     console.error(formatDiagnostic(failure, admission.id, stage));
     if (abort || !store.last(admission.id, "application_failed")) {
       await api.channels.createMessage(context.channel, {
