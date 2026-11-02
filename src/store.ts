@@ -1,29 +1,38 @@
 import { DatabaseSync, type SQLTagStore } from "node:sqlite";
 import { AgentError } from "@darkhorseprojects/portable-agents";
 import { AllowedMentionsTypes } from "discord-api-types/v10";
-import type { Diagnostic } from "./agent.ts";
+import { type Diagnostic, formatDiagnostic } from "./agent.ts";
 import type { API } from "@discordjs/core/http-only";
 import { join } from "node:path";
 import { setTimeout } from "node:timers/promises";
 import { type InvocationContext, type Overrides, type parseConfig } from "./config.ts";
 import { selectPolicy } from "./route.ts";
 import { render } from "./discord/renderer.ts";
+import { z } from "zod";
+
+const Id = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
+const Admission = z.strictObject({
+  type: z.literal("admission"),
+  run: Id,
+  branch: Id,
+  request: z.string().min(1),
+  persist: z.boolean(),
+});
 
 type Facts = Partial<{
   preparation_started: Record<string, never>;
   invocation_attempted: Record<string, never>;
   application_accepted: { run: number; branch: number };
-  application_failed: Record<string, never>;
   abort_requested: { replacement?: string; member?: string };
   cancelled: { run?: number; state?: "cancelled" | "completed" };
-  delivered: { value?: unknown };
+  delivered: Record<string, never>;
   observation_detached: Record<string, never>;
   observation_resumed: Record<string, never>;
   failure: { stage?: string; branch?: number; code?: string };
   thread_attempt: Record<string, never>;
   thread_ready: { channel: string };
   diagnostic: { code: string; level: string };
-  delivery_ack: { key: string; message: string };
+  delivery_ack: { key: string; message: string; sequence?: number };
 }>;
 export type Request = {
   facts: Facts;
@@ -46,7 +55,7 @@ export type Delivery = {
   key: string;
   persistent?: boolean;
   mentions?: boolean;
-  presentation?: { agent: string; request: string; branch: number; kind: string; event: number };
+  presentation?: { agent: string; request: string; branch: number; kind: string; event: number; sequence?: number };
 };
 
 export class Store {
@@ -169,6 +178,7 @@ export class Store {
     };
     const bytes = JSON.stringify({
       ...input,
+      persist: persistent,
       request: id,
       author: context.member,
       at: input.at ?? new Date().toISOString(),
@@ -229,6 +239,13 @@ export class Store {
     return row && JSON.parse(row.data as string) as T;
   }
 
+  sequence(request: string): number {
+    return Number(
+      this.#sql.get`SELECT coalesce(max(json_extract(data,'$.sequence')),0) sequence
+      FROM request_events WHERE request=${request} AND kind='delivery_ack'`!.sequence,
+    );
+  }
+
   owns(request: string, message: string): boolean {
     return !!this.#sql
       .get`SELECT id FROM request_events WHERE kind='delivery_ack' AND message=${message} AND request=${request}`;
@@ -242,20 +259,28 @@ export class Store {
     signal: AbortSignal,
   ): Promise<void> {
     for (const value of values) {
-      const { frame, messages: parts } = render(value);
-      const root = frame.caller === null || frame.caller.agent !== frame.agent;
-      if (root) {
+      if (value && typeof value === "object" && "type" in value && value.type === "admission") {
+        const receipt = Admission.parse(value);
         const accepted = this.last<{ run: number; branch: number }>(request, "application_accepted");
         if (
-          frame.request !== request ||
-          (accepted ? accepted.branch !== frame.branch || accepted.run !== frame.run : frame.kind !== "user")
-        ) {
-          throw new AgentError("InvalidPresentation", "root execution changed", undefined, { accepted, frame });
-        }
-        if (!accepted) this.event(request, "application_accepted", { run: frame.run, branch: frame.branch });
+          receipt.request !== request || receipt.persist !== this.request(request)?.persistent ||
+          accepted && (receipt.run !== accepted.run || receipt.branch !== accepted.branch)
+        ) throw new AgentError("InvalidAdmission", "execution admission changed");
+        if (!accepted) this.event(request, "application_accepted", { run: receipt.run, branch: receipt.branch });
+        continue;
+      }
+      const { frame, messages: parts } = render(value);
+      if (frame.diagnostic && Deno.args.includes("--debug")) {
+        console.error(formatDiagnostic(frame.diagnostic, request, `event #${frame.sequence}`));
+      }
+      const accepted = this.last<{ run: number; branch: number }>(request, "application_accepted");
+      if (
+        !accepted || frame.request !== request || accepted.run !== frame.run ||
+        accepted.branch !== frame.branch && (frame.caller === null || frame.caller.agent !== frame.agent)
+      ) {
+        throw new AgentError("InvalidPresentation", "execution changed", undefined, { accepted, frame });
       }
       await this.deliver(request, parts, channel, api, signal);
-      if (root && frame.kind === "error") this.event(request, "application_failed");
     }
   }
 
@@ -312,7 +337,11 @@ export class Store {
             content: message.content,
             allowed_mentions: { parse: message.mentions ? [AllowedMentionsTypes.User] : [] },
           }, { signal });
-          this.event(request, "delivery_ack", { key: message.key, message: sent.id });
+          this.event(request, "delivery_ack", {
+            key: message.key,
+            message: sent.id,
+            sequence: message.presentation?.sequence,
+          });
           receipts.push(sent.id);
           break;
         }
@@ -364,19 +393,17 @@ export class Store {
   open(
     context?: Pick<InvocationContext, "policy" | "member" | "channel">,
   ): (Request & { ready: boolean; abort: boolean; detached: boolean; observationKey: string })[] {
-    return this.#sql.all`WITH ranked AS (
-      SELECT *,row_number() OVER (PARTITION BY lane ORDER BY
-        (json_type(facts,'$.preparation_started') IS NOT NULL) DESC,replacing DESC,sequence) position
-      FROM request_rows WHERE is_open AND json_type(context,'$.caller') IS NULL
+    return this.#sql.all`WITH pending AS (
+      SELECT * FROM request_rows WHERE is_open AND json_type(context,'$.caller') IS NULL
         OR abort AND json_type(facts,'$.cancelled') IS NULL
     ) SELECT record,abort,id||iif(abort,':abort','') observation_key,
       (SELECT kind FROM request_events WHERE request=r.id AND kind IN ('observation_detached','observation_resumed') ORDER BY id DESC LIMIT 1)='observation_detached' detached,
       CASE WHEN abort THEN (SELECT kind FROM request_events
         WHERE request=r.id AND kind IN ('abort_requested','failure') ORDER BY id DESC LIMIT 1)='abort_requested'
-      ELSE position=1 AND (json_type(facts,'$.preparation_started') IS NULL OR json_type(facts,'$.invocation_attempted') IS NOT NULL)
-        AND (SELECT kind FROM request_events WHERE request=r.id AND kind IN ('observation_detached','observation_resumed') ORDER BY id DESC LIMIT 1) IS NOT 'observation_detached' AND NOT EXISTS(SELECT 1 FROM ranked b WHERE b.abort
+      ELSE (json_type(facts,'$.preparation_started') IS NULL OR json_type(facts,'$.invocation_attempted') IS NOT NULL)
+        AND (SELECT kind FROM request_events WHERE request=r.id AND kind IN ('observation_detached','observation_resumed') ORDER BY id DESC LIMIT 1) IS NOT 'observation_detached' AND NOT EXISTS(SELECT 1 FROM pending b WHERE b.abort
         AND b.policy=r.policy AND b.member=r.member AND (b.channel=r.channel OR b.destination=r.channel)) END ready
-      FROM ranked r WHERE ${context?.policy ?? null} IS NULL OR policy=${context?.policy ?? null}
+      FROM pending r WHERE ${context?.policy ?? null} IS NULL OR policy=${context?.policy ?? null}
         AND member=${context?.member ?? null} AND (channel=${context?.channel ?? null} OR destination=${
       context?.channel ?? null
     })

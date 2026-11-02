@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { deriveThreadTitle, splitDiscordMessages } from "./format.ts";
+import { DiagnosticSchema } from "../agent.ts";
 
 const Id = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
 const Frame = z.strictObject({
@@ -16,6 +17,7 @@ const Frame = z.strictObject({
   sequence: Id,
   world: z.strictObject({ path: z.string(), blob: z.string(), ref: z.string().nullish() }),
   body: z.string(),
+  diagnostic: DiagnosticSchema.optional(),
 });
 export function render(value: unknown) {
   const frame = Frame.parse(value);
@@ -46,7 +48,6 @@ export function render(value: unknown) {
     maximum,
     frame.kind === "code-admission" ? "janet" : frame.kind === "tool-result" ? "text" : undefined,
   );
-  if (frame.status === "streaming" && parts.at(-1)?.content.length !== maximum) parts.pop();
   return {
     frame,
     messages: parts.map((part, index) => ({
@@ -58,6 +59,7 @@ export function render(value: unknown) {
         branch: frame.branch,
         kind: frame.kind,
         event: point,
+        sequence: index === parts.length - 1 ? frame.sequence : undefined,
       },
       persistent: frame.persist,
     })),

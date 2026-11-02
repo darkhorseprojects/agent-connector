@@ -72,7 +72,6 @@ const Parameter = z.strictObject({
 const Description = z.strictObject({
   contract: z.literal("inquiry-v1"),
   initialize: ProfileField.optional(),
-  settle: ProfileField.optional(),
   profile: z.strictObject({ field: ProfileField, inference: ProfileField.optional() }).optional(),
   parameters: z.array(Parameter),
 });
@@ -228,7 +227,6 @@ export function configureParameters(agent: Deployment, source: unknown) {
     ...agent,
     parameters,
     initialize: description.initialize,
-    settle: description.settle,
     profileField: profile?.field,
   };
 }

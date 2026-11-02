@@ -7,6 +7,7 @@ import {
 } from "@darkhorseprojects/portable-agents";
 import { addAbortListener } from "node:events";
 import { stripVTControlCharacters } from "node:util";
+import { z } from "zod";
 import {
   type Deployment,
   invocationConfig,
@@ -19,6 +20,20 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 export type Diagnostic = Pick<AgentError, "code" | "message" | "detail" | "context">;
 type Observation = { type: "stderr"; text: string } | { type: "output"; value: unknown };
+export const temporaryWorkers = new Map<string, Deno.ChildProcess>();
+export const DiagnosticSchema = z.object({
+  code: z.string(),
+  message: z.string(),
+  detail: z.string().optional(),
+  context: z.record(z.string(), z.unknown()).optional(),
+});
+export const Outcome = z.strictObject({
+  run: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+  branch: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+  state: z.enum(["done", "failed", "cancelled", "uncertain"]),
+  value: z.unknown(),
+  error: DiagnosticSchema.optional(),
+});
 
 export function diagnostic(error: unknown): Diagnostic {
   return {
@@ -123,6 +138,17 @@ export async function runAgent(options: {
     stdout: "piped",
     stderr: "piped",
   }).spawn();
+  if (
+    options.request && options.input && typeof options.input === "object" &&
+    "persist" in options.input && options.input.persist === false
+  ) {
+    const id = options.request;
+    temporaryWorkers.set(id, child);
+    void (async () => {
+      await child.status;
+      if (temporaryWorkers.get(id) === child) temporaryWorkers.delete(id);
+    })();
+  }
   const failure = new AbortController();
   const signal = AbortSignal.any([failure.signal, ...(options.signal ? [options.signal] : [])]);
   const writing = ReadableStream.from([request]).pipeTo(child.stdin, { signal }).catch((error) => failure.abort(error));

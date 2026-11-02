@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { AgentError } from "@darkhorseprojects/portable-agents";
 import { AllowedMentionsTypes } from "discord-api-types/v10";
 import type { API } from "@discordjs/core/http-only";
 import type { Request as Admission, Store } from "../store.ts";
@@ -62,7 +63,12 @@ export async function discord(
       const reaction = request.type === "addReaction" || request.type === "removeReaction";
       const original = reaction && context.messageChannel !== undefined && request.message === context.message;
       const owned = store.owns(admission.id, request.message);
-      if (!original && !owned) throw new Error("message is outside this request");
+      if (!original && !owned) {
+        throw new AgentError(
+          "MessageOwnershipDenied",
+          "Connector only permits modifying messages owned by this request.",
+        );
+      }
       const channel = original ? context.messageChannel! : context.channel;
       switch (request.type) {
         case "editMessage":

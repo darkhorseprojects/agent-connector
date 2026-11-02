@@ -11,7 +11,7 @@ export async function configureInstance(config: ReturnType<typeof parseConfig>, 
   return { ...config, agents };
 }
 
-export async function createInstance(directory: string, from: string, temporary = false) {
+export async function createInstance(directory: string, from: string) {
   const origin = await Deno.realPath(from);
   const source = await Deno.readTextFile(join(origin, "ac.yaml"));
   const config = parseConfig(source, origin);
@@ -34,7 +34,7 @@ export async function createInstance(directory: string, from: string, temporary 
         dependencies: Object.fromEntries(
           Object.entries(deployment.program.dependencies).map(([name, target]) => [name, relative(path, target)]),
         ),
-        config: temporary ? { ...deployment.config, ephemeral: true } : deployment.config,
+        config: deployment.config,
       },
     };
     document.routes = Object.fromEntries(
@@ -42,13 +42,7 @@ export async function createInstance(directory: string, from: string, temporary 
         [kind, routes],
       ) => [kind, Object.fromEntries(Object.keys(routes).map((id) => [id, name]))]),
     );
-    document.peers = temporary
-      ? Object.fromEntries(
-        Object.entries(config.peers).map((
-          [name, peer],
-        ) => [name, { ...peer, directory: relative(path, peer.directory) }]),
-      )
-      : {};
+    document.peers = {};
     await Deno.writeTextFile(join(path, "ac.yaml"), stringifyYaml(document), { createNew: true, mode: 0o600 });
     const configured = await configureInstance(parseConfig(await Deno.readTextFile(join(path, "ac.yaml")), path));
     const target = configured.agents[name];

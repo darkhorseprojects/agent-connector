@@ -35,18 +35,34 @@ async function main(): Promise<void> {
   }
   if (command === "incident" && args.length >= 1 && args.length <= 2) {
     const { DatabaseSync } = await import("node:sqlite");
-    const db = new DatabaseSync(join(resolve(args[1] ?? "."), ".agc", "requests.db"), { readOnly: true });
+    const directory = await Deno.realPath(resolve(args[1] ?? "."));
+    const db = new DatabaseSync(join(directory, ".agc", "requests.db"), { readOnly: true });
     try {
+      const request = db.prepare("SELECT admission FROM requests WHERE id=?").get(args[0]);
+      if (!request) throw new Error("incident is not retained in this deployment");
+      const admission = JSON.parse(request.admission as string);
       const rows = db.prepare(
         "SELECT id,kind,created_at,data FROM request_events WHERE request=? AND (? OR kind IN ('failure','diagnostic')) ORDER BY id",
       ).all(args[0], Number(Deno.args.includes("--debug") || Deno.args.includes("--json")));
-      if (!rows.length) throw new Error("incident is not retained in this deployment");
       const records = rows.map(({ id, kind, created_at, data }) => ({
+        source: "connector",
         id,
         kind,
         created_at,
         data: JSON.parse(data as string),
       }));
+      if (admission.persistent) {
+        const { parseConfig } = await import("./config.ts");
+        const config = parseConfig(await Deno.readTextFile(join(directory, "ac.yaml")), directory);
+        const errors = await runAgent({
+          agent: config.agents[admission.context.policy],
+          context: admission.context,
+          entry: "diagnostics",
+          input: { request: args[0] },
+        }) as typeof records;
+        records.push(...errors);
+        records.sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
+      }
       if (Deno.args.includes("--json")) console.log(JSON.stringify(records, null, 2));
       else {
         for (const row of records) {
@@ -55,7 +71,9 @@ async function main(): Promise<void> {
             undefined,
             row.data.stage,
           );
-          console.log(stripVTControlCharacters(`${row.created_at} · #${row.id} · ${row.kind}\n${body}\n`));
+          console.log(
+            stripVTControlCharacters(`${row.created_at} · ${row.source} #${row.id} · ${row.kind}\n${body}\n`),
+          );
         }
       }
     } finally {

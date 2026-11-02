@@ -30,8 +30,8 @@ agc run ~/.agents/research
 Creation copies configuration, rewrites deployment/routes, retains immutable code references and invokes the
 application's advertised initialization entry. It never copies state, credentials or reciprocal peer grants. Use
 directory templates for mutable application paths; absolute references to existing state are rejected by fresh
-initialization. Applications advertise optional initialize/settle entries; Connector does not create
-application-specific database schemas.
+initialization. Applications advertise an optional initialize entry; Connector does not create application-specific
+database schemas.
 
 Zinc packages already contain Cygnet and stopwords under assets/. Do not copy them into each instance. Source builds
 require Deno 2.9.7 and sibling PA sources: `deno task check`, then `deno task compile`. Deploy the complete `dist/`
@@ -74,11 +74,12 @@ interruption; explicit resume is also nonqueued. This prevents nested and concur
 tracking or a shared scheduler. Cancellation links only that request. Persistent targets render using their own bot
 credentials.
 
-Set `temporary: true` on a peer to create an owned computational instance from its configuration under .ephemeral/. The
-same provisioning path initializes it; it renders under the invoking bot with temporary identity. No bot token is
-copied. The creator joins accepted workers before removal. Unsettled effects preserve the directory for inspection. This
-is separate from an application's persist:false RAM payload option. Borrowed credentials are bound in runtime imports,
-not copied into configuration or world images.
+Set `temporary: true` on a peer to invoke its existing configuration with `persist: false`. Zinc keeps execution records
+and world images in RAM and reads existing history without changing it. No directory, database file, Git object or bot
+credential is provisioned. Output renders under the invoking bot and is marked temporary. Borrowed credentials remain in
+runtime imports. Temporary execution cannot reattach or recover; only the process holding its live worker handle can
+explicitly abort it. Durable callers may retain returned results; Discord sends and other external effects are not
+undone.
 
 Bot messages require an explicit mention and normal routing; self-messages and webhooks are rejected. Discord
 communication needs no local import grant. `discord/create-message` and `discord/edit-message` accept ordinary `<@id>`
@@ -123,33 +124,42 @@ executed. World view displays Janet definition source; save/discard/switch/remov
 code. Editing requires execution authority; viewing requires inspection or execution authority. Views/render show
 application-provided composition bars and download readable recorded windows or exact requests privately.
 `/views mode:summaries` focuses on summary sources. Set `discord.images: true` to accept image attachments and expose
-`/agent image`; the Zinc example enables it. Request authority stays open until owned execution settles.
-Zinc runs each model tool batch concurrently in a shared world and settles its native fibers before the next model round.
+`/agent image`; the Zinc example enables it. Request authority stays open until owned execution settles. Zinc runs each
+model tool batch concurrently in a shared world and settles its native fibers before the next model round.
 
 Observation defaults to unlimited (observation_ms: 0). After an invocation attempt, observation and presentation
-failures detach and retain diagnostics rather than closing request authority or implicitly cancelling execution.
-Queue resume or Connector restart reattaches durable payloads using the same immutable ID. Zinc observe only reads
-and waits; execution owns recovery and commits. Receipts suppress duplicate presentation. Temporary payloads cannot
-reattach. Explicit replacement/abort still cancels. One process owns gateway scheduling per instance; queue reads never recover another process's inputs.
-Synchronous peer imports own their target observations; the gateway does not schedule a second observer for them.
-A detached peer observation returns an inspection error, not an implicit abort or an indefinite wait.
-Initial preparation is atomically claimed. Interrupted preparation without an invocation receipt is retained for
-inspection, not silently replayed. Failed cancellation pauses the lane. Grant lifetime defaults to 86400000 ms; explicit
-zero is unlimited but remains revocable when the request closes. Admission, delivery and stop leases stay finite.
+failures detach and retain diagnostics rather than closing request authority or implicitly cancelling execution. Queue
+resume or Connector restart reattaches durable execution using the same immutable ID. Zinc's initial self entry admits
+work and observes independent task workers; both initial and reattached observers use read-only SQLite connections.
+Execution alone owns claims, leases, recovery and commits. Admission receipts are separate from presentation frames.
+Connector does not serialize execution behind presentation receipts; Zinc owns world ordering and execution capacity.
+Receipts suppress duplicate presentation. Temporary execution cannot reattach. Explicit replacement/abort still cancels
+while the owning process retains a temporary worker's handle. One process owns gateway scheduling per instance; queue
+reads never recover another process's inputs. Synchronous peer imports own their target observations; the gateway does
+not schedule a second observer for them. A detached peer observation returns an inspection error, not an implicit abort
+or an indefinite wait. Initial preparation is atomically claimed. Interrupted preparation without an invocation receipt
+is retained for inspection, not silently replayed. Failed cancellation pauses the lane. Grant lifetime defaults to
+86400000 ms; explicit zero is unlimited but remains revocable when the request closes. Admission, delivery and stop
+leases stay finite.
 
-Reasoning, parallel tools and completed streaming splits remain visible. Footers retain agent/request/run/branch/caller
-coordinates; temporary identities are marked. Known Discord history returns presentation provenance and full content,
-separately from explicitly created conversation. Presentation has one input: application stdout. Import calls never
-carry presentation frames. Delivery uses acknowledged deltas, not repeated whole-run prefixes. Both kinds of sends share
-delivery intents/receipts and atomic lease reservation; unacknowledged external effects remain uncertain, never
-automatically resent. Provenance is indexed and batched across each history page. Output_messages defaults to
-zero/unlimited; failures retain incident IDs.
+Committed reasoning and parallel tool results remain visible; uncommitted streaming previews are not presented. Footers
+retain agent/request/run/branch/caller coordinates; temporary output is marked. Known Discord history returns
+presentation provenance and full content, separately from explicitly created conversation. Presentation has one input:
+application stdout. Import calls never carry presentation frames. Delivery consumes committed events, not repeated
+whole-run prefixes. The final chunk's receipt records its event sequence, so reattachment skips fully delivered events
+without skipping partial sends. Both kinds of sends share delivery intents/receipts and atomic lease reservation;
+unacknowledged external effects remain uncertain, never automatically resent. Connector completion records contain no
+execution result; durable peer reattachment reads Zinc's journal. Temporary inputs, output content, outcomes and
+diagnostic payloads are not retained in the Connector ledger; delivery identifiers and receipts remain. Provenance is
+indexed and batched across each history page. Output_messages defaults to zero/unlimited; failures retain incident IDs.
 
 Connect registers commands and stores tokens in the platform keyring. Check only discovers the contract, not
 resources/providers. Routine agent stderr is retained in incidents and printed only with --debug; autocomplete failures
 are debug-only. Request failures retain a concise terminal diagnostic. `agc incident ID DIRECTORY --json` and --debug
-expose private diagnostics. Accepted workers survive Connector exit unless a supervisor kills descendants; use /abort,
-not Ctrl+C, to cancel application work.
+read private execution diagnostics directly from Zinc's journal alongside Connector's own diagnostics. `--debug` also
+prints structured execution errors as they are observed, without copying them into the Connector ledger. Temporary
+execution diagnostics disappear with the worker. Accepted workers survive Connector exit unless a supervisor kills
+descendants; use /abort, not Ctrl+C, to cancel application work.
 
 **Ledger schema 1; matching Zinc/Connector 0.2.0 required.** Stop admissions, settle old work, and preserve old
 databases/world Git repositories before provisioning fresh image-based state. No silent migration, code replay or

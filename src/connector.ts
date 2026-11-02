@@ -16,7 +16,7 @@ import {
 } from "discord-api-types/v10";
 import { ByteSliceStream } from "@std/streams/byte-slice-stream";
 import { z } from "zod";
-import { diagnostic, formatDiagnostic, runAgent } from "./agent.ts";
+import { diagnostic, formatDiagnostic, Outcome, runAgent, temporaryWorkers } from "./agent.ts";
 import { type ConnectorConfig, invocationConfig, optionValues, parseConfig } from "./config.ts";
 import { join } from "node:path";
 import { deriveThreadTitle, splitDiscordMessages } from "./discord/format.ts";
@@ -474,6 +474,14 @@ export async function execute(
       signal,
       credentialDirectory: config.credentialDirectory,
     };
+    if (abort && !admission.persistent) {
+      const worker = temporaryWorkers.get(admission.id);
+      if (!worker) throw new Error("Temporary worker is unavailable; execution cannot be reattached or reconciled.");
+      worker.kill("SIGTERM");
+      await worker.status;
+      store.event(admission.id, "cancelled", { state: "cancelled" });
+      return;
+    }
     if (abort) {
       const receipt = z.object({ run: Id, state: z.enum(["cancelled", "completed"]) }).parse(
         await runAgent({
@@ -577,26 +585,37 @@ export async function execute(
     if (store.last(admission.id, "abort_requested")) return;
     store.event(admission.id, "invocation_attempted");
     stage = "request.observe";
-    const value = await runAgent({
-      ...invocation,
-      input: admission.facts.invocation_attempted ? { request: admission.id } : input,
-      entry: admission.facts.invocation_attempted ? "observe" : admission.context.caller ? "self" : undefined,
-      request: admission.id,
-      expires: admission.grantExpiresAt,
-      observe: async (event) => {
-        if (event.type === "stderr") {
-          const value = { code: "AgentStderr", message: event.text };
-          store.event(admission.id, "diagnostic", { code: value.code, level: "info" }, value);
-          if (Deno.args.includes("--debug")) console.error(formatDiagnostic(value, admission.id));
-        } else {
-          stage = "message.present";
-          await store.present(admission.id, [event.value], context.channel, api, signal);
-          stage = "request.observe";
-        }
-      },
-    });
-    if (!store.last(admission.id, "application_accepted")) throw new Error("Missing application admission");
-    store.event(admission.id, "delivered", { value });
+    const value = Outcome.parse(
+      await runAgent({
+        ...invocation,
+        input: admission.facts.invocation_attempted
+          ? { request: admission.id, after: store.sequence(admission.id) }
+          : input,
+        entry: admission.facts.invocation_attempted ? "observe" : admission.context.caller ? "self" : undefined,
+        request: admission.id,
+        expires: admission.grantExpiresAt,
+        observe: async (event) => {
+          if (event.type === "stderr") {
+            const value = { code: "AgentStderr", message: event.text };
+            store.event(admission.id, "diagnostic", { code: value.code, level: "info" }, value);
+            if (Deno.args.includes("--debug")) console.error(formatDiagnostic(value, admission.id));
+          } else {
+            stage = "message.present";
+            await store.present(admission.id, [event.value], context.channel, api, signal);
+            stage = "request.observe";
+          }
+        },
+      }),
+    );
+    const accepted = store.last<{ run: number; branch: number }>(admission.id, "application_accepted");
+    if (!accepted || accepted.run !== value.run || accepted.branch !== value.branch) {
+      throw new Error("Execution outcome does not match admission");
+    }
+    if (value.state === "uncertain") {
+      store.event(admission.id, "observation_detached");
+      return value;
+    }
+    store.event(admission.id, "delivered");
     return value;
   } catch (error) {
     const timeout = signal.aborted && signal.reason?.name === "TimeoutError";
@@ -616,15 +635,13 @@ export async function execute(
     }
     store.event(admission.id, "failure", { stage, branch, code: failure.code }, failure);
     console.error(formatDiagnostic(failure, admission.id, stage));
-    if (abort || !store.last(admission.id, "application_failed")) {
-      await api.channels.createMessage(context.channel, {
-        content: `${abort ? "Interruption failed; lane paused. Retry /abort." : "Request failed:"} ${
-          String(error instanceof Error ? error.message : error).slice(0, 1200)
-        }\n-# incident ${admission.id}`,
-        allowed_mentions: { parse: [] },
-      }, { signal: AbortSignal.timeout(config.limits.stop_ms) })
-        .catch((error) => console.error(formatDiagnostic(diagnostic(error))));
-    }
+    await api.channels.createMessage(context.channel, {
+      content: `${abort ? "Interruption failed; lane paused. Retry /abort." : "Request failed:"} ${
+        String(error instanceof Error ? error.message : error).slice(0, 1200)
+      }\n-# incident ${admission.id}`,
+      allowed_mentions: { parse: [] },
+    }, { signal: AbortSignal.timeout(config.limits.stop_ms) })
+      .catch((error) => console.error(formatDiagnostic(diagnostic(error))));
   } finally {
     clearInterval(typing);
   }
