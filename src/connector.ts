@@ -19,7 +19,6 @@ import { z } from "zod";
 import { diagnostic, formatDiagnostic, Outcome, runAgent, temporaryWorkers } from "./agent.ts";
 import { type ConnectorConfig, invocationConfig, optionValues, parseConfig } from "./config.ts";
 import { join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import { deriveThreadTitle, splitDiscordMessages } from "./discord/format.ts";
 import { inspections } from "./discord/credentials.ts";
 import { route, selectPolicy } from "./route.ts";
@@ -535,13 +534,6 @@ export async function execute(
       const session = JSON.stringify([context.application, context.policy, context.member, context.channel]);
       if (!sessions.has(session)) sessions.set(session, { ...admission.source.preferences });
     }
-    const typingSignal = AbortSignal.any([signal, typing.signal]);
-    void (async () => {
-      while (!typingSignal.aborted) {
-        await api.channels.showTyping(context.channel, { signal: typingSignal }).catch(() => {});
-        await delay(6000, undefined, { signal: typingSignal });
-      }
-    })().catch(() => {});
     if (admission.persistent && !admission.facts.invocation_attempted) {
       const lane = JSON.stringify([context.policy, context.member, context.channel]);
       const cursor = store.cursor(lane);
@@ -589,6 +581,11 @@ export async function execute(
     if (store.last(admission.id, "abort_requested")) return;
     store.event(admission.id, "invocation_attempted");
     stage = "request.observe";
+    if (!admission.facts.invocation_attempted) {
+      void api.channels.showTyping(context.channel, {
+        signal: AbortSignal.any([signal, typing.signal, AbortSignal.timeout(2000)]),
+      }).catch(() => {});
+    }
     const value = Outcome.parse(
       await runAgent({
         ...invocation,
