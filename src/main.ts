@@ -2,20 +2,29 @@ import manifest from "../deno.json" with { type: "json" };
 import { diagnostic, formatDiagnostic, runAgent } from "./agent.ts";
 import { join, resolve } from "node:path";
 import { stripVTControlCharacters } from "node:util";
+import { keyring, readSecret } from "./credentials.ts";
 
 async function main(): Promise<void> {
   const [command, ...args] = Deno.args.filter((value) => !["--debug", "--json"].includes(value));
   if (!command || ["help", "--help", "-h"].includes(command)) {
     console.log(
-      "Usage: agc login codex\n       agc create DIRECTORY --from INSTANCE\n       agc connect [DIRECTORY]\n       agc init [DIRECTORY]\n       agc check [DIRECTORY]\n       agc run [DIRECTORY]\n       agc incident ID [DIRECTORY] [--json]\nOptions: --debug prints full diagnostics",
+      "Usage: agc login codex|exa|tinyfish\n       agc create DIRECTORY --from INSTANCE\n       agc connect [DIRECTORY]\n       agc init [DIRECTORY]\n       agc check [DIRECTORY]\n       agc run [DIRECTORY]\n       agc incident ID [DIRECTORY] [--json]\nOptions: --debug prints full diagnostics",
     );
     return;
   }
   if (["--version", "-V"].includes(command)) return console.log(manifest.version);
   if (command === "login") {
-    if (args.length !== 1 || args[0] !== "codex") throw new Error("usage: agc login codex");
-    const { loginCodex } = await import("./codex.ts");
-    await loginCodex();
+    if (args.length !== 1 || !["codex", "exa", "tinyfish"].includes(args[0])) {
+      throw new Error("usage: agc login codex|exa|tinyfish");
+    }
+    if (args[0] === "codex") {
+      const { loginCodex } = await import("./codex.ts");
+      await loginCodex();
+    } else {
+      const key = await readSecret(`${args[0]} API key`);
+      await (await keyring(args[0])).setPassword(key);
+      console.log(`Stored ${args[0]} API key in the platform keyring.`);
+    }
     return;
   }
   if (command === "credential") {
@@ -120,7 +129,7 @@ async function main(): Promise<void> {
     if (command === "check") console.log(`${name}: ${agent.program.sourceDir}#${agent.program.entryModule}`);
   }
   if (["init", "check"].includes(command)) return;
-  const { botInviteUrl, loadCredential, readSecret, registerCommand, saveCredential, validateToken } = await import(
+  const { botInviteUrl, loadCredential, registerCommand, saveCredential, validateToken } = await import(
     "./discord/credentials.ts"
   );
   if (command === "connect") {

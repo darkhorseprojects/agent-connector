@@ -3,7 +3,6 @@ import type { APIApplicationCommandBasicOption } from "discord-api-types/v10";
 import type { Agent } from "../config.ts";
 import { keyring } from "../credentials.ts";
 
-const encoder = new TextEncoder();
 const Id = z.string().regex(/^\d{17,20}$/);
 const Credential = z.strictObject({ token: z.string().max(8192).regex(/^[^\s\0]+$/), application: Id, bot: Id });
 export type DiscordCredential = z.infer<typeof Credential>;
@@ -61,32 +60,6 @@ export async function loadCredential(directory: string): Promise<DiscordCredenti
 
 export async function saveCredential(directory: string, credential: DiscordCredential): Promise<void> {
   await (await keyring(await Deno.realPath(directory))).setPassword(JSON.stringify(credential));
-}
-
-export async function readSecret(label: string): Promise<string> {
-  if (!Deno.stdin.isTerminal()) throw new Error("secret input requires a terminal");
-  await Deno.stdout.write(encoder.encode(`${label}: `));
-  const input = new Uint8Array(1);
-  const secret: number[] = [];
-  Deno.stdin.setRaw(true);
-  try {
-    while (true) {
-      if (await Deno.stdin.read(input) === null) throw new Error("secret input ended unexpectedly");
-      const byte = input[0];
-      if (byte === 3) throw new DOMException("secret input interrupted", "AbortError");
-      if (byte === 10 || byte === 13) break;
-      if (byte === 8 || byte === 127) secret.pop();
-      else {
-        if (byte < 33 || byte > 126 || secret.length === 8192) throw new Error("secret contains invalid input");
-        secret.push(byte);
-      }
-    }
-  } finally {
-    Deno.stdin.setRaw(false);
-    await Deno.stdout.write(encoder.encode("\n"));
-  }
-  if (!secret.length) throw new Error("token cannot be empty");
-  return String.fromCharCode(...secret);
 }
 
 export async function validateToken(token: string) {

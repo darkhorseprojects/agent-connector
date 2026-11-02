@@ -19,11 +19,19 @@ export async function importModule(directory: string, id: string, target: string
       const origin = store.authorize(id);
       const context = origin.context;
       const policy = config.agents[context.policy];
+      const provider = target === "connector/exa" ? "exa" : target === "connector/tinyfish" ? "tinyfish" : undefined;
       if (
-        name !== (target === "discord" ? "invoke" : "self") || args.length !== 1 ||
+        (provider ? !["search", "fetch"].includes(name) : name !== (target === "discord" ? "invoke" : "self")) ||
+        args.length !== 1 ||
         !operation || !/^\d+\/\d+\/\d+$/.test(operation)
       ) throw new Error("invalid imported operation");
-      if (target === "discord" ? !policy.discord : !Object.hasOwn(config.peers, target)) {
+      if (
+        provider
+          ? !policy.imports.includes(provider)
+          : target === "discord"
+          ? !policy.discord
+          : !Object.hasOwn(config.peers, target)
+      ) {
         throw new Error("import is not permitted");
       }
       const controller = new AbortController();
@@ -41,6 +49,14 @@ export async function importModule(directory: string, id: string, target: string
         }
       }, 250);
       try {
+        if (provider) {
+          const { webRequest } = await import("./web.ts");
+          signal.throwIfAborted();
+          store.authorize(id);
+          const value = await webRequest(provider, name, args[0], config.limits, signal);
+          store.authorize(id);
+          return value;
+        }
         const credential = await loadCredential(credentialDirectory);
         if (credential.application !== context.application) throw new Error("import application changed");
         const [{ REST }, { API }] = await Promise.all([import("@discordjs/rest"), import("@discordjs/core/http-only")]);

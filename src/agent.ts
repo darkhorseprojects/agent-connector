@@ -99,7 +99,13 @@ export async function runAgent(options: {
     if (context?.caller) profile.caller = context.caller;
   }
   const imports: Record<string, ForeignImport> = {};
-  for (const target of [...(agent.discord ? ["discord"] : []), ...Object.keys(agent.peers)]) {
+  for (
+    const target of [
+      ...(agent.discord ? ["discord"] : []),
+      ...Object.keys(agent.peers),
+      ...agent.imports.map((name) => `connector/${name}`),
+    ]
+  ) {
     imports[target === "discord" ? "connector/discord" : target] = {
       command: [
         Deno.execPath(),
@@ -112,6 +118,11 @@ export async function runAgent(options: {
       timeoutSeconds: options.expires == null ? 0 : Math.max(0.001, (options.expires - Date.now()) / 1000),
       exports: target === "discord"
         ? { invoke: "Connector Discord operations; use the discord module." }
+        : target === "connector/exa" || target === "connector/tinyfish"
+        ? {
+          search: "Connector-authorized web search; use the packaged Janet module.",
+          fetch: "Connector-authorized page retrieval; use the packaged Janet module.",
+        }
         : { self: `(${target} request) invokes the peer's self entry with :text or explicitly permitted :code.` },
     };
   }
@@ -122,7 +133,10 @@ export async function runAgent(options: {
   const request = encodeRequest(
     {
       ...agent.program,
-      dependencies: { ...agent.program.dependencies, ...(agent.discord ? { connector: libraryDirectory } : {}) },
+      dependencies: {
+        ...agent.program.dependencies,
+        ...(agent.discord || agent.imports.length ? { connector: libraryDirectory } : {}),
+      },
       imports,
       entry: options.entry ?? agent.program.entry,
     },

@@ -18,6 +18,8 @@ const AgentSource = z.strictObject({
   module: Text,
   entry: Text,
   dependencies: z.record(Text.regex(/^[^/]+$/), Text).default({}),
+  imports: z.array(z.enum(["exa", "tinyfish"]))
+    .refine((items) => new Set(items).size === items.length).default([]),
   transport: z.strictObject({
     "frame-bytes": Positive.max(2147483647),
     "admission-seconds": z.number().positive(),
@@ -42,6 +44,7 @@ const Root = z.strictObject({
     observation_ms: z.number().int().min(0).max(2147483647).default(0),
     stop_ms: Positive,
     rpc_bytes: Positive.default(8388608),
+    web_ms: Positive.max(2147483647).default(150000),
     output_messages: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0),
     grant_lifetime_ms: z.number().int().min(0).max(2147483647).default(86400000),
   }),
@@ -110,6 +113,7 @@ export function parseConfig(source: string, directory: string, allowEmpty = fals
         instance: directory,
         directory: location,
         peers,
+        imports: input.imports,
         environment: expandTemplate(input.environment, { directory: location }) as Record<string, string> | undefined,
         program: {
           sourceDir: resolve(location, input.source),

@@ -7,6 +7,7 @@ agents:
     source: ../shared/zinc/BUILD_ID
     module: zinc.md
     entry: self
+    imports: [exa]
     environment:
       JANET_PATH: "${directory}/../shared/zinc/BUILD_ID/lib"
     transport: { frame-bytes: 16777216, admission-seconds: 10 }
@@ -22,11 +23,12 @@ agents:
     config:
       store: "${directory}/private/history.db"
       world: "${directory}/world/world.jimage"
-      repl:
+      janet:
         bindings: ["*"]
         values: ["*"]
         imports:
           discord: { module: "@connector/discord" }
+          exa: { module: "@connector/exa" }
       memory-retrieval: true
       cygnet: "${directory}/../shared/zinc/BUILD_ID/assets/cygnet.db"
       stopwords: "${directory}/../shared/zinc/BUILD_ID/assets/stopwords.json"

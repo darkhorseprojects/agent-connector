@@ -13,7 +13,8 @@ through a symlink or equivalent; retain `lib/agc/0.2.0/` beside it. Extract Zinc
 1. Create a private instance directory (`mkdir -m 700 ~/.agents/zinc` on POSIX), then create its ac.yaml from
    [examples/zinc.yaml](examples/zinc.yaml).
 2. Resolve BUILD_ID; set member/model IDs, the absolute credential-command executable, and provider credentials. Run
-   `agc login codex` for ChatGPT subscription inference; the example also uses an API credential for reranking.
+   `agc login codex` for ChatGPT subscription inference and `agc login exa` for web retrieval; the example also uses an
+   API credential for reranking.
 3. Run `agc init ~/.agents/zinc` to initialize fresh state.
 4. Enable Message Content intent, run `agc connect ~/.agents/zinc`, and invite its bot.
 5. Run `agc check ~/.agents/zinc`, then `agc run ~/.agents/zinc`.
@@ -51,7 +52,7 @@ retain members/channels/guilds profiles.
 
 Discord settings are capability, inspect, images, options and execute. An execute profile replaces top-level application
 fields and must disable inference; it should inherit the normal language environment. Only allowlisted members execute
-Janet. Each view declares `repl.imports`; Connector never injects modules into that declaration. Discord uses
+Janet. Each view declares `janet.imports`; Connector never injects modules into that declaration. Discord uses
 `discord: { module: "@connector/discord" }`. Describe advertises options; selectors expand deterministically with
 Discord's 25-option limit. Session preferences remain in memory; reset restores YAML defaults.
 
@@ -65,7 +66,7 @@ peers:
 ```
 
 Research must independently trust the caller's canonical directory too. Target routes must authorize the invoking
-bot/channel. Declare `research: { module: research, export: self }` in that view's `repl.imports` to expose
+bot/channel. Declare `research: { module: research, export: self }` in that view's `janet.imports` to expose
 `(research request)`. Imports reuse target admission, configuration, state and rendering. Target resource limits are not
 caller-overridable. Code requires the target's explicit peer grant. Stable operation-derived request IDs retain
 independent target outcomes and caller coordinates. Synchronous peers use `queue: false`: the target acquires its
@@ -90,6 +91,66 @@ PA supplies command-backed imports before loading application code. Connector au
 is no scope registry or Connector RPC layer. Zinc supplies admitted operation coordinates for stable receipts. Disabled
 providers are absent, and authorization precedes effects. The local command boundary is not a network API. Keep trusted
 modules outside writable grants.
+
+## Janet imports and web retrieval
+
+Connector packages `discord.janet`, `exa.janet` and `tinyfish.janet` under `lib/agc/0.2.0/` beside agc. These are
+Connector-owned imports, not shared libraries. Exa and TinyFish require both a deployment grant and an explicit Zinc
+module declaration:
+
+```yaml
+agents:
+  zinc:
+    imports: [exa]
+    config:
+      janet:
+        bindings: ["*"]
+        imports:
+          exa: { module: "@connector/exa" }
+```
+
+Add `tinyfish` to the deployment imports and `tinyfish: { module: "@connector/tinyfish" }` to the Janet imports to
+permit it. Restricted binding selections also need `exa/*` or `tinyfish/*`. Removing a deployment grant removes its
+foreign host. Connector never adds entries to `janet.imports`. Zinc's `web-search` setting is unrelated: it controls
+model-provider-managed search.
+
+`agc login exa` and `agc login tinyfish` prompt for API keys without echo and store them in the platform keyring. Login
+stores the key without making a verification request. Keys resolve only inside authorized Connector requests; there are
+no secret-printing credential commands for these imports and no environment/file fallback.
+
+```janet
+(exa/search {:query "Janet native images" :numResults 5})
+(exa/fetch {:urls ["https://janet-lang.org/"] :text {:maxCharacters 12000}})
+(tinyfish/search {:query "Janet native images" :include_domains "janet-lang.org,github.com"})
+(tinyfish/fetch {:urls ["https://janet-lang.org/"] :format "markdown"})
+```
+
+The Janet modules document supported request fields. Responses retain provider-native JSON, including per-URL statuses
+or errors. Exa search defaults to highlights; fetch defaults to text. HTTP response consumption is bounded by
+`limits.rpc_bytes` and `limits.web_ms` (150000 by default), plus existing authority expiry/revocation. Oversized final
+protocol frames fail explicitly. Requests never retry or switch providers automatically. Cancellation and transport
+failures do not undo provider usage. Only Exa Search/Contents and TinyFish Search/Fetch are exposed, not browser
+control, Agent or Research APIs. API-level errors retain status, not provider error bodies or authentication headers.
+
+Independent reusable Janet modules use immutable `~/.agents/shared/imports/BUILD_ID/` directories. Declare the root
+through the existing dependency map; no scanning, automatic installation or global module path is involved:
+
+```yaml
+dependencies:
+  imports: ../shared/imports/BUILD_ID
+config:
+  janet:
+    imports:
+      example: { module: "@imports/example" }
+```
+
+This resolves `example.janet` inside that build. Keep trusted modules outside writable grants. An explicit filesystem
+grant with `root: /`, `read: true`, `write: true` and selected `fs/*` bindings permits bounded UTF-8 filesystem access
+as the operating-system user, not sudo. Links remain rejected. Such a grant removes separation from writable trusted
+code, configuration and instance state; it is not enabled in the release example.
+
+Zinc's `janet` setting replaces `repl` without a compatibility alias. Settle old work before updating the YAML and
+immutable packages; no database or image-format conversion is involved.
 
 ## Provider credentials and models
 
