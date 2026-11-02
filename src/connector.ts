@@ -19,6 +19,7 @@ import { z } from "zod";
 import { diagnostic, formatDiagnostic, Outcome, runAgent, temporaryWorkers } from "./agent.ts";
 import { type ConnectorConfig, invocationConfig, optionValues, parseConfig } from "./config.ts";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { deriveThreadTitle, splitDiscordMessages } from "./discord/format.ts";
 import { inspections } from "./discord/credentials.ts";
 import { route, selectPolicy } from "./route.ts";
@@ -458,7 +459,7 @@ export async function execute(
   let stage = abort ? "request.abort" : "message.prepare";
   const context = store.context(admission);
   const policy = config.agents[admission.context.policy];
-  let typing: ReturnType<typeof setInterval> | undefined;
+  const typing = new AbortController();
   try {
     signal.throwIfAborted();
     if (abort && !admission.facts.invocation_attempted) {
@@ -534,6 +535,13 @@ export async function execute(
       const session = JSON.stringify([context.application, context.policy, context.member, context.channel]);
       if (!sessions.has(session)) sessions.set(session, { ...admission.source.preferences });
     }
+    const typingSignal = AbortSignal.any([signal, typing.signal]);
+    void (async () => {
+      while (!typingSignal.aborted) {
+        await api.channels.showTyping(context.channel, { signal: typingSignal }).catch(() => {});
+        await delay(6000, undefined, { signal: typingSignal });
+      }
+    })().catch(() => {});
     if (admission.persistent && !admission.facts.invocation_attempted) {
       const lane = JSON.stringify([context.policy, context.member, context.channel]);
       const cursor = store.cursor(lane);
@@ -577,10 +585,6 @@ export async function execute(
       store.advance(lane, BigInt(head) > BigInt(context.message) ? head : context.message);
     }
     stage = "request.ready";
-    typing = setInterval(() => {
-      if (!signal.aborted) void api.channels.showTyping(context.channel).catch(() => {});
-    }, 8000);
-    void api.channels.showTyping(context.channel).catch(() => {});
     signal.throwIfAborted();
     if (store.last(admission.id, "abort_requested")) return;
     store.event(admission.id, "invocation_attempted");
@@ -643,6 +647,6 @@ export async function execute(
     }, { signal: AbortSignal.timeout(config.limits.stop_ms) })
       .catch((error) => console.error(formatDiagnostic(diagnostic(error))));
   } finally {
-    clearInterval(typing);
+    typing.abort();
   }
 }
