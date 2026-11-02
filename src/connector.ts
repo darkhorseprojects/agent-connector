@@ -624,14 +624,28 @@ export async function execute(
     const branch = store.last<{ branch: number }>(admission.id, "application_accepted")?.branch;
     const failure = diagnostic(error);
     if (!abort && store.last(admission.id, "invocation_attempted")) {
-      if (!timeout) {
-        store.event(admission.id, "diagnostic", { code: failure.code, level: "error" }, {
-          ...failure,
-          context: { ...failure.context, stage, branch },
-        });
-        console.error(formatDiagnostic(failure, admission.id, stage));
-      }
+      store.event(admission.id, "diagnostic", { code: failure.code, level: "error" }, {
+        ...failure,
+        context: { ...failure.context, stage, branch },
+      });
+      console.error(formatDiagnostic(failure, admission.id, stage));
       store.event(admission.id, "observation_detached");
+      await store.deliver(
+        admission.id,
+        [{
+          key: `${admission.id}:observation-detached`,
+          content: `Observation detached; this did not cancel execution. ${
+            admission.persistent
+              ? "Use /queue resume to reattach, or /abort to interrupt."
+              : "Temporary execution cannot be reattached; use /abort while its worker is available."
+          }\n-# incident ${admission.id}`,
+          persistent: admission.persistent,
+        }],
+        context.channel,
+        api,
+        AbortSignal.timeout(config.limits.stop_ms),
+      )
+        .catch((error) => console.error(formatDiagnostic(diagnostic(error), admission.id, "message.detach")));
       return;
     }
     store.event(admission.id, "failure", { stage, branch, code: failure.code }, failure);
