@@ -16,7 +16,7 @@ import {
 } from "discord-api-types/v10";
 import { ByteSliceStream } from "@std/streams/byte-slice-stream";
 import { z } from "zod";
-import { Admission, diagnostic, formatDiagnostic, Outcome, runAgent, temporaryWorkers } from "./agent.ts";
+import { Admission, AgentError, diagnostic, formatDiagnostic, Outcome, runAgent, temporaryWorkers } from "./agent.ts";
 import { type ConnectorConfig, invocationConfig, optionValues, parseConfig } from "./config.ts";
 import { join } from "node:path";
 import { deriveThreadTitle, splitDiscordMessages } from "./discord/format.ts";
@@ -124,8 +124,19 @@ export async function runConnector({ token, config, commands }: {
           credentialDirectory: config.credentialDirectory,
         }) as Promise<Deno.ChildProcess>;
         executors.set(admission.id, execution);
-        void execution.then((child) => child.status)
-          .catch((error) => console.error(formatDiagnostic(diagnostic(error), admission.id, "execution")))
+        void execution.then(async (child) => {
+          const exit = await child.status;
+          if (!exit.success) throw new AgentError("ProcessFailure", `Janet runner exited ${exit.code}`);
+        })
+          .catch((error) => {
+            const failure = diagnostic(error);
+            store.event(admission.id, "diagnostic", {
+              ...failure,
+              level: "error",
+              context: { ...failure.context, stage: "execution" },
+            });
+            console.error(formatDiagnostic(failure, admission.id, "execution"));
+          })
           .finally(() => {
             executors.delete(admission.id);
             retryAt.set(admission.id, Date.now() + 1000);
