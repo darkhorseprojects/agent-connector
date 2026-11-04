@@ -56,6 +56,8 @@ agents:
               output-field: none
         openrouter:
           url: https://openrouter.ai/api
+          protocol: chat-completions
+          chat-path: /v1/chat/completions
           token-env: OPENROUTER_API_KEY
           catalogue:
             chat: /v1/models?output_modalities=text
@@ -66,6 +68,15 @@ agents:
           models:
             YOUR_MODEL: { role: chat }
             YOUR_RERANK_MODEL: { role: rerank }
+        llamacpp:
+          url: http://127.0.0.1:8080
+          protocol: chat-completions
+          chat-path: /v1/chat/completions
+          catalogue:
+            chat: /v1/models
+          properties: /props?model={model}
+          parameters:
+            reasoning_format: deepseek
       chat: codex:gpt-5-codex
       rerank: openrouter:YOUR_RERANK_MODEL
       thinking: low
