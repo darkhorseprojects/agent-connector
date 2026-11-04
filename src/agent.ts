@@ -105,7 +105,7 @@ export async function runAgent(options: {
     const janet = profile.janet as { imports?: Record<string, { module: string }> } | undefined;
     for (const item of Object.values(janet?.imports ?? {})) {
       if (item.module.startsWith("@connector/")) {
-        item.module = `${libraryDirectory}/${item.module.slice("@connector/".length)}`;
+        item.module = `${libraryDirectory}/${item.module.slice("@connector/".length)}.janet`;
       }
     }
   }
