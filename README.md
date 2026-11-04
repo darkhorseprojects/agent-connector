@@ -43,13 +43,15 @@ observation or execution. Source EOF and process exit are not task outcomes.
 concurrency bounds preparation/admission and discovery, not already attached observations. pending_requests bounds the
 number of open requests. Slow observers therefore do not consume admission capacity indefinitely.
 
-Persistent requests automatically reattach on Connector restart and after transient observation loss. The same request
-identity prevents duplicate admission. Finishing an inquiry does not join its background scripts; observation can remain
-attached while those scripts finish. Queue controls include add, list and abort; no manual resume operation is needed.
+Persistent requests automatically reattach on Connector restart and after observation timeouts. Executor failures and
+other observation errors stop automatic rescheduling of that Connector request; they do not prove execution was undone.
+The same request identity prevents duplicate admission. Finishing an inquiry does not join its background scripts;
+observation can remain attached while those scripts finish. Queue controls include add, list and abort; no manual resume
+operation is needed.
 
 Messages and /agent replace earlier work in the same configured lane. /queue add does not replace it. /abort explicitly
-requests cancellation without rolling back committed state or external effects. Source run lifetime is not tied to an
-observation AbortSignal.
+requests cancellation without rolling back committed state or external effects. Failed cancellation pauses until an
+explicit /abort retry. Source run lifetime is not tied to an observation AbortSignal.
 
 ## Authority and capabilities
 
@@ -83,7 +85,9 @@ Temporary delivery metadata omits content on disk.
 
 agc incident ID DIRECTORY reports retained Connector diagnostics and delivery errors, plus Zinc's own execution
 diagnostics for persistent requests. --debug includes structured details and --json emits records. Connector does not
-mirror Zinc's execution states or outcomes into its ledger.
+mirror Zinc's execution states or outcomes into its ledger. Originating error codes and messages are presented directly;
+subprocess stderr is retained as bounded failure detail rather than overwriting diagnostics chunk by chunk. Executor
+protocol errors and presented task diagnostics are visible in the terminal without --debug.
 
 world view inspects committed JSON values. views and render inspect recorded prompts, memory selection and exact
 requests. Heap-image save/discard/switch commands no longer exist; authorized scripts publish explicit state with

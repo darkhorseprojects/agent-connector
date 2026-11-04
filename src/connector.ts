@@ -16,7 +16,7 @@ import {
 } from "discord-api-types/v10";
 import { ByteSliceStream } from "@std/streams/byte-slice-stream";
 import { z } from "zod";
-import { Admission, AgentError, diagnostic, formatDiagnostic, Outcome, runAgent, temporaryWorkers } from "./agent.ts";
+import { Admission, diagnostic, formatDiagnostic, Outcome, runAgent, temporaryWorkers } from "./agent.ts";
 import { type ConnectorConfig, invocationConfig, optionValues, parseConfig } from "./config.ts";
 import { join } from "node:path";
 import { deriveThreadTitle, splitDiscordMessages } from "./discord/format.ts";
@@ -75,7 +75,7 @@ export async function runConnector({ token, config, commands }: {
   const parents = new Map<string, string | null>();
   const observations = new Map<string, { abort: boolean; controller: AbortController }>();
   const sessions = new Map<string, Record<string, unknown>>();
-  const executors = new Map<string, Promise<Deno.ChildProcess>>();
+  const executors = new Set<string>();
   const retryAt = new Map<string, number>();
   let delivering = false;
 
@@ -102,45 +102,44 @@ export async function runConnector({ token, config, commands }: {
     for (const admission of store.open()) {
       const { abort, observationKey: key } = admission;
       if (abort) observations.get(admission.id)?.controller.abort();
+      if (abort && admission.facts.failure?.stage === "request.abort") continue;
       if (Date.now() < (retryAt.get(admission.id) ?? 0)) continue;
       if (!abort && admission.persistent && admission.facts.invocation_attempted && !executors.has(admission.id)) {
         try {
           store.authorize(admission.id, false);
         } catch (error) {
-          store.event(admission.id, "diagnostic", { ...diagnostic(error), level: "error" });
-          retryAt.set(admission.id, Date.now() + 1000);
+          const failure = diagnostic(error);
+          store.event(admission.id, "failure", { stage: "execution.authorize", code: failure.code }, failure);
+          console.error(formatDiagnostic(failure, admission.id, "execution.authorize"));
+          observations.get(admission.id)?.controller.abort();
           continue;
         }
-        const execution = runAgent({
+        executors.add(admission.id);
+        void runAgent({
           agent: config.agents[admission.context.policy],
           context: store.context(admission),
           override: admission.overrides,
           view: admission.source.view,
           input: { request: admission.id, wait: config.agents[admission.context.policy].limits.admissionSeconds },
           entry: "run",
-          background: true,
           request: admission.id,
           expires: admission.grantExpiresAt,
           credentialDirectory: config.credentialDirectory,
-        }) as Promise<Deno.ChildProcess>;
-        executors.set(admission.id, execution);
-        void execution.then(async (child) => {
-          const exit = await child.status;
-          if (!exit.success) throw new AgentError("ProcessFailure", `Janet runner exited ${exit.code}`);
-        })
-          .catch((error) => {
-            const failure = diagnostic(error);
-            store.event(admission.id, "diagnostic", {
-              ...failure,
-              level: "error",
-              context: { ...failure.context, stage: "execution" },
-            });
-            console.error(formatDiagnostic(failure, admission.id, "execution"));
-          })
-          .finally(() => {
-            executors.delete(admission.id);
-            retryAt.set(admission.id, Date.now() + 1000);
-          });
+        }).catch((error) => {
+          if (store.last(admission.id, "failure") || store.last(admission.id, "abort_requested")) return;
+          const failure = diagnostic(error);
+          store.event(admission.id, "failure", { stage: "execution", code: failure.code }, failure);
+          console.error(formatDiagnostic(failure, admission.id, "execution"));
+          observations.get(admission.id)?.controller.abort();
+          store.stage(admission.id, [{
+            key: `${admission.id}:failure`,
+            content: `${
+              formatDiagnostic({ code: failure.code, message: failure.message }).slice(0, 1200)
+            }\n-# incident ${admission.id}`,
+            persistent: admission.persistent,
+          }], store.context(admission).channel);
+        }).catch((error) => console.error(formatDiagnostic(diagnostic(error))))
+          .finally(() => executors.delete(admission.id));
       }
       if (!admission.ready || observations.has(key)) continue;
       const observing = observe(key, abort, abort ? config.limits.stop_ms : config.limits.observation_ms);
@@ -630,11 +629,11 @@ export async function execute(
     }
     const observing: NonNullable<Parameters<typeof runAgent>[0]["observe"]> = (event) => {
       if (event.type === "stderr") {
-        store.event(admission.id, "diagnostic", { code: "AgentStderr", message: event.text, level: "info" });
         if (Deno.args.includes("--debug")) console.error(event.text);
       } else {
         stage = "message.stage";
-        store.present(admission.id, event.value);
+        const frame = store.present(admission.id, event.value);
+        if (frame?.diagnostic) console.error(formatDiagnostic(frame.diagnostic, admission.id, stage));
         stage = "request.observe";
       }
     };
@@ -688,16 +687,20 @@ export async function execute(
     return value;
   } catch (error) {
     const timeout = signal.aborted && signal.reason?.name === "TimeoutError";
-    if (signal.aborted && !timeout || !abort && store.last(admission.id, "abort_requested")) return;
+    if (
+      signal.aborted && !timeout || !abort &&
+        (store.last(admission.id, "abort_requested") || store.last(admission.id, "failure"))
+    ) return;
     const failure = diagnostic(error);
     store.event(admission.id, "diagnostic", { ...failure, level: "error", context: { ...failure.context, stage } });
-    if (!abort && store.last(admission.id, "invocation_attempted") && failure.code !== "AdmissionRejected") {
-      console.error(formatDiagnostic(failure, admission.id, stage));
+    if (!abort && timeout && store.last(admission.id, "invocation_attempted")) {
+      if (Deno.args.includes("--debug")) console.error(formatDiagnostic(failure, admission.id, stage));
       store.event(admission.id, "observation_detached");
       if (!admission.persistent) store.event(admission.id, "observation_lost");
       return;
     }
     if (abort) {
+      store.event(admission.id, "failure", { stage, code: failure.code }, failure);
       console.error(formatDiagnostic(failure, admission.id, stage));
       if (!admission.persistent) store.event(admission.id, "observation_lost");
       return;
@@ -706,8 +709,8 @@ export async function execute(
     console.error(formatDiagnostic(failure, admission.id, stage));
     store.stage(admission.id, [{
       key: `${admission.id}:failure`,
-      content: `Request failed: ${
-        String(error instanceof Error ? error.message : error).slice(0, 1200)
+      content: `${
+        formatDiagnostic({ code: failure.code, message: failure.message }).slice(0, 1200)
       }\n-# incident ${admission.id}`,
       persistent: admission.persistent,
     }], context.channel);

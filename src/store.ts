@@ -177,7 +177,9 @@ export class Store {
         : body,
     );
     const result = this.#sql
-      .run`UPDATE requests SET facts=json_set(facts,${`$.${kind}`},json(${value})) WHERE id=${request}`;
+      .run`UPDATE requests SET facts=json_set(
+        CASE WHEN ${kind}='abort_requested' AND json_extract(facts,'$.failure.stage')='request.abort'
+          THEN json_remove(facts,'$.failure') ELSE facts END,${`$.${kind}`},json(${value})) WHERE id=${request}`;
     if (!result.changes) throw new Error("Request unavailable");
     if (["delivered", "cancelled", "failure", "observation_lost"].includes(kind)) this.#temporary.delete(request);
   }
@@ -194,7 +196,7 @@ export class Store {
     return !!this.#sql.get`SELECT key FROM deliveries WHERE request=${request} AND message=${message}`;
   }
 
-  present(request: string, value: unknown): void {
+  present(request: string, value: unknown) {
     if (value && typeof value === "object" && "type" in value && value.type === "admission") {
       const receipt = Admission.parse(value);
       const accepted = this.request(request)?.facts.application_accepted;
@@ -219,6 +221,7 @@ export class Store {
       this.#sql.db.exec("ROLLBACK");
       throw error;
     }
+    return frame;
   }
 
   stage(request: string, messages: readonly Delivery[], channel: string): void {

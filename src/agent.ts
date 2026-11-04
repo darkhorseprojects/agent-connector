@@ -51,9 +51,13 @@ export function diagnostic(error: unknown): Diagnostic {
     code: error instanceof Error ? "code" in error ? String(error.code) : error.name : "UnknownFailure",
     message: error instanceof Error ? error.message : String(error),
     detail: error instanceof Error
-      ? [error instanceof AgentError && error.detail, error.stack].filter(Boolean).join("\n")
+      ? error instanceof AgentError ? error.detail ?? error.stack : error.stack
       : undefined,
-    context: error instanceof AgentError ? error.context : undefined,
+    context: error instanceof Error && error.cause !== undefined
+      ? { ...(error instanceof AgentError ? error.context : {}), cause: diagnostic(error.cause) }
+      : error instanceof AgentError
+      ? error.context
+      : undefined,
   };
 }
 
@@ -177,8 +181,10 @@ export async function runAgent(options: {
   const failure = new AbortController();
   const signal = AbortSignal.any([failure.signal, ...(options.signal ? [options.signal] : [])]);
   const writing = ReadableStream.from([request]).pipeTo(child.stdin, { signal }).catch((error) => failure.abort(error));
+  let stderr = "";
   const logs = (async () => {
     for await (const text of child.stderr.pipeThrough(new TextDecoderStream(), { signal })) {
+      stderr = (stderr + stripVTControlCharacters(text)).slice(-agent.limits.frameBytes);
       if (options.observe) options.observe({ type: "stderr", text });
       else if (Deno.args.includes("--debug")) console.error(stripVTControlCharacters(text));
     }
@@ -190,6 +196,7 @@ export async function runAgent(options: {
     agent.limits.admissionSeconds * 1000,
   );
   let result: unknown;
+  let caught: unknown;
   try {
     for await (
       const message of decode(
@@ -219,7 +226,7 @@ export async function runAgent(options: {
     try {
       signal.throwIfAborted();
       const exit = await Promise.race([status, stopped.promise]);
-      await writing;
+      await Promise.all([writing, logs]);
       signal.throwIfAborted();
       if (!exit.success) throw new AgentError("ProcessFailure", `Janet exited ${exit.code}`);
     } finally {
@@ -227,11 +234,18 @@ export async function runAgent(options: {
     }
     return result;
   } catch (error) {
-    throw signal.aborted ? signal.reason : error;
+    caught = signal.aborted ? signal.reason : error;
   } finally {
     clearTimeout(admission);
     failure.abort();
     child.unref();
     await Promise.all([writing, logs]);
   }
+  const value = diagnostic(caught);
+  throw new AgentError(
+    value.code,
+    value.message,
+    [value.detail, stderr.trim()].filter(Boolean).join("\n"),
+    value.context,
+  );
 }
