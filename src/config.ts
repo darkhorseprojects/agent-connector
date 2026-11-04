@@ -1,10 +1,13 @@
 import manifest from "../deno.json" with { type: "json" };
 import { createHash } from "node:crypto";
-import { dirname, join, resolve } from "node:path";
+import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
 import { z } from "zod";
 
-export const libraryDirectory = join(dirname(Deno.realPathSync(Deno.execPath())), "lib", "agc", manifest.version);
+export const libraryDirectory = Deno.build.standalone
+  ? join(dirname(Deno.realPathSync(Deno.execPath())), "lib", "agc", manifest.version)
+  : fileURLToPath(new URL("../packages/", import.meta.url));
 
 const Text = z.string().min(1).regex(/^[^\0]+$/);
 const Positive = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
@@ -14,10 +17,7 @@ const ObjectSource = z.record(z.string(), z.unknown());
 const AgentSource = z.strictObject({
   directory: Text.optional(),
   environment: z.record(Text, Text).optional(),
-  source: Text,
-  module: Text,
-  entry: Text,
-  dependencies: z.record(Text.regex(/^[^/]+$/), Text).default({}),
+  module: Text.default("src/main.janet"),
   imports: z.array(z.enum(["exa", "tinyfish"]))
     .refine((items) => new Set(items).size === items.length).default([]),
   transport: z.strictObject({
@@ -96,8 +96,23 @@ export type InvocationContext = Readonly<{
   message: string;
   parent?: string;
   messageChannel?: string;
-  caller?: { agent: string; request: string; branch: number };
+  caller?: { agent: string; request: string; task: number };
 }>;
+
+export function sourceIdentity(directory: string): string {
+  const files = new Deno.Command("git", {
+    args: ["-C", directory, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+    stdout: "piped",
+    stderr: "piped",
+  }).outputSync();
+  if (!files.success) throw new Error(new TextDecoder().decode(files.stderr));
+  const source = createHash("sha256");
+  for (const name of new TextDecoder().decode(files.stdout).split("\0").filter(Boolean).sort()) {
+    if (name === "ac.yaml" || name.startsWith("private/") || name.startsWith(".agc/")) continue;
+    source.update(name).update("\0").update(Deno.readFileSync(join(directory, name))).update("\0");
+  }
+  return source.digest("hex");
+}
 
 export function parseConfig(source: string, directory: string, allowEmpty = false) {
   const root = Root.parse(parseYaml(source));
@@ -108,21 +123,21 @@ export function parseConfig(source: string, directory: string, allowEmpty = fals
   );
   const agents = Object.fromEntries(
     Object.entries(root.agents).map(([name, input]) => {
-      const location = resolve(directory, input.directory ?? ".");
+      const location = Deno.realPathSync(resolve(directory, input.directory ?? "."));
+      if (extname(input.module) !== ".janet") throw new TypeError("unsupported source runtime");
+      const module = Deno.realPathSync(resolve(location, input.module));
+      const path = relative(location, module);
+      if (isAbsolute(path) || path.split(/[\\/]/)[0] === "..") {
+        throw new TypeError("module must belong to its source installation");
+      }
       const agent = {
         instance: directory,
+        source: sourceIdentity(location),
         directory: location,
         peers,
         imports: input.imports,
         environment: expandTemplate(input.environment, { directory: location }) as Record<string, string> | undefined,
-        program: {
-          sourceDir: resolve(location, input.source),
-          entryModule: input.module,
-          entry: input.entry,
-          dependencies: Object.fromEntries(
-            Object.entries(input.dependencies).map(([name, path]) => [name, resolve(location, path)]),
-          ),
-        },
+        module,
         limits: { frameBytes: input.transport["frame-bytes"], admissionSeconds: input.transport["admission-seconds"] },
         discord: input.discord.capability,
         inspect: input.discord.inspect,

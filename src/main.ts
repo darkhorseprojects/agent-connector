@@ -8,7 +8,7 @@ async function main(): Promise<void> {
   const [command, ...args] = Deno.args.filter((value) => !["--debug", "--json"].includes(value));
   if (!command || ["help", "--help", "-h"].includes(command)) {
     console.log(
-      "Usage: agc login codex|exa|tinyfish\n       agc create DIRECTORY --from INSTANCE\n       agc connect [DIRECTORY]\n       agc init [DIRECTORY]\n       agc check [DIRECTORY]\n       agc run [DIRECTORY]\n       agc incident ID [DIRECTORY] [--json]\nOptions: --debug prints full diagnostics",
+      "Usage: agc login codex|exa|tinyfish\n       agc create NAME --from INSTANCE\n       agc connect [DIRECTORY]\n       agc init [DIRECTORY]\n       agc check [DIRECTORY]\n       agc run [DIRECTORY]\n       agc incident ID [DIRECTORY] [--json]\nOptions: --debug prints full diagnostics",
     );
     return;
   }
@@ -39,7 +39,7 @@ async function main(): Promise<void> {
   }
   if (command === "create" && args.length === 3 && args[1] === "--from") {
     const { createInstance } = await import("./instance.ts");
-    console.log((await createInstance(resolve(args[0]), resolve(args[2]))).directory);
+    console.log((await createInstance(args[0], resolve(args[2]))).directory);
     return;
   }
   if (command === "incident" && args.length >= 1 && args.length <= 2) {
@@ -50,9 +50,14 @@ async function main(): Promise<void> {
       const request = db.prepare("SELECT admission FROM requests WHERE id=?").get(args[0]);
       if (!request) throw new Error("incident is not retained in this deployment");
       const admission = JSON.parse(request.admission as string);
-      const rows = db.prepare(
-        "SELECT id,kind,created_at,data FROM request_events WHERE request=? AND (? OR kind IN ('failure','diagnostic')) ORDER BY id",
-      ).all(args[0], Number(Deno.args.includes("--debug") || Deno.args.includes("--json")));
+      const rows = db.prepare(`SELECT r.id,j.key kind,r.created_at,j.value data FROM requests r,json_each(r.facts) j
+        WHERE r.id=? AND (? OR j.key IN ('failure','diagnostic'))
+        UNION ALL SELECT d.key,'delivery',r.created_at,d.error FROM deliveries d JOIN requests r ON r.id=d.request
+        WHERE d.request=? AND d.error IS NOT NULL`).all(
+        args[0],
+        Number(Deno.args.includes("--debug") || Deno.args.includes("--json")),
+        args[0],
+      );
       const records = rows.map(({ id, kind, created_at, data }) => ({
         source: "connector",
         id,
@@ -126,7 +131,7 @@ async function main(): Promise<void> {
       if (!agent.initialize) throw new Error("application does not expose instance initialization");
       await runAgent({ agent, entry: agent.initialize, input: {} });
     }
-    if (command === "check") console.log(`${name}: ${agent.program.sourceDir}#${agent.program.entryModule}`);
+    if (command === "check") console.log(`${name}: ${agent.module}`);
   }
   if (["init", "check"].includes(command)) return;
   const { botInviteUrl, loadCredential, registerCommand, saveCredential, validateToken } = await import(

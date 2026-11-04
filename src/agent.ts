@@ -1,12 +1,6 @@
-import {
-  AgentError,
-  decodeOutput,
-  encodeRequest,
-  type ForeignImport,
-  LineDecoder,
-} from "@darkhorseprojects/portable-agents";
-import { addAbortListener } from "node:events";
+import { decode, encode, type Message } from "@darkhorseprojects/portable-agents";
 import { stripVTControlCharacters } from "node:util";
+import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import {
   type Deployment,
@@ -14,11 +8,10 @@ import {
   type InvocationContext,
   libraryDirectory,
   type Overrides,
+  sourceIdentity,
 } from "./config.ts";
 
-const encoder = new TextEncoder();
-const decoder = new TextDecoder("utf-8", { fatal: true });
-export type Diagnostic = Pick<AgentError, "code" | "message" | "detail" | "context">;
+export type Diagnostic = Extract<Message, { type: "error" }>["error"];
 type Observation = { type: "stderr"; text: string } | { type: "output"; value: unknown };
 export const temporaryWorkers = new Map<string, Deno.ChildProcess>();
 export const DiagnosticSchema = z.object({
@@ -27,30 +20,40 @@ export const DiagnosticSchema = z.object({
   detail: z.string().optional(),
   context: z.record(z.string(), z.unknown()).optional(),
 });
-export const Outcome = z.strictObject({
-  run: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
-  branch: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
-  state: z.enum(["done", "failed", "cancelled", "uncertain"]),
+export const Admission = z.strictObject({
+  type: z.literal("admission"),
+  task: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+  store: z.string().min(1),
+  request: z.string().min(1),
+  persist: z.boolean(),
+});
+export const Outcome = z.object({
+  task: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+  store: z.string().min(1),
+  state: z.enum(["done", "failed", "cancelled"]),
   value: z.unknown(),
   error: DiagnosticSchema.optional(),
 });
 
+export class AgentError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+    readonly detail?: string,
+    readonly context?: Readonly<Record<string, unknown>>,
+  ) {
+    super(message);
+  }
+}
+
 export function diagnostic(error: unknown): Diagnostic {
   return {
-    code: error instanceof DOMException
-      ? error.name
-      : error instanceof Error
-      ? "code" in error ? String(error.code) : error.name
-      : "UnknownFailure",
+    code: error instanceof Error ? "code" in error ? String(error.code) : error.name : "UnknownFailure",
     message: error instanceof Error ? error.message : String(error),
     detail: error instanceof Error
       ? [error instanceof AgentError && error.detail, error.stack].filter(Boolean).join("\n")
       : undefined,
-    context: error instanceof AgentError
-      ? error.context
-      : error instanceof Error && error.cause !== undefined
-      ? { cause: error.cause instanceof Error ? diagnostic(error.cause) : error.cause }
-      : undefined,
+    context: error instanceof AgentError ? error.context : undefined,
   };
 }
 
@@ -73,18 +76,20 @@ export async function runAgent(options: {
   expires?: number | null;
   credentialDirectory?: string;
   entry?: string;
+  background?: boolean;
   view?: "agent" | "user";
   signal?: AbortSignal;
-  observe?: (event: Observation) => Promise<void>;
+  observe?: (event: Observation) => void;
 }): Promise<unknown> {
   const { agent, context } = options;
-  const variables = {
-    ...context,
-    guild: context?.guild ?? "",
-    directory: agent.directory,
-  };
-  const discovery = options.entry === "describe";
-  const config = discovery
+  if (options.background && options.entry !== "run") {
+    throw new Error("Only execution runs may be launched independently");
+  }
+  if (sourceIdentity(agent.directory) !== agent.source) {
+    throw new AgentError("SourceChanged", "Source changed; restart Connector before invoking it");
+  }
+  const variables = { ...context, guild: context?.guild ?? "", directory: agent.directory };
+  const config = options.entry === "describe"
     ? Object.fromEntries(Object.entries(agent.config).filter(([, value]) => !JSON.stringify(value).includes("${")))
     : invocationConfig(agent, variables, options.override, options.view);
   for (
@@ -97,8 +102,14 @@ export async function runAgent(options: {
   ) {
     profile.identity = agent.instance;
     if (context?.caller) profile.caller = context.caller;
+    const janet = profile.janet as { imports?: Record<string, { module: string }> } | undefined;
+    for (const item of Object.values(janet?.imports ?? {})) {
+      if (item.module.startsWith("@connector/")) {
+        item.module = `${libraryDirectory}/${item.module.slice("@connector/".length)}`;
+      }
+    }
   }
-  const imports: Record<string, ForeignImport> = {};
+  const imports: Record<string, unknown> = {};
   for (
     const target of [
       ...(agent.discord ? ["discord"] : []),
@@ -109,6 +120,16 @@ export async function runAgent(options: {
     imports[target === "discord" ? "connector/discord" : target] = {
       command: [
         Deno.execPath(),
+        ...(!Deno.build.standalone
+          ? [
+            "run",
+            "--allow-all",
+            "--frozen",
+            "--config",
+            fileURLToPath(new URL("../deno.json", import.meta.url)),
+            fileURLToPath(new URL("./main.ts", import.meta.url)),
+          ]
+          : []),
         "import",
         agent.instance,
         options.request ?? "",
@@ -117,86 +138,93 @@ export async function runAgent(options: {
       ],
       timeoutSeconds: options.expires == null ? 0 : Math.max(0.001, (options.expires - Date.now()) / 1000),
       exports: target === "discord"
-        ? { invoke: "Connector Discord operations; use the discord module." }
+        ? { invoke: "Connector-authorized Discord operations." }
         : target === "connector/exa" || target === "connector/tinyfish"
-        ? {
-          search: "Connector-authorized web search; use the packaged Janet module.",
-          fetch: "Connector-authorized page retrieval; use the packaged Janet module.",
-        }
-        : { self: `(${target} request) invokes the peer's self entry with :text or explicitly permitted :code.` },
+        ? { search: "Connector-authorized search.", fetch: "Connector-authorized retrieval." }
+        : { self: "Admit peer work and return its handle.", status: "Read a peer's committed task status." },
     };
   }
-  if (options.request && Object.keys(imports).length && !Deno.build.standalone) {
-    throw new Error("Connector imports require the compiled agc executable");
-  }
   options.signal?.throwIfAborted();
-  const request = encodeRequest(
-    {
-      ...agent.program,
-      dependencies: {
-        ...agent.program.dependencies,
-        ...(agent.discord || agent.imports.length ? { connector: libraryDirectory } : {}),
-      },
-      imports,
-      entry: options.entry ?? agent.program.entry,
-    },
-    encoder.encode(options.input === undefined ? "" : JSON.stringify(options.input)),
-    encoder.encode(JSON.stringify(config)),
-    agent.limits.frameBytes,
-  );
-  const child = new Deno.Command("agent", {
-    args: ["run", String(agent.limits.frameBytes), String(agent.limits.admissionSeconds)],
+  const request = encode({
+    version: 1,
+    type: "call",
+    method: options.entry ?? "self",
+    params: { input: options.input ?? {}, config, imports },
+  }, agent.limits.frameBytes);
+  const child = new Deno.Command("janet", {
+    args: [agent.module],
     cwd: agent.directory,
-    env: agent.environment,
+    env: { ...agent.environment, PA_FRAME_BYTES: String(agent.limits.frameBytes) },
     stdin: "piped",
-    stdout: "piped",
-    stderr: "piped",
+    stdout: options.background ? "null" : "piped",
+    stderr: options.background ? "inherit" : "piped",
   }).spawn();
-  if (
-    options.request && options.input && typeof options.input === "object" &&
-    "persist" in options.input && options.input.persist === false
-  ) {
-    const id = options.request;
+  if (options.background) {
+    await ReadableStream.from([request]).pipeTo(child.stdin);
+    child.unref();
+    return child;
+  }
+  const status = child.status;
+  const temporary = options.request && options.input && typeof options.input === "object" &&
+    "persist" in options.input && options.input.persist === false;
+  if (temporary) {
+    const id = options.request!;
     temporaryWorkers.set(id, child);
-    void (async () => {
-      await child.status;
+    void status.finally(() => {
       if (temporaryWorkers.get(id) === child) temporaryWorkers.delete(id);
-    })();
+    });
   }
   const failure = new AbortController();
   const signal = AbortSignal.any([failure.signal, ...(options.signal ? [options.signal] : [])]);
   const writing = ReadableStream.from([request]).pipeTo(child.stdin, { signal }).catch((error) => failure.abort(error));
   const logs = (async () => {
     for await (const text of child.stderr.pipeThrough(new TextDecoderStream(), { signal })) {
-      if (options.observe) await options.observe({ type: "stderr", text });
+      if (options.observe) options.observe({ type: "stderr", text });
       else if (Deno.args.includes("--debug")) console.error(stripVTControlCharacters(text));
     }
   })().catch((error) => {
     if (!signal.aborted) failure.abort(error);
   });
   const admission = setTimeout(
-    () => failure.abort(new AgentError("AdmissionTimeout", "Execution may have accepted the request")),
+    () => failure.abort(new AgentError("AdmissionTimeout", "Source readiness timed out; admission may have occurred")),
     agent.limits.admissionSeconds * 1000,
   );
-  const output = new LineDecoder(agent.limits.frameBytes);
   let result: unknown;
   try {
-    for await (const event of decodeOutput(child.stdout, agent.limits.frameBytes, signal)) {
-      if (event.type === "ready") clearTimeout(admission);
-      else if (event.type === "result") result = JSON.parse(decoder.decode(event.output));
-      else {
-        for (const line of output.push(event.output)) {
-          await options.observe?.({ type: "output", value: JSON.parse(line) });
-        }
+    for await (
+      const message of decode(
+        child.stdout.pipeThrough(new TransformStream<Uint8Array, Uint8Array>(), { signal }),
+        agent.limits.frameBytes,
+      )
+    ) {
+      switch (message.type) {
+        case "ready":
+          clearTimeout(admission);
+          break;
+        case "event":
+          options.observe?.({ type: "output", value: message.value });
+          break;
+        case "result":
+          result = message.value;
+          break;
+        case "error":
+          throw new AgentError(message.error.code, message.error.message, message.error.detail, message.error.context);
+        default:
+          throw new Error("Source replied with a call");
       }
     }
     const stopped = Promise.withResolvers<never>();
-    using _cancellation = addAbortListener(signal, () => stopped.reject(signal.reason));
-    const status = await Promise.race([child.status, stopped.promise]);
-    await writing;
-    signal.throwIfAborted();
-    if (!status.success) throw new AgentError("ProcessFailure", `agent exited ${status.code}`);
-    output.finish();
+    const abort = () => stopped.reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    try {
+      signal.throwIfAborted();
+      const exit = await Promise.race([status, stopped.promise]);
+      await writing;
+      signal.throwIfAborted();
+      if (!exit.success) throw new AgentError("ProcessFailure", `Janet exited ${exit.code}`);
+    } finally {
+      signal.removeEventListener("abort", abort);
+    }
     return result;
   } catch (error) {
     throw signal.aborted ? signal.reason : error;

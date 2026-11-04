@@ -1,38 +1,25 @@
 import { DatabaseSync, type SQLTagStore } from "node:sqlite";
-import { AgentError } from "@darkhorseprojects/portable-agents";
 import { AllowedMentionsTypes } from "discord-api-types/v10";
-import { type Diagnostic, formatDiagnostic } from "./agent.ts";
 import type { API } from "@discordjs/core/http-only";
 import { join } from "node:path";
-import { setTimeout } from "node:timers/promises";
+import { Admission, AgentError, type Diagnostic, diagnostic } from "./agent.ts";
 import { type InvocationContext, type Overrides, type parseConfig } from "./config.ts";
 import { selectPolicy } from "./route.ts";
 import { render } from "./discord/renderer.ts";
-import { z } from "zod";
 
-const Id = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
-const Admission = z.strictObject({
-  type: z.literal("admission"),
-  run: Id,
-  branch: Id,
-  request: z.string().min(1),
-  persist: z.boolean(),
-});
-
-type Facts = Partial<{
+export type Facts = Partial<{
   preparation_started: Record<string, never>;
   invocation_attempted: Record<string, never>;
-  application_accepted: { run: number; branch: number };
+  application_accepted: { task: number; store: string };
   abort_requested: { replacement?: string; member?: string };
-  cancelled: { run?: number; state?: "cancelled" | "completed" };
+  cancelled: { task?: number | null; state?: "cancelled" | "completed" };
   delivered: Record<string, never>;
   observation_detached: Record<string, never>;
-  observation_resumed: Record<string, never>;
-  failure: { stage?: string; branch?: number; code?: string };
+  observation_lost: Record<string, never>;
+  failure: { stage?: string; code?: string };
   thread_attempt: Record<string, never>;
   thread_ready: { channel: string };
-  diagnostic: { code: string; level: string };
-  delivery_ack: { key: string; message: string; sequence?: number };
+  diagnostic: Diagnostic & { level: string };
 }>;
 export type Request = {
   facts: Facts;
@@ -55,12 +42,13 @@ export type Delivery = {
   key: string;
   persistent?: boolean;
   mentions?: boolean;
-  presentation?: { agent: string; request: string; branch: number; kind: string; event: number; sequence?: number };
+  presentation?: { agent: string; request: string; task: number; kind: string; event: number; sequence?: number };
 };
 
 export class Store {
   readonly #sql: SQLTagStore;
   readonly #temporary = new Map<string, string>();
+  readonly #temporaryDeliveries = new Map<string, string>();
 
   constructor(readonly config: ReturnType<typeof parseConfig>) {
     const state = join(config.directory, ".agc");
@@ -71,85 +59,27 @@ export class Store {
     try {
       if (Deno.build.os !== "windows") Deno.chmodSync(path, 0o600);
       db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON");
-      const version = Number(this.#sql.get`PRAGMA user_version`!.user_version);
-      if (![0, 1].includes(version)) {
-        throw new Error("incompatible Connector ledger; preserve it and provision a fresh deployment");
+      if (this.#sql.get`SELECT name FROM sqlite_schema WHERE name='request_events'`) {
+        throw new Error("incompatible Connector ledger; initialize fresh Connector state");
       }
-      if (version === 0) {
-        db.exec("BEGIN IMMEDIATE");
-        if (Number(this.#sql.get`PRAGMA user_version`!.user_version) === 0) {
-          db.exec(`
-      CREATE TABLE requests (
-        id TEXT PRIMARY KEY, input_key TEXT NOT NULL UNIQUE,
-        admission TEXT NOT NULL CHECK(json_valid(admission)),input TEXT CHECK(input IS NULL OR json_valid(input)),
-        persistent INTEGER GENERATED ALWAYS AS (json_extract(admission,'$.persistent')) VIRTUAL NOT NULL CHECK(persistent IN (0,1)),
-        context TEXT GENERATED ALWAYS AS (json_extract(admission,'$.context')) VIRTUAL NOT NULL CHECK(json_valid(context)),
-        source TEXT GENERATED ALWAYS AS (json_extract(admission,'$.source')) VIRTUAL NOT NULL CHECK(json_valid(source)),
-        deployment TEXT GENERATED ALWAYS AS (json_extract(admission,'$.deployment')) VIRTUAL NOT NULL CHECK(json_valid(deployment)),
-        grant_expires_at INTEGER GENERATED ALWAYS AS (json_extract(admission,'$.grantExpiresAt')) VIRTUAL,
-        facts TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(facts)),
-        is_open INTEGER GENERATED ALWAYS AS (json_type(facts,'$.cancelled') IS NULL AND
-          json_type(facts,'$.delivered') IS NULL AND json_type(facts,'$.failure') IS NULL) STORED,
-        created_at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-        CHECK(persistent=1 OR input IS NULL),
-        CHECK(persistent=0 OR json_type(input,'$.author') IS 'text' AND json_type(input,'$.at') IS 'text')
-      ) STRICT;
-      CREATE INDEX requests_open ON requests(is_open);
-      CREATE INDEX request_replacement ON requests(json_extract(facts,'$.abort_requested.replacement'));
-      CREATE TABLE request_events (
-        id INTEGER PRIMARY KEY, request TEXT NOT NULL REFERENCES requests(id),kind TEXT NOT NULL,
-        data TEXT NOT NULL CHECK(json_valid(data)),
-        key TEXT GENERATED ALWAYS AS (json_extract(data,'$.key')) VIRTUAL,
-        message TEXT GENERATED ALWAYS AS (json_extract(data,'$.message')) VIRTUAL,
-        created_at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now'))
-      ) STRICT;
-      CREATE TRIGGER immutable_events_update BEFORE UPDATE ON request_events BEGIN SELECT raise(ABORT,'immutable request events'); END;
-      CREATE TRIGGER immutable_events_delete BEFORE DELETE ON request_events BEGIN SELECT raise(ABORT,'immutable request events'); END;
-      CREATE INDEX events_by_request ON request_events(request,kind,id);
-      CREATE UNIQUE INDEX delivery_intent ON request_events(request,key) WHERE kind='delivery_attempt';
-      CREATE UNIQUE INDEX delivery_receipt ON request_events(request,key) WHERE kind='delivery_ack';
-      CREATE INDEX delivery_message ON request_events(message) WHERE kind='delivery_ack';
-      CREATE TABLE sending(id INTEGER PRIMARY KEY REFERENCES request_events(id),expires INTEGER NOT NULL) STRICT;
-      CREATE VIEW deliveries AS SELECT d.id,d.request,d.key,d.data,a.message,s.expires,
-        r.is_open AND json_type(r.facts,'$.abort_requested') IS NULL available
-        FROM request_events d JOIN requests r ON r.id=d.request
-        LEFT JOIN request_events a ON a.request=d.request AND a.kind='delivery_ack' AND a.key=d.key
-        LEFT JOIN sending s ON s.id=d.id WHERE d.kind='delivery_attempt';
-      CREATE TRIGGER project_event AFTER INSERT ON request_events
-        WHEN new.kind NOT IN ('delivery_attempt','delivery_ack','diagnostic') BEGIN
-        UPDATE requests SET facts=json_set(facts,'$.'||new.kind,
-          json(CASE WHEN new.kind IN ('delivered','failure') THEN '{}' ELSE new.data END)) WHERE id=new.request;
-      END;
-      CREATE VIEW request_rows AS SELECT r.*,r.rowid sequence,
-        json_extract(context,'$.policy') policy,json_extract(context,'$.member') member,
-        json_extract(context,'$.channel') channel,json_extract(context,'$.message') message,
-        coalesce(json_extract(facts,'$.thread_ready.channel'),json_extract(context,'$.channel')) destination,
-        json_array(json_extract(context,'$.policy'),json_extract(context,'$.member'),
-          coalesce(json_extract(facts,'$.thread_ready.channel'),json_extract(context,'$.channel'))) lane,
-        json_extract(source,'$.replace') replacing,json_type(facts,'$.abort_requested') IS NOT NULL abort,
-        json_set(admission,'$.id',id,'$.input',input,'$.facts',json(facts)) record FROM requests r;
-      CREATE TRIGGER replace_request AFTER INSERT ON requests WHEN json_extract(new.source,'$.replace') BEGIN
-        INSERT INTO request_events(request,kind,data)
-          SELECT p.id,'abort_requested',json_object('replacement',a.id)
-          FROM request_rows a JOIN request_rows p ON a.policy=p.policy AND a.member=p.member
-            AND (a.channel=p.channel OR a.channel=p.destination) AND a.id<>p.id
-          WHERE (a.id=new.id OR p.id=new.id) AND a.replacing AND a.is_open AND p.is_open AND NOT p.abort
-            AND (length(a.message)>length(p.message) OR length(a.message)=length(p.message) AND a.message>p.message)
-            AND (p.replacing OR json_type(p.facts,'$.preparation_started') IS NOT NULL)
-          GROUP BY p.id;
-      END;
-      CREATE TABLE cursors(source TEXT PRIMARY KEY,message TEXT NOT NULL) STRICT;
-      PRAGMA user_version=1;`);
-        }
-        db.exec("COMMIT");
-      }
-      if (!this.#sql.get`SELECT name FROM pragma_table_xinfo('request_events') WHERE name='key'`) {
-        throw new Error("incompatible Connector layout; preserve it and provision a fresh deployment");
-      }
-      db.exec(`CREATE TEMP TRIGGER reserve_delivery AFTER INSERT ON main.request_events
-        WHEN new.kind='delivery_attempt' BEGIN
-        INSERT INTO sending(id,expires) VALUES(new.id,
-          CAST(unixepoch('subsec')*1000 AS INTEGER)+${config.limits.stop_ms}); END;`);
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS requests(
+          id TEXT PRIMARY KEY,input_key TEXT NOT NULL UNIQUE,
+          admission TEXT NOT NULL CHECK(json_valid(admission)),
+          input TEXT CHECK(input IS NULL OR json_valid(input)),
+          facts TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(facts)),
+          created_at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+          CHECK(json_extract(admission,'$.persistent')=1 OR input IS NULL)
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS deliveries(
+          request TEXT NOT NULL REFERENCES requests(id),key TEXT NOT NULL,
+          data TEXT NOT NULL CHECK(json_valid(data)),attempted_at INTEGER,message TEXT,
+          error TEXT CHECK(error IS NULL OR json_valid(error)),PRIMARY KEY(request,key)
+        ) STRICT;
+        CREATE UNIQUE INDEX IF NOT EXISTS delivery_message ON deliveries(message) WHERE message IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS cursors(source TEXT PRIMARY KEY,value TEXT NOT NULL) STRICT;
+        PRAGMA user_version=1;
+      `);
     } catch (error) {
       db.close();
       throw error;
@@ -183,17 +113,34 @@ export class Store {
       author: context.member,
       at: input.at ?? new Date().toISOString(),
     });
-    const inserted = this.#sql.get`INSERT INTO requests(id,input_key,admission,input)
-      SELECT ${id},${key},${JSON.stringify(snapshot)},${persistent ? bytes : null}
-      WHERE (SELECT count(*) FROM request_rows WHERE is_open
-        AND json_type(facts,'$.invocation_attempted') IS NULL
-        AND NOT (${Number(source.replace)} AND replacing AND policy=${context.policy}
-          AND member=${context.member} AND channel=${context.channel}))<${this.config.limits.pending_requests}
-      ON CONFLICT(input_key) DO NOTHING RETURNING id`;
-    const admitted = inserted?.id ?? this.#sql.get`SELECT id FROM requests WHERE input_key=${key}`?.id;
-    if (typeof admitted !== "string") throw new Error("Queue capacity exceeded; request rejected.");
-    if (!persistent && inserted) this.#temporary.set(admitted, bytes);
-    return admitted;
+    this.#sql.db.exec("BEGIN IMMEDIATE");
+    try {
+      const previous = this.#sql.get`SELECT id FROM requests WHERE input_key=${key}`;
+      if (previous) {
+        this.#sql.db.exec("COMMIT");
+        return previous.id as string;
+      }
+      if (this.open().length >= this.config.limits.pending_requests) {
+        throw new Error("Queue capacity exceeded; request rejected");
+      }
+      this.#sql.run`INSERT INTO requests(id,input_key,admission,input)
+        VALUES(${id},${key},${JSON.stringify(snapshot)},${persistent ? bytes : null})`;
+      if (source.replace) {
+        for (const previous of this.open(context)) {
+          if (
+            previous.id !== id && !previous.facts.abort_requested &&
+            (previous.source.replace || previous.facts.preparation_started) &&
+            BigInt(previous.context.message) < BigInt(context.message)
+          ) this.event(previous.id, "abort_requested", { replacement: id });
+        }
+      }
+      this.#sql.db.exec("COMMIT");
+    } catch (error) {
+      this.#sql.db.exec("ROLLBACK");
+      throw error;
+    }
+    if (!persistent) this.#temporary.set(id, bytes);
+    return id;
   }
 
   authorize(id: string, active = true): Request {
@@ -202,19 +149,15 @@ export class Store {
       !request ||
       !request.facts.abort_requested && request.grantExpiresAt !== null && request.grantExpiresAt <= Date.now() ||
       active && (!request.facts.invocation_attempted || request.facts.abort_requested ||
-          request.facts.delivered || request.facts.cancelled || request.facts.failure)
-    ) {
-      throw new Error("Request authority expired or revoked");
-    }
+          request.facts.cancelled || request.facts.failure)
+    ) throw new Error("Request authority expired or revoked");
     const policy = this.config.agents[request.context.policy];
     const context = this.context(request);
     if (
       !policy || policy.deployment !== request.deployment ||
       selectPolicy(this.config, context).policy !== request.context.policy ||
       request.source.view === "user" && !request.facts.abort_requested && !policy.user?.members.includes(context.member)
-    ) {
-      throw new Error("Request authority changed");
-    }
+    ) throw new Error("Request authority changed");
     return { ...request, context };
   }
 
@@ -224,63 +167,76 @@ export class Store {
     data?: NonNullable<Facts[K]>,
     payload?: Partial<Diagnostic>,
   ): void {
-    const bytes = JSON.stringify(data ?? {});
-    const retain = Number(!(data && "persistent" in data && data.persistent === false));
-    const result = this.#sql.run`INSERT INTO request_events(request,kind,data)
-      SELECT id,${kind},CASE WHEN persistent=1 AND ${retain} THEN json_patch(${bytes},${JSON.stringify(payload ?? {})})
-        ELSE ${bytes} END FROM requests WHERE id=${request}`;
+    const retained = this.request(request)?.persistent;
+    const body: Record<string, unknown> = { ...data, ...payload };
+    const value = JSON.stringify(
+      !retained && kind === "diagnostic"
+        ? { code: body.code, level: body.level, message: "Temporary diagnostic content is not retained" }
+        : !retained && kind === "failure"
+        ? { code: body.code, stage: body.stage }
+        : body,
+    );
+    const result = this.#sql
+      .run`UPDATE requests SET facts=json_set(facts,${`$.${kind}`},json(${value})) WHERE id=${request}`;
     if (!result.changes) throw new Error("Request unavailable");
-    if (["delivered", "cancelled", "failure"].includes(kind)) this.#temporary.delete(request);
+    if (["delivered", "cancelled", "failure", "observation_lost"].includes(kind)) this.#temporary.delete(request);
   }
 
-  last<T>(request: string, kind: string): T | undefined {
-    const row = this.#sql
-      .get`SELECT data FROM request_events WHERE request=${request} AND kind=${kind} ORDER BY id DESC LIMIT 1`;
-    return row && JSON.parse(row.data as string) as T;
+  last<T>(request: string, kind: keyof Facts): T | undefined {
+    return this.request(request)?.facts[kind] as T | undefined;
   }
 
   sequence(request: string): number {
-    return Number(
-      this.#sql.get`SELECT coalesce(max(json_extract(data,'$.sequence')),0) sequence
-      FROM request_events WHERE request=${request} AND kind='delivery_ack'`!.sequence,
-    );
+    return Number(this.cursor(`observe:${request}`) ?? 0);
   }
 
   owns(request: string, message: string): boolean {
-    return !!this.#sql
-      .get`SELECT id FROM request_events WHERE kind='delivery_ack' AND message=${message} AND request=${request}`;
+    return !!this.#sql.get`SELECT key FROM deliveries WHERE request=${request} AND message=${message}`;
   }
 
-  async present(
-    request: string,
-    values: readonly unknown[],
-    channel: string,
-    api: API,
-    signal: AbortSignal,
-  ): Promise<void> {
-    for (const value of values) {
-      if (value && typeof value === "object" && "type" in value && value.type === "admission") {
-        const receipt = Admission.parse(value);
-        const accepted = this.last<{ run: number; branch: number }>(request, "application_accepted");
-        if (
-          receipt.request !== request || receipt.persist !== this.request(request)?.persistent ||
-          accepted && (receipt.run !== accepted.run || receipt.branch !== accepted.branch)
-        ) throw new AgentError("InvalidAdmission", "execution admission changed");
-        if (!accepted) this.event(request, "application_accepted", { run: receipt.run, branch: receipt.branch });
+  present(request: string, value: unknown): void {
+    if (value && typeof value === "object" && "type" in value && value.type === "admission") {
+      const receipt = Admission.parse(value);
+      const accepted = this.request(request)?.facts.application_accepted;
+      if (
+        receipt.request !== request || receipt.persist !== this.request(request)?.persistent ||
+        accepted && (accepted.task !== receipt.task || accepted.store !== receipt.store)
+      ) throw new AgentError("InvalidAdmission", "Execution admission changed");
+      if (!accepted) this.event(request, "application_accepted", { task: receipt.task, store: receipt.store });
+      return;
+    }
+    const { frame, messages } = render(value);
+    const accepted = this.request(request)?.facts.application_accepted;
+    if (!accepted || frame.request !== request || accepted.store !== frame.store || accepted.task !== frame.root) {
+      throw new AgentError("InvalidPresentation", "Execution identity changed");
+    }
+    this.#sql.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.stage(request, messages, this.context(this.request(request)!).channel);
+      this.advance(`observe:${request}`, String(frame.sequence));
+      this.#sql.db.exec("COMMIT");
+    } catch (error) {
+      this.#sql.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  stage(request: string, messages: readonly Delivery[], channel: string): void {
+    const admission = this.request(request);
+    if (!admission) throw new Error("Request unavailable");
+    for (const message of messages) {
+      const retain = admission.persistent && message.persistent !== false;
+      const data = JSON.stringify({ ...message, channel, ...(!retain ? { content: undefined } : {}) });
+      const previous = this.#sql.get`SELECT data FROM deliveries WHERE request=${request} AND key=${message.key}`;
+      if (previous) {
+        if (previous.data !== data) throw new Error("Delivery key reused with different data");
         continue;
       }
-      const { frame, messages: parts } = render(value);
-      if (frame.diagnostic && Deno.args.includes("--debug")) {
-        console.error(formatDiagnostic(frame.diagnostic, request, `event #${frame.sequence}`));
-      }
-      const accepted = this.last<{ run: number; branch: number }>(request, "application_accepted");
-      if (
-        !accepted || frame.request !== request || accepted.run !== frame.run ||
-        accepted.branch !== frame.branch && (frame.caller === null || frame.caller.agent !== frame.agent)
-      ) {
-        throw new AgentError("InvalidPresentation", "execution changed", undefined, { accepted, frame });
-      }
-      await this.deliver(request, parts, channel, api, signal);
+      const maximum = this.config.limits.output_messages;
+      const count = Number(this.#sql.get`SELECT count(*) n FROM deliveries WHERE request=${request}`!.n);
+      if (maximum && count >= maximum) throw new Error("Output message limit exhausted");
+      this.#sql.run`INSERT INTO deliveries(request,key,data) VALUES(${request},${message.key},${data})`;
+      if (!retain) this.#temporaryDeliveries.set(`${request}:${message.key}`, message.content);
     }
   }
 
@@ -291,91 +247,92 @@ export class Store {
     api: API,
     signal: AbortSignal,
   ): Promise<string[]> {
+    this.#sql.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.stage(request, messages, channel);
+      this.#sql.db.exec("COMMIT");
+    } catch (error) {
+      this.#sql.db.exec("ROLLBACK");
+      throw error;
+    }
     const receipts: string[] = [];
     for (const message of messages) {
-      signal.throwIfAborted();
-      let row = this.#sql.get`SELECT * FROM deliveries WHERE request=${request} AND key=${message.key}`;
-      const maximum = this.config.limits.output_messages;
-      const reserved = row ? undefined : this.#sql.get`INSERT INTO request_events(request,kind,data)
-        SELECT r.id,'delivery_attempt',CASE WHEN persistent=1 AND json_extract(d.value,'$.persistent')
-          THEN json(d.value) ELSE json_remove(d.value,'$.content') END
-        FROM requests r,json_each(${JSON.stringify([{ ...message, channel }])}) d
-        WHERE r.id=${request} AND is_open AND json_type(facts,'$.abort_requested') IS NULL
-          AND (${maximum}=0 OR (SELECT count(*) FROM request_events WHERE request=${request} AND kind='delivery_attempt')<${maximum})
-        ON CONFLICT DO NOTHING RETURNING id`;
-      row ??= this.#sql.get`SELECT * FROM deliveries WHERE request=${request} AND key=${message.key}`;
-      if (!row) {
-        const available = this.#sql
-          .get`SELECT is_open AND json_type(facts,'$.abort_requested') IS NULL available FROM requests WHERE id=${request}`
-          ?.available;
-        throw new AgentError(
-          available ? "OutputMessageLimit" : "RequestClosed",
-          available ? `output_messages=${maximum} exhausted; set 0 for unlimited` : "Request closed",
-        );
+      const sent = this.#sql.get`SELECT message FROM deliveries WHERE request=${request} AND key=${message.key}`;
+      if (sent?.message) {
+        receipts.push(sent.message as string);
+        continue;
       }
-      const id = row.id;
-      const heartbeat = reserved && setInterval(() => {
-        this.#sql.run`UPDATE sending SET expires=${Date.now() + this.config.limits.stop_ms} WHERE id=${id}`;
-      }, Math.max(1, Math.floor(this.config.limits.stop_ms / 3)));
+      signal.throwIfAborted();
+      const row = this.#sql.get`UPDATE deliveries SET attempted_at=${Date.now()}
+        WHERE request=${request} AND key=${message.key} AND attempted_at IS NULL RETURNING data`;
+      if (!row) throw new Error(`Ambiguous delivery ${message.key}; inspect before repeating`);
       try {
-        while (true) {
-          signal.throwIfAborted();
-          if (row.message) {
-            receipts.push(row.message as string);
-            break;
-          }
-          if (!row.available) throw new Error("Observation interrupted before delivery");
-          if (!reserved) {
-            if (row.expires === null || Number(row.expires) <= Date.now()) {
-              throw new Error(`AMBIGUOUS delivery ${message.key}; inspect before resending`);
-            }
-            await setTimeout(Math.min(100, this.config.limits.stop_ms), undefined, { signal });
-            row = this.#sql.get`SELECT * FROM deliveries WHERE request=${request} AND key=${message.key}`!;
-            continue;
-          }
-          const sent = await api.channels.createMessage(channel, {
-            content: message.content,
-            allowed_mentions: { parse: message.mentions ? [AllowedMentionsTypes.User] : [] },
-          }, { signal });
-          this.event(request, "delivery_ack", {
-            key: message.key,
-            message: sent.id,
-            sequence: message.presentation?.sequence,
-          });
-          receipts.push(sent.id);
-          break;
+        const authority = this.authorize(request, false);
+        if (authority.facts.abort_requested || authority.facts.cancelled) throw new Error("Delivery authority revoked");
+        const payload = JSON.parse(row.data as string);
+        const content = payload.content ?? this.#temporaryDeliveries.get(`${request}:${message.key}`);
+        if (content === undefined) throw new Error("Temporary presentation content was lost");
+        const sent = await api.channels.createMessage(payload.channel, {
+          content,
+          allowed_mentions: { parse: payload.mentions ? [AllowedMentionsTypes.User] : [] },
+        }, { signal });
+        this.#sql.run`UPDATE deliveries SET message=${sent.id} WHERE request=${request} AND key=${message.key}`;
+        this.#temporaryDeliveries.delete(`${request}:${message.key}`);
+        receipts.push(sent.id);
+      } catch (error) {
+        const failure = diagnostic(error);
+        this.#sql.run`UPDATE deliveries SET error=${
+          JSON.stringify(
+            this.request(request)?.persistent
+              ? failure
+              : { code: failure.code, message: "Temporary delivery details are not retained" },
+          )
         }
-      } finally {
-        if (reserved) {
-          clearInterval(heartbeat);
-          this.#sql.run`DELETE FROM sending WHERE id=${id}`;
-        }
+          WHERE request=${request} AND key=${message.key}`;
+        throw error;
       }
     }
     return receipts;
   }
 
+  async flush(api: API): Promise<void> {
+    for (
+      const row of this.#sql.all`SELECT request,key,data FROM deliveries WHERE attempted_at IS NULL ORDER BY rowid`
+    ) {
+      const payload = JSON.parse(row.data as string);
+      const request = row.request as string;
+      const key = row.key as string;
+      const content = payload.content ?? this.#temporaryDeliveries.get(`${request}:${key}`);
+      const message = { ...payload, key, content: content ?? "" } as Delivery;
+      try {
+        await this.deliver(request, [message], payload.channel, api, AbortSignal.timeout(this.config.limits.stop_ms));
+      } catch (error) {
+        console.error(error);
+      }
+    }
+  }
+
   recover(): void {
-    this.#sql.run`INSERT INTO request_events(request,kind,data)
-      SELECT id,'failure',json_object('code','TemporaryInputLost','stage','admission') FROM requests
-      WHERE is_open AND persistent=0 AND json_type(facts,'$.invocation_attempted') IS NULL
-        AND json_type(facts,'$.abort_requested') IS NULL`;
-    this.#sql.run`INSERT INTO request_events(request,kind,data)
-      SELECT id,'failure',json_object('code','PreparationInterrupted','stage','preparation') FROM requests
-      WHERE is_open AND json_type(context,'$.caller') IS NULL
-        AND json_type(facts,'$.preparation_started') IS NOT NULL
-        AND json_type(facts,'$.invocation_attempted') IS NULL
-        AND json_type(facts,'$.abort_requested') IS NULL`;
+    for (const request of this.open()) {
+      if (!request.persistent) {
+        if (request.facts.invocation_attempted) this.event(request.id, "observation_lost");
+        else this.event(request.id, "failure", { code: "TemporaryInputLost", stage: "admission" });
+      }
+    }
   }
 
   request(id: string): Request | undefined {
-    const row = this.#sql.get`SELECT record FROM request_rows WHERE id=${id}`;
+    const row = this.#sql.get`SELECT admission,input,facts FROM requests WHERE id=${id}`;
     if (!row) return;
-    const request: Request = JSON.parse(row.record as string);
-    return { ...request, input: this.#temporary.get(id) ?? request.input };
+    return {
+      ...JSON.parse(row.admission as string),
+      id,
+      input: this.#temporary.get(id) ?? row.input,
+      facts: JSON.parse(row.facts as string),
+    };
   }
 
-  context(request: Request) {
+  context(request: Request): InvocationContext {
     return {
       ...request.context,
       channel: request.facts.thread_ready?.channel ?? request.context.channel,
@@ -384,40 +341,32 @@ export class Store {
   }
 
   prepare(id: string): boolean {
-    return !!this.#sql.get`INSERT INTO request_events(request,kind,data)
-      SELECT id,'preparation_started','{}' FROM requests WHERE id=${id} AND is_open
-        AND json_type(facts,'$.preparation_started') IS NULL
-        AND json_type(facts,'$.abort_requested') IS NULL RETURNING id`;
+    return !!this.#sql.get`UPDATE requests SET facts=json_set(facts,'$.preparation_started',json('{}'))
+      WHERE id=${id} AND json_type(facts,'$.preparation_started') IS NULL RETURNING id`;
   }
 
   open(
     context?: Pick<InvocationContext, "policy" | "member" | "channel">,
   ): (Request & { ready: boolean; abort: boolean; detached: boolean; observationKey: string })[] {
-    return this.#sql.all`WITH pending AS (
-      SELECT * FROM request_rows WHERE is_open AND json_type(context,'$.caller') IS NULL
-        OR abort AND json_type(facts,'$.cancelled') IS NULL
-    ) SELECT record,abort,id||iif(abort,':abort','') observation_key,
-      (SELECT kind FROM request_events WHERE request=r.id AND kind IN ('observation_detached','observation_resumed') ORDER BY id DESC LIMIT 1)='observation_detached' detached,
-      CASE WHEN abort THEN (SELECT kind FROM request_events
-        WHERE request=r.id AND kind IN ('abort_requested','failure') ORDER BY id DESC LIMIT 1)='abort_requested'
-      ELSE (json_type(facts,'$.preparation_started') IS NULL OR json_type(facts,'$.invocation_attempted') IS NOT NULL)
-        AND (SELECT kind FROM request_events WHERE request=r.id AND kind IN ('observation_detached','observation_resumed') ORDER BY id DESC LIMIT 1) IS NOT 'observation_detached' AND NOT EXISTS(SELECT 1 FROM pending b WHERE b.abort
-        AND b.policy=r.policy AND b.member=r.member AND (b.channel=r.channel OR b.destination=r.channel)) END ready
-      FROM pending r WHERE ${context?.policy ?? null} IS NULL OR policy=${context?.policy ?? null}
-        AND member=${context?.member ?? null} AND (channel=${context?.channel ?? null} OR destination=${
-      context?.channel ?? null
-    })
-      ORDER BY replacing DESC,sequence`.map((row) => {
-      const request: Request = JSON.parse(row.record as string);
-      return {
-        ...request,
-        input: this.#temporary.get(request.id) ?? request.input,
-        ready: !!row.ready,
-        abort: !!row.abort,
-        detached: !!row.detached,
-        observationKey: row.observation_key as string,
-      };
-    });
+    return this.#sql.all`SELECT id,admission,input,facts FROM requests ORDER BY rowid`.map((row) => ({
+      ...JSON.parse(row.admission as string),
+      id: row.id as string,
+      input: this.#temporary.get(row.id as string) ?? row.input,
+      facts: JSON.parse(row.facts as string),
+    } as Request)).filter((request) => {
+      const facts = request.facts;
+      if (!request.persistent && request.context.caller) return false;
+      return (facts.abort_requested && !facts.cancelled ||
+        !facts.cancelled && !facts.delivered && !facts.failure && !facts.observation_lost) &&
+        (!context || request.context.policy === context.policy && request.context.member === context.member &&
+            (request.context.channel === context.channel || this.context(request).channel === context.channel));
+    }).map((request) => ({
+      ...request,
+      abort: !!request.facts.abort_requested && !request.facts.cancelled,
+      ready: request.persistent || !request.facts.observation_detached,
+      detached: !!request.facts.observation_detached,
+      observationKey: request.id + (request.facts.abort_requested ? ":abort" : ""),
+    }));
   }
 
   provenance(messages: readonly string[], peers: readonly string[] = []): Map<string, Record<string, unknown>> {
@@ -436,49 +385,49 @@ export class Store {
       using peer = directory === this.config.directory ? null : new DatabaseSync(path, { readOnly: true });
       const sql = peer?.createTagStore() ?? this.#sql;
       for (
-        const row of sql.all`SELECT a.message,json_extract(d.data,'$.presentation') presentation
-        FROM request_events a JOIN request_events d ON d.request=a.request AND d.kind='delivery_attempt' AND d.key=a.key
-        WHERE a.kind='delivery_ack' AND a.message IN (SELECT value FROM json_each(${JSON.stringify(messages)}))`
+        const row of sql.all`SELECT message,json_extract(data,'$.presentation') presentation FROM deliveries
+        WHERE message IN (SELECT value FROM json_each(${JSON.stringify(messages)}))`
       ) {
-        if (!result.has(row.message as string)) {
-          result.set(
-            row.message as string,
-            row.presentation ? JSON.parse(row.presentation as string) : { kind: "capability", agent: directory },
-          );
-        }
+        result.set(
+          row.message as string,
+          row.presentation ? JSON.parse(row.presentation as string) : { kind: "capability", agent: directory },
+        );
       }
     }
     return result;
   }
 
   known(messages: string[], context: InvocationContext): Set<string> {
-    const rows = this.#sql.all`WITH owned AS (
-      SELECT id,message,persistent,facts FROM request_rows
-      WHERE persistent=0 OR policy=${context.policy} AND member=${context.member} AND destination=${context.channel})
-      SELECT message FROM owned WHERE message IN (SELECT value FROM json_each(${JSON.stringify(messages)}))
-        AND (persistent=0 OR json_type(facts,'$.application_accepted') IS NOT NULL)
-      UNION SELECT message FROM deliveries WHERE (request IN (SELECT id FROM owned) OR json_extract(data,'$.persistent')=0)
-        AND message IN (SELECT value FROM json_each(${JSON.stringify(messages)}))`;
-    return new Set(rows.map((row) => row.message as string));
+    const known = this.#sql.all`SELECT message FROM deliveries WHERE message IN (SELECT value FROM json_each(${
+      JSON.stringify(messages)
+    }))`;
+    for (const row of this.#sql.all`SELECT admission FROM requests`) {
+      const request = JSON.parse(row.admission as string);
+      if (
+        !request.persistent ||
+        request.context.policy === context.policy && request.context.member === context.member &&
+          request.context.channel === context.channel
+      ) {
+        if (messages.includes(request.context.message)) known.push({ message: request.context.message });
+      }
+    }
+    return new Set(known.map((row) => row.message as string));
   }
 
   unattached(request: string): (Request & { input: string })[] {
-    return this.#sql.all`WITH RECURSIVE previous(id) AS (
-      SELECT id FROM requests WHERE json_extract(facts,'$.abort_requested.replacement')=${request} UNION
-      SELECT r.id FROM requests r JOIN previous p ON json_extract(r.facts,'$.abort_requested.replacement')=p.id
-    ) SELECT record FROM request_rows WHERE id IN previous
-      AND persistent=1 AND json_type(facts,'$.application_accepted') IS NULL`.map((row) =>
-      JSON.parse(row.record as string)
-    );
+    return this.#sql.all`SELECT id FROM requests WHERE json_extract(facts,'$.abort_requested.replacement')=${request}`
+      .map((row) => this.request(row.id as string)!).filter((item): item is Request & { input: string } =>
+        item.persistent && item.input !== null && !item.facts.application_accepted
+      );
   }
 
   cursor(source: string): string | undefined {
-    return this.#sql.get`SELECT message FROM cursors WHERE source=${source}`?.message as string | undefined;
+    return this.#sql.get`SELECT value FROM cursors WHERE source=${source}`?.value as string | undefined;
   }
 
-  advance(source: string, message: string): void {
-    this.#sql.run`INSERT INTO cursors(source,message) VALUES(${source},${message})
-      ON CONFLICT(source) DO UPDATE SET message=excluded.message
-      WHERE length(excluded.message)>length(cursors.message) OR length(excluded.message)=length(cursors.message) AND excluded.message>cursors.message`;
+  advance(source: string, value: string): void {
+    this.#sql
+      .run`INSERT INTO cursors(source,value) VALUES(${source},${value}) ON CONFLICT(source) DO UPDATE SET value=excluded.value
+      WHERE length(excluded.value)>length(cursors.value) OR length(excluded.value)=length(cursors.value) AND excluded.value>cursors.value`;
   }
 }

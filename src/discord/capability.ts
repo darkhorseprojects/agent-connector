@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { AgentError } from "@darkhorseprojects/portable-agents";
+import { AgentError } from "../agent.ts";
 import { AllowedMentionsTypes } from "discord-api-types/v10";
 import type { API } from "@discordjs/core/http-only";
 import type { Request as Admission, Store } from "../store.ts";

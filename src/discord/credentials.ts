@@ -14,7 +14,7 @@ const point = {
   min_value: 1,
 };
 export const inspections: Record<string, {
-  permission: "inspect" | "world" | "user";
+  permission: "inspect" | "world";
   description: string;
   options?: APIApplicationCommandBasicOption[];
 }> = {
@@ -33,22 +33,6 @@ export const inspections: Record<string, {
     permission: "world",
     description: "Show the current world or a historical snapshot",
     options: [{ ...point, description: "Historical event ID", required: false }],
-  },
-  "world save": {
-    permission: "user",
-    description: "Commit changes; rewound worlds fork automatically",
-    options: [{ type: 3, name: "message", description: "Commit message", required: true, max_length: 2048 }],
-  },
-  "world discard": { permission: "user", description: "Restore the last saved commit" },
-  "world remove": {
-    permission: "user",
-    description: "Delete a world binding",
-    options: [{ type: 3, name: "name", description: "Binding name", required: true }],
-  },
-  "world switch": {
-    permission: "user",
-    description: "Switch to a commit; save or discard changes first",
-    options: [{ type: 3, name: "commit", description: "Git commit or revision", required: true }],
   },
 };
 
@@ -94,9 +78,7 @@ export async function registerCommand(token: string, application: string, agents
   ];
   if (options.length > 25) throw new TypeError("Discord permits at most 25 /agent options");
   const available = Object.entries(inspections).filter(([, command]) =>
-    exposed.some((agent) =>
-      command.permission === "user" ? agent.user : agent.inspect || command.permission === "world" && agent.user
-    )
+    exposed.some((agent) => agent.inspect || command.permission === "world" && agent.user)
   );
   const world = available.filter(([name]) => name.startsWith("world ")).map(([name, command]) => ({
     type: 1,
@@ -113,14 +95,12 @@ export async function registerCommand(token: string, application: string, agents
       options: [
         { type: 1, name: "add", description: "Run an inquiry after current work", options },
         { type: 1, name: "list", description: "List your waiting or active requests" },
-        ...["abort", "resume"].map((name) => ({
+        {
           type: 1,
-          name,
-          description: name === "abort"
-            ? "Cancel without rolling back performed effects"
-            : "Reattach to a detached durable request",
+          name: "abort",
+          description: "Cancel without rolling back performed effects",
           options: [{ type: 3, name: "request", description: "Request ID", required: true }],
-        })),
+        },
       ],
     },
     { name: "abort", description: "Interrupt current work without submitting an inquiry" },
@@ -129,9 +109,7 @@ export async function registerCommand(token: string, application: string, agents
       description: command.description,
       options: command.options,
     })),
-    ...(world.length
-      ? [{ name: "world", description: "Inspect, save, discard, switch, or remove a world binding", options: world }]
-      : []),
+    ...(world.length ? [{ name: "world", description: "Inspect committed shared values", options: world }] : []),
   ];
   await new REST({ version: "10" }).setToken(token).put(`/applications/${application}/commands`, { body });
   return new Set(body.map((command) => command.name));

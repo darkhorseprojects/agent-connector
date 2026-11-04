@@ -4,12 +4,11 @@ limits:
   grant_lifetime_ms: 86400000
 agents:
   zinc:
-    source: ../shared/zinc/BUILD_ID
-    module: zinc.md
-    entry: self
+    directory: .
+    module: src/main.janet
     imports: [exa]
     environment:
-      JANET_PATH: "${directory}/../shared/zinc/BUILD_ID/lib"
+      JANET_PATH: "${directory}/jpm_tree/lib"
     transport: { frame-bytes: 16777216, admission-seconds: 10 }
     discord:
       capability: true
@@ -22,7 +21,8 @@ agents:
           inference: false
     config:
       store: "${directory}/private/history.db"
-      world: "${directory}/world/world.jimage"
+      world: main
+      instructions: "${directory}/zinc.md"
       janet:
         bindings: ["*"]
         values: ["*"]
@@ -30,8 +30,8 @@ agents:
           discord: { module: "@connector/discord" }
           exa: { module: "@connector/exa" }
       memory-retrieval: true
-      cygnet: "${directory}/../shared/zinc/BUILD_ID/assets/cygnet.db"
-      stopwords: "${directory}/../shared/zinc/BUILD_ID/assets/stopwords.json"
+      cygnet: "${directory}/build/assets/cygnet.db"
+      stopwords: "${directory}/build/assets/stopwords.json"
       language: en
       providers:
         codex:

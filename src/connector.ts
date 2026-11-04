@@ -16,7 +16,7 @@ import {
 } from "discord-api-types/v10";
 import { ByteSliceStream } from "@std/streams/byte-slice-stream";
 import { z } from "zod";
-import { diagnostic, formatDiagnostic, Outcome, runAgent, temporaryWorkers } from "./agent.ts";
+import { Admission, diagnostic, formatDiagnostic, Outcome, runAgent, temporaryWorkers } from "./agent.ts";
 import { type ConnectorConfig, invocationConfig, optionValues, parseConfig } from "./config.ts";
 import { join } from "node:path";
 import { deriveThreadTitle, splitDiscordMessages } from "./discord/format.ts";
@@ -75,16 +75,17 @@ export async function runConnector({ token, config, commands }: {
   const parents = new Map<string, string | null>();
   const observations = new Map<string, { abort: boolean; controller: AbortController }>();
   const sessions = new Map<string, Record<string, unknown>>();
-  for (const request of store.open()) {
-    if (request.persistent && request.detached && !request.abort) store.event(request.id, "observation_resumed");
-  }
+  const executors = new Map<string, Promise<Deno.ChildProcess>>();
+  const retryAt = new Map<string, number>();
+  let delivering = false;
 
   const observe = (key: string, abort = false, timeout = config.limits.observation_ms) => {
     observations.get(key)?.controller.abort();
     if (
       !abort &&
-      [...observations.values()].filter((item) => !item.abort && !item.controller.signal.aborted).length >=
-        config.concurrency
+      [...observations.entries()].filter(([request, item]) =>
+          !item.abort && !item.controller.signal.aborted && !store.request(request)?.facts.application_accepted
+        ).length >= config.concurrency
     ) return;
     const controller = new AbortController();
     observations.set(key, { abort, controller });
@@ -101,14 +102,56 @@ export async function runConnector({ token, config, commands }: {
     for (const admission of store.open()) {
       const { abort, observationKey: key } = admission;
       if (abort) observations.get(admission.id)?.controller.abort();
+      if (Date.now() < (retryAt.get(admission.id) ?? 0)) continue;
+      if (!abort && admission.persistent && admission.facts.invocation_attempted && !executors.has(admission.id)) {
+        try {
+          store.authorize(admission.id, false);
+        } catch (error) {
+          store.event(admission.id, "diagnostic", { ...diagnostic(error), level: "error" });
+          retryAt.set(admission.id, Date.now() + 1000);
+          continue;
+        }
+        const execution = runAgent({
+          agent: config.agents[admission.context.policy],
+          context: store.context(admission),
+          override: admission.overrides,
+          view: admission.source.view,
+          input: { request: admission.id, wait: config.agents[admission.context.policy].limits.admissionSeconds },
+          entry: "run",
+          background: true,
+          request: admission.id,
+          expires: admission.grantExpiresAt,
+          credentialDirectory: config.credentialDirectory,
+        }) as Promise<Deno.ChildProcess>;
+        executors.set(admission.id, execution);
+        void execution.then((child) => child.status)
+          .catch((error) => console.error(formatDiagnostic(diagnostic(error), admission.id, "execution")))
+          .finally(() => {
+            executors.delete(admission.id);
+            retryAt.set(admission.id, Date.now() + 1000);
+          });
+      }
       if (!admission.ready || observations.has(key)) continue;
       const observing = observe(key, abort, abort ? config.limits.stop_ms : config.limits.observation_ms);
       if (!observing) continue;
       void execute(admission, config, api, store, sessions, observing.signal, abort)
         .catch((error) => console.error(formatDiagnostic(diagnostic(error))))
-        .finally(() => observing[Symbol.dispose]());
+        .finally(() => {
+          retryAt.set(admission.id, Date.now() + 1000);
+          observing[Symbol.dispose]();
+        });
     }
   };
+
+  setInterval(drain, 250);
+  setInterval(() => {
+    if (delivering) return;
+    delivering = true;
+    void store.flush(api).catch((error) => console.error(formatDiagnostic(diagnostic(error))))
+      .finally(() => {
+        delivering = false;
+      });
+  }, 250);
 
   const receive = async (
     source:
@@ -208,10 +251,9 @@ export async function runConnector({ token, config, commands }: {
     if (command && (action === "world" || Object.hasOwn(inspections, action))) {
       const inspection = inspections[action === "world" ? `${action} ${subcommand}` : action];
       if (!inspection) throw new Error("Unknown inspection command.");
-      const editing = inspection.permission === "user";
       const permitted = policy.user?.members.includes(member);
-      if (editing ? !permitted : !policy.inspect && !(inspection.permission === "world" && permitted)) {
-        throw new Error(editing ? "World editing is not granted to you here." : "Inspection is not granted here.");
+      if (!policy.inspect && !(inspection.permission === "world" && permitted)) {
+        throw new Error("Inspection is not granted here.");
       }
       using observing = observe(source.id);
       if (!observing) throw new Error("All observation slots are occupied; retry shortly.");
@@ -224,7 +266,7 @@ export async function runConnector({ token, config, commands }: {
           input: action === "world"
             ? { ...args, action: subcommand }
             : { event: Id.parse(point), ...("mode" in args ? { mode: args.mode } : {}) },
-          view: editing ? "user" : "agent",
+          view: "agent",
           signal: observing.signal,
         });
         const { text, summary, ...result } = z.object({
@@ -232,7 +274,6 @@ export async function runConnector({ token, config, commands }: {
           summary: z.string(),
           request: z.object({ body: z.string() }).optional(),
         }).passthrough().parse(value);
-        if (editing) return summary;
         const data = new TextEncoder().encode(text);
         const files = action === "world" ? [] : [{
           name: `${action}-${point}.md`,
@@ -251,7 +292,7 @@ export async function runConnector({ token, config, commands }: {
         ) {
           throw new Error("Inspection exceeds rpc_bytes; increase the configured limit.");
         }
-        const messages = action === "world" ? splitDiscordMessages(text, 2000 - summary.length - 1, "janet") : [];
+        const messages = action === "world" ? splitDiscordMessages(text, 2000 - summary.length - 1, "json") : [];
         await api.interactions.editReply(source.application_id, source.token, {
           content: summary + (action === "world" ? `\n${messages.shift()!.content}` : ""),
           files,
@@ -278,7 +319,7 @@ export async function runConnector({ token, config, commands }: {
               : observations.has(item.id)
               ? "active"
               : item.detached
-              ? "detached; /queue resume"
+              ? "reattaching automatically"
               : "queued";
             return `${item.id} · ${state}`;
           }).join("\n").slice(0, 2000)
@@ -289,16 +330,6 @@ export async function runConnector({ token, config, commands }: {
         id ? item.id === id : item.source.replace || !!item.facts.preparation_started || !!item.facts.thread_attempt
       );
       if (id && !targets.length) throw new Error("Request is not in your queue.");
-      if (subcommand === "resume") {
-        for (const item of targets) {
-          if (!item.persistent || !item.detached || item.abort) {
-            throw new Error("Only detached durable requests can reattach.");
-          }
-          store.event(item.id, "observation_resumed");
-        }
-        drain();
-        return `Reattached ${targets.length} request(s).`;
-      }
       for (const item of targets) store.event(item.id, "abort_requested", { member });
       drain();
       return targets.length
@@ -456,7 +487,7 @@ export async function execute(
   abort: boolean,
 ) {
   let stage = abort ? "request.abort" : "message.prepare";
-  const context = store.context(admission);
+  const context = { ...store.context(admission) };
   const policy = config.agents[admission.context.policy];
   const typing = new AbortController();
   try {
@@ -483,7 +514,7 @@ export async function execute(
       return;
     }
     if (abort) {
-      const receipt = z.object({ run: Id, state: z.enum(["cancelled", "completed"]) }).parse(
+      const receipt = z.object({ task: Id.nullable(), state: z.enum(["cancelled", "completed"]) }).parse(
         await runAgent({
           ...invocation,
           input: { request: admission.id, reason: "requested by the caller" },
@@ -493,7 +524,7 @@ export async function execute(
       store.event(admission.id, "cancelled", receipt);
       return;
     }
-    if (!admission.facts.invocation_attempted && !store.prepare(admission.id)) return;
+    if (!admission.facts.invocation_attempted) store.prepare(admission.id);
     if (admission.input === null) throw new Error("Temporary input is unavailable");
     const input = JSON.parse(admission.input);
     if (admission.context.caller) {
@@ -586,77 +617,89 @@ export async function execute(
         signal: AbortSignal.any([signal, typing.signal, AbortSignal.timeout(2000)]),
       }).catch(() => {});
     }
-    const value = Outcome.parse(
-      await runAgent({
-        ...invocation,
-        input: admission.facts.invocation_attempted
-          ? { request: admission.id, after: store.sequence(admission.id) }
-          : input,
-        entry: admission.facts.invocation_attempted ? "observe" : admission.context.caller ? "self" : undefined,
-        request: admission.id,
-        expires: admission.grantExpiresAt,
-        observe: async (event) => {
-          if (event.type === "stderr") {
-            const value = { code: "AgentStderr", message: event.text };
-            store.event(admission.id, "diagnostic", { code: value.code, level: "info" }, value);
-            if (Deno.args.includes("--debug")) console.error(formatDiagnostic(value, admission.id));
-          } else {
-            stage = "message.present";
-            await store.present(admission.id, [event.value], context.channel, api, signal);
-            stage = "request.observe";
-          }
-        },
-      }),
-    );
-    const accepted = store.last<{ run: number; branch: number }>(admission.id, "application_accepted");
-    if (!accepted || accepted.run !== value.run || accepted.branch !== value.branch) {
-      throw new Error("Execution outcome does not match admission");
+    const observing: NonNullable<Parameters<typeof runAgent>[0]["observe"]> = (event) => {
+      if (event.type === "stderr") {
+        store.event(admission.id, "diagnostic", { code: "AgentStderr", message: event.text, level: "info" });
+        if (Deno.args.includes("--debug")) console.error(event.text);
+      } else {
+        stage = "message.stage";
+        store.present(admission.id, event.value);
+        stage = "request.observe";
+      }
+    };
+    let value: z.infer<typeof Outcome>;
+    if (!admission.persistent) {
+      if (admission.facts.invocation_attempted) {
+        store.event(admission.id, "observation_lost");
+        return;
+      }
+      value = Outcome.parse(
+        await runAgent({
+          ...invocation,
+          input,
+          entry: "self",
+          request: admission.id,
+          expires: admission.grantExpiresAt,
+          observe: observing,
+        }),
+      );
+    } else {
+      if (!admission.facts.application_accepted) {
+        const receipt = Admission.parse(
+          await runAgent({
+            ...invocation,
+            input,
+            entry: "self",
+            request: admission.id,
+            expires: admission.grantExpiresAt,
+            observe: observing,
+          }),
+        );
+        store.present(admission.id, receipt);
+      }
+      const accepted = store.request(admission.id)!.facts.application_accepted!;
+      value = Outcome.parse(
+        await runAgent({
+          ...invocation,
+          entry: "observe",
+          request: admission.id,
+          input: { request: admission.id, store: accepted.store, after: store.sequence(admission.id) },
+          expires: admission.grantExpiresAt,
+          observe: observing,
+        }),
+      );
     }
-    if (value.state === "uncertain") {
-      store.event(admission.id, "observation_detached");
-      return value;
+    const accepted = store.request(admission.id)!.facts.application_accepted;
+    if (!accepted || accepted.task !== value.task || accepted.store !== value.store) {
+      throw new Error("Execution outcome does not match admission");
     }
     store.event(admission.id, "delivered");
     return value;
   } catch (error) {
     const timeout = signal.aborted && signal.reason?.name === "TimeoutError";
     if (signal.aborted && !timeout || !abort && store.last(admission.id, "abort_requested")) return;
-    const branch = store.last<{ branch: number }>(admission.id, "application_accepted")?.branch;
     const failure = diagnostic(error);
-    if (!abort && store.last(admission.id, "invocation_attempted")) {
-      store.event(admission.id, "diagnostic", { code: failure.code, level: "error" }, {
-        ...failure,
-        context: { ...failure.context, stage, branch },
-      });
+    store.event(admission.id, "diagnostic", { ...failure, level: "error", context: { ...failure.context, stage } });
+    if (!abort && store.last(admission.id, "invocation_attempted") && failure.code !== "AdmissionRejected") {
       console.error(formatDiagnostic(failure, admission.id, stage));
       store.event(admission.id, "observation_detached");
-      await store.deliver(
-        admission.id,
-        [{
-          key: `${admission.id}:observation-detached`,
-          content: `Observation detached; this did not cancel execution. ${
-            admission.persistent
-              ? "Use /queue resume to reattach, or /abort to interrupt."
-              : "Temporary execution cannot be reattached; use /abort while its worker is available."
-          }\n-# incident ${admission.id}`,
-          persistent: admission.persistent,
-        }],
-        context.channel,
-        api,
-        AbortSignal.timeout(config.limits.stop_ms),
-      )
-        .catch((error) => console.error(formatDiagnostic(diagnostic(error), admission.id, "message.detach")));
+      if (!admission.persistent) store.event(admission.id, "observation_lost");
       return;
     }
-    store.event(admission.id, "failure", { stage, branch, code: failure.code }, failure);
+    if (abort) {
+      console.error(formatDiagnostic(failure, admission.id, stage));
+      if (!admission.persistent) store.event(admission.id, "observation_lost");
+      return;
+    }
+    store.event(admission.id, "failure", { stage, code: failure.code }, failure);
     console.error(formatDiagnostic(failure, admission.id, stage));
-    await api.channels.createMessage(context.channel, {
-      content: `${abort ? "Interruption failed; lane paused. Retry /abort." : "Request failed:"} ${
+    store.stage(admission.id, [{
+      key: `${admission.id}:failure`,
+      content: `Request failed: ${
         String(error instanceof Error ? error.message : error).slice(0, 1200)
       }\n-# incident ${admission.id}`,
-      allowed_mentions: { parse: [] },
-    }, { signal: AbortSignal.timeout(config.limits.stop_ms) })
-      .catch((error) => console.error(formatDiagnostic(diagnostic(error))));
+      persistent: admission.persistent,
+    }], context.channel);
   } finally {
     typing.abort();
   }

@@ -1,4 +1,4 @@
-import { AgentError } from "@darkhorseprojects/portable-agents";
+import { AgentError } from "./agent.ts";
 import { z } from "zod";
 import type { Limits } from "./config.ts";
 import { keyring } from "./credentials.ts";
