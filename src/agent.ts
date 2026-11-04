@@ -27,13 +27,22 @@ export const Admission = z.strictObject({
   request: z.string().min(1),
   persist: z.boolean(),
 });
-export const Outcome = z.object({
-  task: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
-  store: z.string().min(1),
-  state: z.enum(["done", "failed", "cancelled"]),
-  value: z.unknown(),
-  error: DiagnosticSchema.optional(),
-});
+export const Outcome = z.discriminatedUnion("state", [
+  z.object({
+    task: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+    store: z.string().min(1),
+    state: z.literal("done"),
+    value: z.unknown(),
+    error: DiagnosticSchema.optional(),
+  }),
+  z.object({
+    task: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+    store: z.string().min(1),
+    state: z.enum(["failed", "cancelled"]),
+    value: z.unknown().optional(),
+    error: DiagnosticSchema.optional(),
+  }),
+]);
 
 export class AgentError extends Error {
   constructor(
