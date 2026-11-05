@@ -16,7 +16,7 @@ import {
 } from "discord-api-types/v10";
 import { ByteSliceStream } from "@std/streams/byte-slice-stream";
 import { z } from "zod";
-import { Admission, diagnostic, formatDiagnostic, Outcome, runAgent, temporaryWorkers } from "./agent.ts";
+import { diagnostic, formatDiagnostic, Outcome, runAgent, temporaryWorkers } from "./agent.ts";
 import { type ConnectorConfig, invocationConfig, optionValues, parseConfig } from "./config.ts";
 import { join } from "node:path";
 import { deriveThreadTitle, splitDiscordMessages } from "./discord/format.ts";
@@ -75,7 +75,6 @@ export async function runConnector({ token, config, commands }: {
   const parents = new Map<string, string | null>();
   const observations = new Map<string, { abort: boolean; controller: AbortController }>();
   const sessions = new Map<string, Record<string, unknown>>();
-  const executors = new Set<string>();
   const retryAt = new Map<string, number>();
   let delivering = false;
 
@@ -104,43 +103,6 @@ export async function runConnector({ token, config, commands }: {
       if (abort) observations.get(admission.id)?.controller.abort();
       if (abort && admission.facts.failure?.stage === "request.abort") continue;
       if (Date.now() < (retryAt.get(admission.id) ?? 0)) continue;
-      if (!abort && admission.persistent && admission.facts.invocation_attempted && !executors.has(admission.id)) {
-        try {
-          store.authorize(admission.id, false);
-        } catch (error) {
-          const failure = diagnostic(error);
-          store.event(admission.id, "failure", { stage: "execution.authorize", code: failure.code }, failure);
-          console.error(formatDiagnostic(failure, admission.id, "execution.authorize"));
-          observations.get(admission.id)?.controller.abort();
-          continue;
-        }
-        executors.add(admission.id);
-        void runAgent({
-          agent: config.agents[admission.context.policy],
-          context: store.context(admission),
-          override: admission.overrides,
-          view: admission.source.view,
-          input: { request: admission.id, wait: config.agents[admission.context.policy].limits.admissionSeconds },
-          entry: "run",
-          request: admission.id,
-          expires: admission.grantExpiresAt,
-          credentialDirectory: config.credentialDirectory,
-        }).catch((error) => {
-          if (store.last(admission.id, "failure") || store.last(admission.id, "abort_requested")) return;
-          const failure = diagnostic(error);
-          store.event(admission.id, "failure", { stage: "execution", code: failure.code }, failure);
-          console.error(formatDiagnostic(failure, admission.id, "execution"));
-          observations.get(admission.id)?.controller.abort();
-          store.stage(admission.id, [{
-            key: `${admission.id}:failure`,
-            content: `${
-              formatDiagnostic({ code: failure.code, message: failure.message }).slice(0, 1200)
-            }\n-# incident ${admission.id}`,
-            persistent: admission.persistent,
-          }], store.context(admission).channel);
-        }).catch((error) => console.error(formatDiagnostic(diagnostic(error))))
-          .finally(() => executors.delete(admission.id));
-      }
       if (!admission.ready || observations.has(key)) continue;
       const observing = observe(key, abort, abort ? config.limits.stop_ms : config.limits.observation_ms);
       if (!observing) continue;
@@ -262,12 +224,13 @@ export async function runConnector({ token, config, commands }: {
       const inspection = inspections[action === "world" ? `${action} ${subcommand}` : action];
       if (!inspection) throw new Error("Unknown inspection command.");
       const permitted = policy.user?.members.includes(member);
-      if (!policy.inspect && !(inspection.permission === "world" && permitted)) {
+      const rewind = action === "world" && subcommand === "rewind";
+      if (rewind ? !permitted : !policy.inspect && !(inspection.permission === "world" && permitted)) {
         throw new Error("Inspection is not granted here.");
       }
       using observing = observe(source.id);
       if (!observing) throw new Error("All observation slots are occupied; retry shortly.");
-      const point = args.point === undefined ? undefined : Id.parse(args.point);
+      const point = action === "world" ? args.point : args.point === undefined ? undefined : Id.parse(args.point);
       {
         const value = await runAgent({
           agent: policy,
@@ -276,7 +239,7 @@ export async function runConnector({ token, config, commands }: {
           input: action === "world"
             ? { ...args, action: subcommand }
             : { event: Id.parse(point), ...("mode" in args ? { mode: args.mode } : {}) },
-          view: "agent",
+          view: rewind ? "user" : "agent",
           signal: observing.signal,
         });
         const { text, summary, ...result } = z.object({
@@ -633,52 +596,26 @@ export async function execute(
       } else {
         stage = "message.stage";
         const frame = store.present(admission.id, event.value);
-        if (frame?.diagnostic) console.error(formatDiagnostic(frame.diagnostic, admission.id, stage));
+        if (frame?.diagnostic) console.error(formatDiagnostic(frame.diagnostic, admission.id, "execution"));
         stage = "request.observe";
       }
     };
-    let value: z.infer<typeof Outcome>;
-    if (!admission.persistent) {
-      if (admission.facts.invocation_attempted) {
-        store.event(admission.id, "observation_lost");
-        return;
-      }
-      value = Outcome.parse(
-        await runAgent({
-          ...invocation,
-          input,
-          entry: "self",
-          request: admission.id,
-          expires: admission.grantExpiresAt,
-          observe: observing,
-        }),
-      );
-    } else {
-      if (!admission.facts.application_accepted) {
-        const receipt = Admission.parse(
-          await runAgent({
-            ...invocation,
-            input,
-            entry: "self",
-            request: admission.id,
-            expires: admission.grantExpiresAt,
-            observe: observing,
-          }),
-        );
-        store.present(admission.id, receipt);
-      }
-      const accepted = store.request(admission.id)!.facts.application_accepted!;
-      value = Outcome.parse(
-        await runAgent({
-          ...invocation,
-          entry: "observe",
-          request: admission.id,
-          input: { request: admission.id, store: accepted.store, after: store.sequence(admission.id) },
-          expires: admission.grantExpiresAt,
-          observe: observing,
-        }),
-      );
+    if (!admission.persistent && admission.facts.invocation_attempted) {
+      store.event(admission.id, "observation_lost");
+      return;
     }
+    const value = Outcome.parse(
+      await runAgent({
+        ...invocation,
+        entry: "self",
+        request: admission.id,
+        input: admission.facts.application_accepted ? { request: admission.id } : input,
+        after: store.sequence(admission.id),
+        store: admission.facts.application_accepted?.store,
+        expires: admission.grantExpiresAt,
+        observe: observing,
+      }),
+    );
     const accepted = store.request(admission.id)!.facts.application_accepted;
     if (!accepted || accepted.task !== value.task || accepted.store !== value.store) {
       throw new Error("Execution outcome does not match admission");

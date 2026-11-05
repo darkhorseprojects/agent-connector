@@ -89,15 +89,13 @@ export async function runAgent(options: {
   expires?: number | null;
   credentialDirectory?: string;
   entry?: string;
-  background?: boolean;
+  after?: number;
+  store?: string;
   view?: "agent" | "user";
   signal?: AbortSignal;
   observe?: (event: Observation) => void;
 }): Promise<unknown> {
   const { agent, context } = options;
-  if (options.background && options.entry !== "run") {
-    throw new Error("Only execution runs may be launched independently");
-  }
   if (sourceIdentity(agent.directory) !== agent.source) {
     throw new AgentError("SourceChanged", "Source changed; restart Connector before invoking it");
   }
@@ -151,7 +149,7 @@ export async function runAgent(options: {
       ],
       timeoutSeconds: options.expires == null ? 0 : Math.max(0.001, (options.expires - Date.now()) / 1000),
       exports: target === "discord"
-        ? { invoke: "Connector-authorized Discord operations." }
+        ? { invoke: "Connector-authorized Discord operations.", receipt: "Read a committed Discord delivery receipt." }
         : target === "connector/exa" || target === "connector/tinyfish"
         ? { search: "Connector-authorized search.", fetch: "Connector-authorized retrieval." }
         : { self: "Admit peer work and return its handle.", status: "Read a peer's committed task status." },
@@ -162,21 +160,22 @@ export async function runAgent(options: {
     version: 1,
     type: "call",
     method: options.entry ?? "self",
-    params: { input: options.input ?? {}, config, imports },
+    params: {
+      input: options.input ?? {},
+      config,
+      imports,
+      after: options.after,
+      store: options.store,
+    },
   }, agent.limits.frameBytes);
   const child = new Deno.Command("janet", {
     args: [agent.module],
     cwd: agent.directory,
     env: { ...agent.environment, PA_FRAME_BYTES: String(agent.limits.frameBytes) },
     stdin: "piped",
-    stdout: options.background ? "null" : "piped",
-    stderr: options.background ? "inherit" : "piped",
+    stdout: "piped",
+    stderr: "piped",
   }).spawn();
-  if (options.background) {
-    await ReadableStream.from([request]).pipeTo(child.stdin);
-    child.unref();
-    return child;
-  }
   const status = child.status;
   const temporary = options.request && options.input && typeof options.input === "object" &&
     "persist" in options.input && options.input.persist === false;

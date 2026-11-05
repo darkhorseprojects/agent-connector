@@ -32,7 +32,12 @@ export const inspections: Record<string, {
   "world view": {
     permission: "world",
     description: "Show the current world or a historical snapshot",
-    options: [{ ...point, description: "Historical event ID", required: false }],
+    options: [{ type: 3, name: "point", description: "Publication ID or image hash", required: false }],
+  },
+  "world rewind": {
+    permission: "world",
+    description: "Restore a world image; does not undo external effects",
+    options: [{ type: 3, name: "point", description: "Publication ID or image hash", required: true }],
   },
 };
 
@@ -77,8 +82,10 @@ export async function registerCommand(token: string, application: string, agents
     ...parameters.values(),
   ];
   if (options.length > 25) throw new TypeError("Discord permits at most 25 /agent options");
-  const available = Object.entries(inspections).filter(([, command]) =>
-    exposed.some((agent) => agent.inspect || command.permission === "world" && agent.user)
+  const available = Object.entries(inspections).filter(([name, command]) =>
+    exposed.some((agent) =>
+      name === "world rewind" ? !!agent.user : agent.inspect || command.permission === "world" && agent.user
+    )
   );
   const world = available.filter(([name]) => name.startsWith("world ")).map(([name, command]) => ({
     type: 1,
@@ -109,7 +116,9 @@ export async function registerCommand(token: string, application: string, agents
       description: command.description,
       options: command.options,
     })),
-    ...(world.length ? [{ name: "world", description: "Inspect committed shared values", options: world }] : []),
+    ...(world.length
+      ? [{ name: "world", description: "Inspect or rewind committed world images", options: world }]
+      : []),
   ];
   await new REST({ version: "10" }).setToken(token).put(`/applications/${application}/commands`, { body });
   return new Set(body.map((command) => command.name));

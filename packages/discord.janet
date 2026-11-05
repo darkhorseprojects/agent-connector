@@ -1,15 +1,25 @@
 (import connector/discord :as host)
 
-(each [name operation fields help]
-  [["context" "context" [] "(discord/context) returns the current Discord context."]
-   ["list-messages" "listMessages" [:limit :before] "(discord/list-messages limit before) lists full messages with presentation provenance; limit is 1–100 (nil selects 20)."]
-   ["get-message" "getMessage" [:message] "(discord/get-message id) returns a full message with provenance."]
-   ["create-message" "createMessage" [:content] "(discord/create-message text) sends text to the current channel; mention users or bots with <@id>."]
-   ["edit-message" "editMessage" [:message :content] "(discord/edit-message id text) edits a message created by this request."]
-   ["delete-message" "deleteMessage" [:message] "(discord/delete-message id) deletes a message created by this request."]
-   ["add-reaction" "addReaction" [:message :emoji] "(discord/add-reaction id emoji) reacts to the inquiry or an owned message."]
-   ["remove-reaction" "removeReaction" [:message :emoji] "(discord/remove-reaction id emoji) removes this bot's reaction."]]
-  (put (curenv) (symbol name)
-       @{:doc help :value (fn [& args]
-                           (assert (= (length fields) (length args)) "invalid Discord arity")
-                           (host/invoke (table :type operation ;(interleave fields args))))}))
+(defn context "(discord/context) returns the current Discord context." []
+  (host/invoke {:type "context"}))
+
+(defn list-messages "(discord/list-messages &opt limit before) lists messages; limit defaults to 20." [&opt limit before]
+  (host/invoke {:type "listMessages" :limit limit :before before}))
+
+(defn get-message "(discord/get-message id) returns a message with provenance." [id]
+  (host/invoke {:type "getMessage" :message id}))
+
+(defn create-message "(discord/create-message text) sends text to the current channel." [text]
+  (host/invoke {:type "createMessage" :content text}))
+
+(defn edit-message "(discord/edit-message id text) edits an owned message." [id text]
+  (host/invoke {:type "editMessage" :message id :content text}))
+
+(defn delete-message "(discord/delete-message id) deletes an owned message." [id]
+  (host/invoke {:type "deleteMessage" :message id}))
+
+(defn add-reaction "(discord/add-reaction id emoji) reacts to the inquiry or an owned message." [id emoji]
+  (host/invoke {:type "addReaction" :message id :emoji emoji}))
+
+(defn remove-reaction "(discord/remove-reaction id emoji) removes this bot's reaction." [id emoji]
+  (host/invoke {:type "removeReaction" :message id :emoji emoji}))

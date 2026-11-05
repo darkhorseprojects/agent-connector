@@ -24,7 +24,7 @@ export async function importModule(directory: string, id: string, target: string
     const name = call.method;
     const { arguments: args, operation } = z.strictObject({
       arguments: z.array(z.unknown()),
-      operation: z.string().regex(/^\d+\/\d+\/\d+$/),
+      operation: z.string().min(1),
     }).parse(call.params);
     await writer.write(encode({ version: 1, type: "ready" }, limit));
     const origin = store.authorize(id);
@@ -32,11 +32,11 @@ export async function importModule(directory: string, id: string, target: string
     const policy = config.agents[context.policy];
     const provider = target === "connector/exa" ? "exa" : target === "connector/tinyfish" ? "tinyfish" : undefined;
     if (
-      args.length !== 1 ||
+      args.length !== (name === "receipt" ? 0 : 1) ||
       (provider
         ? !["search", "fetch"].includes(name)
         : target === "discord"
-        ? name !== "invoke"
+        ? !["invoke", "receipt"].includes(name)
         : !["self", "status"].includes(name)) ||
       (provider
         ? !policy.imports.includes(provider)
@@ -61,6 +61,8 @@ export async function importModule(directory: string, id: string, target: string
       if (provider) {
         const { webRequest } = await import("./web.ts");
         value = await webRequest(provider, name, args[0], config.limits, signal);
+      } else if (target === "discord" && name === "receipt") {
+        value = store.receipt(id, operation);
       } else if (target === "discord") {
         const credential = await loadCredential(credentialDirectory);
         if (credential.application !== context.application) throw new Error("Capability application changed");
@@ -123,7 +125,7 @@ export async function importModule(directory: string, id: string, target: string
               application: identity.application,
               policy,
               member: credential.bot,
-              caller: { agent: directory, request: id, task: Number(operation.split("/")[1]) },
+              caller: { agent: directory, request: id },
             },
             input: { ...input, persist: !peer.temporary },
             source: { view: "agent", replace: false, createThread: false },
@@ -135,42 +137,32 @@ export async function importModule(directory: string, id: string, target: string
             context: admission.context,
             input: JSON.parse(admission.input!),
             request,
+            store: admission.facts.application_accepted?.store,
             expires: admission.grantExpiresAt,
             credentialDirectory: peer.temporary ? credentialDirectory : path,
           };
-          let receipt: z.infer<typeof Admission>;
-          if (peer.temporary) {
-            if (admission.facts.invocation_attempted) throw new Error("Temporary peer admission cannot be replayed");
-            const detach = new AbortController();
-            let accepted: z.infer<typeof Admission> | undefined;
-            try {
-              await runAgent({
-                ...invocation,
-                entry: "self",
-                signal: AbortSignal.any([signal, detach.signal]),
-                observe: (event) => {
-                  if (event.type === "output") {
-                    accepted = Admission.parse(event.value);
-                    targetStore.present(request, accepted);
-                    detach.abort();
-                  }
-                },
-              });
-            } catch (error) {
-              if (!accepted || !detach.signal.aborted) throw error;
-            }
-            if (!accepted) throw new Error("Temporary peer admission was not received");
-            receipt = accepted;
-          } else {
+          if (peer.temporary && admission.facts.invocation_attempted) {
+            throw new Error("Temporary peer admission cannot be replayed");
+          }
+          const detach = new AbortController();
+          let receipt: z.infer<typeof Admission> | undefined;
+          try {
             await runAgent({
               ...invocation,
-              entry: "run",
-              input: { request, wait: agent.limits.admissionSeconds },
-              background: true,
+              entry: "self",
+              signal: AbortSignal.any([signal, detach.signal]),
+              observe: (event) => {
+                if (event.type === "output") {
+                  receipt = Admission.parse(event.value);
+                  targetStore.present(request, receipt);
+                  detach.abort();
+                }
+              },
             });
-            receipt = Admission.parse(await runAgent({ ...invocation, entry: "self", signal }));
-            targetStore.present(request, receipt);
+          } catch (error) {
+            if (!receipt || !detach.signal.aborted) throw error;
           }
+          if (!receipt) throw new Error("Peer admission was not received");
           value = { agent: path, ...receipt };
         }
       }

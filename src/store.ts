@@ -192,6 +192,11 @@ export class Store {
     return Number(this.cursor(`observe:${request}`) ?? 0);
   }
 
+  receipt(request: string, operation: string): { state: "done"; value: { id: string } } | { state: "unknown" } {
+    const row = this.#sql.get`SELECT message FROM deliveries WHERE request=${request} AND key=${`import:${operation}`}`;
+    return row?.message ? { state: "done", value: { id: row.message as string } } : { state: "unknown" };
+  }
+
   owns(request: string, message: string): boolean {
     return !!this.#sql.get`SELECT key FROM deliveries WHERE request=${request} AND message=${message}`;
   }

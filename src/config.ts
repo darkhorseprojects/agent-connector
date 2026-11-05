@@ -96,7 +96,7 @@ export type InvocationContext = Readonly<{
   message: string;
   parent?: string;
   messageChannel?: string;
-  caller?: { agent: string; request: string; task: number };
+  caller?: { agent: string; request: string };
 }>;
 
 export function sourceIdentity(directory: string): string {
