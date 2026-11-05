@@ -236,7 +236,12 @@ export async function runAgent(options: {
       const exit = await Promise.race([status, stopped.promise]);
       await Promise.all([writing, logs]);
       signal.throwIfAborted();
-      if (!exit.success) throw new AgentError("ProcessFailure", `Janet exited ${exit.code}`);
+      if (!exit.success) {
+        throw new AgentError("ProcessFailure", `Janet exited ${exit.code}`, undefined, {
+          exit: exit.code,
+          signal: exit.signal,
+        });
+      }
     } finally {
       signal.removeEventListener("abort", abort);
     }
@@ -252,6 +257,8 @@ export async function runAgent(options: {
         const exit = await Promise.race([status, stopped.promise]);
         if (!exit.success) {
           caught = new AgentError("ProcessFailure", `Janet exited ${exit.code}`, undefined, {
+            exit: exit.code,
+            signal: exit.signal,
             cause: diagnostic(error),
           });
         }

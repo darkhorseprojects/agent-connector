@@ -16,6 +16,7 @@ const Frame = z.strictObject({
   persist: z.boolean(),
   sequence: Id,
   body: z.string(),
+  language: z.enum(["clojure", "json"]).nullable(),
   diagnostic: DiagnosticSchema.nullish(),
 });
 
@@ -31,7 +32,7 @@ export function render(value: unknown) {
     !frame.persist && "temporary",
     frame.diagnostic && `incident ${frame.request}`,
   ].filter(Boolean).join(" · ");
-  const parts = splitDiscordMessages(frame.body, 2000 - footer.length - 1, frame.kind === "task" ? "janet" : undefined);
+  const parts = splitDiscordMessages(frame.body, 2000 - footer.length - 1, frame.language ?? undefined);
   return {
     frame,
     messages: parts.map((part, index) => ({
