@@ -1,11 +1,11 @@
 (import connector/exa :as host)
 
 (defn search
-  "(exa/search request) searches with Exa. Supply :query; optional :type (auto or deep), :numResults, :includeDomains, :excludeDomains, :startPublishedDate, :endPublishedDate and :contents. Contents accepts :text, :highlights and :maxAgeHours; defaults to highlights. Returns Exa's JSON response."
+  "(exa/search request) returns Exa JSON. Required :query. Optional :type (auto/deep), :numResults, :includeDomains, :excludeDomains, :startPublishedDate, :endPublishedDate, :contents. Dates are ISO timestamps. Contents accepts :text, :highlights, :maxAgeHours; defaults to highlights."
   [request]
   (host/search request))
 
 (defn fetch
-  "(exa/fetch request) retrieves page contents through Exa. Supply :urls; optional :text, :highlights and :maxAgeHours. Text defaults to true; use {:maxCharacters n} to bound each page. Returns Exa's JSON response, including per-page statuses."
+  "(exa/fetch request) returns Exa page JSON and statuses. Required :urls. Optional :text (default true), :highlights, :maxAgeHours. Use :text {:maxCharacters n} to bound each page."
   [request]
   (host/fetch request))

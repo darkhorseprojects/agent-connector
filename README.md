@@ -1,69 +1,72 @@
 # Agent Connector
 
-Connector owns Discord routing, current authority, credentials, source-process supervision, presentation and delivery.
-It is installed separately from agents. Portable Agents defines only generic wire framing, not Connector's contracts.
+Connector owns Discord routing, request authority, credentials, capability calls, source-process supervision and
+delivery. Install it separately from agents. Portable Agents defines process framing, not these policies.
 
 ## Installation
 
-Agents live under ~/.agents on Linux/macOS or %LOCALAPPDATA%\agents on Windows. Each owns its source, dependencies,
-assets, ac.yaml, private/history.db and .agc/requests.db. There is no shared runtime or source directory.
+Agents live under ~/.agents on Linux/macOS or %LOCALAPPDATA%\agents on Windows. Each installation owns its source,
+dependencies, assets, ac.yaml and private/history.db. Connector retains durable routing and delivery state in
+.agc/requests.db. Temporary requests use a separate RAM database.
 
-Provision a Zinc source installation and dependencies/assets. Copy examples/zinc.yaml to ac.yaml, set grants and model
-choices, and make the instance directory private. Use agc init DIRECTORY, agc connect DIRECTORY, then agc run DIRECTORY.
-agc check validates configuration and source discovery without executing a task.
+Provision Zinc and its dependencies/assets. Copy examples/zinc.yaml to ac.yaml, configure grants and models, and make
+the instance directory private. Run `agc init DIRECTORY`, `agc connect DIRECTORY`, then `agc run DIRECTORY`.
+`agc check DIRECTORY` validates configuration and source discovery without running work.
 
-module selects the .janet source entry; JANET_PATH selects the installation's dependencies. Connector packages its own
-Janet adapters alongside its installation. @connector paths resolve there, not inside the agent or PA package.
+module selects a .janet entry; JANET_PATH selects its dependencies. @connector adapter paths resolve inside Connector's
+installation. `agc create NAME --from INSTANCE` creates a detached Git worktree with renamed configuration and no peer
+grants. It copies committed source, not credentials or runtime state. Provision and initialize the new installation
+separately.
 
-agc create NAME --from INSTANCE creates a detached Git worktree and renamed configuration with fresh peer grants. It
-copies committed source, not uncommitted edits, credentials or runtime state. Provision and initialize it separately.
+## Execution and recovery
 
-## Execution
+Connector records durable requests before invoking self. An admission event identifies accepted work; committed
+presentation and the final outcome follow. Persistent reattachment uses the same request identity, store and observation
+cursor. Source-process loss leaves durable observation open for reattachment. A committed execution failure is not
+retried. Zinc workflows resume stages; ordinary scripts report interruption rather than rerunning their source.
 
-Connector persists a request before invoking self. self emits its committed admission, executes or resumes work, streams
-committed presentation and returns an outcome. Admission is not completion. There is no separate execution-run method.
+Observation loss does not cancel the source executor. Connector stages presentation and its cursor in one transaction.
+Discord delivery runs separately. concurrency bounds unattached observations; pending_requests bounds open user
+requests. Queue capacity is shared by durable and temporary user requests.
 
-Persistent requests reattach through self using the same request identity and observation cursor. An observation timeout
-or disconnect does not kill the source executor. Source ownership and durability belong to the agent's database, not to
-stdout, EOF or process exit. Protocol/execution failures remain visible and do not automatically retry failed work.
+Messages and /agent replace earlier work in the lane. /queue add preserves it. /queue list and /abort manage requests.
+Abort does not undo effects. Failed cancellation requires an explicit retry.
 
-Connector stages presentation and advances its cursor in one transaction. Delivery runs separately, so Discord latency
-does not gate execution. concurrency bounds unattached requests; pending_requests bounds open requests. Attached
-observations do not consume admission capacity indefinitely.
-
-Messages and /agent replace earlier work in the configured lane. /queue add preserves it. /queue list and /abort manage
-requests; cancellation never rolls back effects. Failed cancellation requires an explicit retry.
-
-## Authority and peers
+## Authority and capabilities
 
 Routes select policies. Direct Janet execution and world rewind require discord.execute membership and an
-inference-disabled user profile. The agent profile remains available for explicit delegation. Every capability call
-rechecks the request grant. Source fingerprints and configuration identify deployments; changed source or authority is
-not silently substituted.
+inference-disabled user profile. Explicit delegation can use the agent profile.
 
-Grant Exa, TinyFish, Discord and peers explicitly. Credentials remain in the platform keyring or configured
-helper/environment, not shared worlds. Peer self uses the same admission-event lifecycle and returns a handle.
-Reciprocal trust is required; code execution needs both grants. Detaching observation neither cancels the peer nor
-implies completion.
+A live owner-held broker handles granted Exa, TinyFish, Discord and peer calls. Each source receives a random
+request-scoped bearer through its environment, not persisted configuration. Every call rechecks request and current
+configuration authority. The broker does not accept caller-selected request identities or credentials. Source-process
+exit revokes its bearer; an already admitted call may retain its receipt after observation loss.
 
-## Delivery and recovery
+Authority fingerprints cover configured grants and invocation settings, not source-file bytes. Ordinary code commits do
+not revoke durable requests merely by changing files. Changed grant configurations remain fenced; this does not
+guarantee compatibility with arbitrary capability-contract changes. Local Zinc resource grants are supplied at
+invocation. Stop active work before changing local execution grants; new invocations receive the new configuration.
 
-.agc/requests.db contains requests, deliveries and cursors. Delivery has a stable key, attempted_at and an optional
-Discord message receipt. Known receipts can reconcile interrupted source calls automatically. Attempt without receipt
-remains uncertain and is never blindly resent. Other work continues.
+Credentials stay in the platform keyring or configured provider helper/environment. Peer calls require reciprocal trust,
+matching persistence and both code grants for code/stage input. A peer's temporary grant must match a temporary caller;
+delegation cannot change persistence. Peer handles identify independently admitted work.
 
-Temporary input and presentation content remain in memory. Losing their owner can lose progress and outcomes. Temporary
-sessions are not recreated on restart, and their loss is not evidence that external effects failed.
+## Delivery and temporary work
 
-agc incident ID DIRECTORY reports retained diagnostics and delivery errors, plus agent execution diagnostics for
-persistent requests. --debug includes details; --json emits records. Presented execution errors are labelled execution,
-not message.stage.
+Durable deliveries have stable keys, dispatch timestamps and optional Discord message receipts. Known receipts can
+reconcile interrupted creation calls. An attempt without a receipt is uncertain and is not blindly resent. Execution
+completion does not imply Discord delivery completion. Delivery errors remain inspectable.
 
-/world view [id|hash] inspects an image. /world rewind <id|hash> restores one without undoing external effects. Branches
-are declared in the agent configuration; there is no world save/fork command. views and render inspect prompts and
-memory.
+Temporary inputs, request metadata, outcomes, diagnostics, presentation and receipts stay in the owner's RAM ledgers.
+Source execution also uses RAM. Losing an owner may lose the session; restart neither recovers nor queues it from disk.
+External messages and other explicit external effects are not undone or made temporary. RAM ledgers have a page ceiling
+derived from rpc_bytes and pending_requests.
+
+`agc incident ID DIRECTORY` reports retained failure/diagnostic snapshots and delivery errors, plus Zinc diagnostics for
+durable requests. It is not a complete Connector event history. --debug includes details; --json emits records. /world
+view and /world rewind inspect and restore publications. views and render inspect prompts and memory. Worlds are not
+separate memory-history security boundaries.
 
 ## Development
 
-Run deno task check for formatting, lint and TypeScript checks. No version or schema numbers are increased. Incompatible
-stored layouts require fresh state; there is no compatibility layer. PA is independent and needs no changes.
+Run `deno task check` for formatting, lint and TypeScript checks.

@@ -23,6 +23,7 @@ import { deriveThreadTitle, splitDiscordMessages } from "./discord/format.ts";
 import { inspections } from "./discord/credentials.ts";
 import { route, selectPolicy } from "./route.ts";
 import { type Request, Store } from "./store.ts";
+import { Capabilities } from "./capabilities.ts";
 
 const Id = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
 
@@ -56,14 +57,15 @@ export async function runConnector({ token, config, commands }: {
   config: ConnectorConfig;
   commands: ReadonlySet<string>;
 }) {
-  using store = new Store(config);
+  using store = new Store(config, true);
+  using temporary = new Store(config, false);
+  await using capabilities = new Capabilities();
   using lock = await Deno.open(join(config.directory, ".agc", "connector.lock"), {
     create: true,
     write: true,
     mode: 0o600,
   });
   if (!await lock.tryLock(true)) throw new Error("Connector is already running for this instance");
-  store.recover();
   const rest = new REST({ version: "10" }).setToken(token);
   const api = new API(rest);
   const gateway = new WebSocketManager({
@@ -73,21 +75,21 @@ export async function runConnector({ token, config, commands }: {
       GatewayIntentBits.MessageContent,
   });
   const parents = new Map<string, string | null>();
-  const observations = new Map<string, { abort: boolean; controller: AbortController }>();
+  const observations = new Map<string, { abort: boolean; controller: AbortController; store: Store }>();
   const sessions = new Map<string, Record<string, unknown>>();
   const retryAt = new Map<string, number>();
   let delivering = false;
 
-  const observe = (key: string, abort = false, timeout = config.limits.observation_ms) => {
+  const observe = (key: string, abort = false, timeout = config.limits.observation_ms, ledger = store) => {
     observations.get(key)?.controller.abort();
     if (
       !abort &&
       [...observations.entries()].filter(([request, item]) =>
-          !item.abort && !item.controller.signal.aborted && !store.request(request)?.facts.application_accepted
+          !item.abort && !item.controller.signal.aborted && !item.store.request(request)?.facts.application_accepted
         ).length >= config.concurrency
     ) return;
     const controller = new AbortController();
-    observations.set(key, { abort, controller });
+    observations.set(key, { abort, controller, store: ledger });
     return {
       controller,
       signal: AbortSignal.any([controller.signal, ...(timeout ? [AbortSignal.timeout(timeout)] : [])]),
@@ -98,20 +100,22 @@ export async function runConnector({ token, config, commands }: {
     };
   };
   const drain = () => {
-    for (const admission of store.open()) {
-      const { abort, observationKey: key } = admission;
-      if (abort) observations.get(admission.id)?.controller.abort();
-      if (abort && admission.facts.failure?.stage === "request.abort") continue;
-      if (Date.now() < (retryAt.get(admission.id) ?? 0)) continue;
-      if (!admission.ready || observations.has(key)) continue;
-      const observing = observe(key, abort, abort ? config.limits.stop_ms : config.limits.observation_ms);
-      if (!observing) continue;
-      void execute(admission, config, api, store, sessions, observing.signal, abort)
-        .catch((error) => console.error(formatDiagnostic(diagnostic(error))))
-        .finally(() => {
-          retryAt.set(admission.id, Date.now() + 1000);
-          observing[Symbol.dispose]();
-        });
+    for (const ledger of [store, temporary]) {
+      for (const admission of ledger.open()) {
+        const { abort, observationKey: key } = admission;
+        if (abort) observations.get(admission.id)?.controller.abort();
+        if (abort && admission.facts.failure?.stage === "request.abort") continue;
+        if (Date.now() < (retryAt.get(admission.id) ?? 0)) continue;
+        if (!admission.ready || observations.has(key)) continue;
+        const observing = observe(key, abort, abort ? config.limits.stop_ms : config.limits.observation_ms, ledger);
+        if (!observing) continue;
+        void execute(admission, config, api, ledger, sessions, observing.signal, abort, capabilities)
+          .catch((error) => console.error(formatDiagnostic(diagnostic(error))))
+          .finally(() => {
+            retryAt.set(admission.id, Date.now() + 1000);
+            observing[Symbol.dispose]();
+          });
+      }
     }
   };
 
@@ -119,7 +123,9 @@ export async function runConnector({ token, config, commands }: {
   setInterval(() => {
     if (delivering) return;
     delivering = true;
-    void store.flush(api).catch((error) => console.error(formatDiagnostic(diagnostic(error))))
+    void Promise.all([store.flush(api), temporary.flush(api)]).catch((error) =>
+      console.error(formatDiagnostic(diagnostic(error)))
+    )
       .finally(() => {
         delivering = false;
       });
@@ -283,7 +289,9 @@ export async function runConnector({ token, config, commands }: {
     }
     const session = JSON.stringify([context.application, context.policy, member, context.channel]);
     if (action === "abort" || action === "queue" && subcommand !== "add") {
-      const requests = store.open(context);
+      const requests = [store, temporary].flatMap((ledger) =>
+        ledger.open(context).map((item) => ({ ...item, ledger }))
+      );
       if (subcommand === "list") {
         return requests.length
           ? requests.map((item) => {
@@ -303,7 +311,7 @@ export async function runConnector({ token, config, commands }: {
         id ? item.id === id : item.source.replace || !!item.facts.preparation_started || !!item.facts.thread_attempt
       );
       if (id && !targets.length) throw new Error("Request is not in your queue.");
-      for (const item of targets) store.event(item.id, "abort_requested", { member });
+      for (const item of targets) item.ledger.event(item.id, "abort_requested", { member });
       drain();
       return targets.length
         ? "Interruption requested. Performed effects are not rolled back."
@@ -369,7 +377,11 @@ export async function runConnector({ token, config, commands }: {
       }),
       at: new Date(command ? DiscordSnowflake.timestampFrom(source.id) : source.timestamp).toISOString(),
     };
-    const admitted = store.admit({
+    const ledger = inputOptions.persist === false ? temporary : store;
+    if (store.open().length + temporary.open().length >= config.limits.pending_requests) {
+      throw new Error("Queue capacity exceeded");
+    }
+    const admitted = ledger.admit({
       context,
       input,
       overrides: Object.fromEntries(
@@ -382,6 +394,19 @@ export async function runConnector({ token, config, commands }: {
         createThread: request.createThread,
       },
     }, `${command ? "interaction" : "message"}:${config.identity.application}:${source.id}`);
+    if (action !== "queue") {
+      for (const owner of [store, temporary]) {
+        for (const previous of owner.open(context)) {
+          if (
+            previous.id !== admitted && !previous.facts.abort_requested &&
+            (previous.source.replace || previous.facts.preparation_started) &&
+            BigInt(previous.context.message) < BigInt(context.message)
+          ) {
+            owner.event(previous.id, "abort_requested", { replacement: admitted });
+          }
+        }
+      }
+    }
     drain();
     if (command) return `${action === "queue" ? "Queued" : "Accepted"} ${admitted}. Results are posted here.`;
   };
@@ -458,6 +483,7 @@ export async function execute(
   sessions: Map<string, Record<string, unknown>>,
   signal: AbortSignal,
   abort: boolean,
+  capabilities: Capabilities,
 ) {
   let stage = abort ? "request.abort" : "message.prepare";
   const context = { ...store.context(admission) };
@@ -476,7 +502,6 @@ export async function execute(
       override: admission.overrides,
       view: admission.source.view,
       signal,
-      credentialDirectory: config.credentialDirectory,
     };
     if (abort && !admission.persistent) {
       const worker = temporaryWorkers.get(admission.id);
@@ -508,7 +533,7 @@ export async function execute(
       const grant = directories.find((peer) => peer.directory === caller?.agent);
       if (!grant || input.code && !grant.code) throw new Error("target peer authority is not granted");
       const source = caller.agent;
-      using origin = new Store(parseConfig(await Deno.readTextFile(join(source, "ac.yaml")), source));
+      using origin = new Store(parseConfig(await Deno.readTextFile(join(source, "ac.yaml")), source), true);
       origin.authorize(caller.request);
     }
     if (admission.source.createThread && !admission.facts.thread_ready) {
@@ -613,6 +638,7 @@ export async function execute(
         after: store.sequence(admission.id),
         store: admission.facts.application_accepted?.store,
         expires: admission.grantExpiresAt,
+        capability: capabilities.grant(store, admission.id, config.credentialDirectory ?? config.directory),
         observe: observing,
       }),
     );
@@ -634,6 +660,14 @@ export async function execute(
       if (Deno.args.includes("--debug")) console.error(formatDiagnostic(failure, admission.id, stage));
       store.event(admission.id, "observation_detached");
       if (!admission.persistent) store.event(admission.id, "observation_lost");
+      return;
+    }
+    if (
+      !abort && admission.persistent && stage === "request.observe" &&
+      ["ProcessFailure", "CapabilityOwnerLost"].includes(failure.code)
+    ) {
+      store.event(admission.id, "observation_detached");
+      console.error(formatDiagnostic(failure, admission.id, stage));
       return;
     }
     if (abort) {

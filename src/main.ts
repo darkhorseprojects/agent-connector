@@ -50,10 +50,12 @@ async function main(): Promise<void> {
       const request = db.prepare("SELECT admission FROM requests WHERE id=?").get(args[0]);
       if (!request) throw new Error("incident is not retained in this deployment");
       const admission = JSON.parse(request.admission as string);
-      const rows = db.prepare(`SELECT r.id,j.key kind,r.created_at,j.value data FROM requests r,json_each(r.facts) j
+      const rows = db.prepare(
+        `SELECT r.id,j.key kind,json_extract(j.value,'$.at') created_at,j.value data FROM requests r,json_each(r.facts) j
         WHERE r.id=? AND (? OR j.key IN ('failure','diagnostic'))
-        UNION ALL SELECT d.key,'delivery',r.created_at,d.error FROM deliveries d JOIN requests r ON r.id=d.request
-        WHERE d.request=? AND d.error IS NOT NULL`).all(
+        UNION ALL SELECT d.key,'delivery',json_extract(d.error,'$.at'),d.error FROM deliveries d JOIN requests r ON r.id=d.request
+        WHERE d.request=? AND d.error IS NOT NULL`,
+      ).all(
         args[0],
         Number(Deno.args.includes("--debug") || Deno.args.includes("--json")),
         args[0],
@@ -94,11 +96,6 @@ async function main(): Promise<void> {
       db.close();
     }
     return;
-  }
-  if (command === "import" && args.length === 4) {
-    const { importModule } = await import("./imports.ts");
-    await importModule(await Deno.realPath(resolve(args[0])), args[1], args[2], await Deno.realPath(resolve(args[3])));
-    Deno.exit(Deno.exitCode);
   }
   if (!["connect", "init", "check", "run"].includes(command) || args.length > 1) {
     throw new Error(`usage: agc connect|init|check|run [DIRECTORY]`);

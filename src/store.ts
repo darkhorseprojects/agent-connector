@@ -20,6 +20,7 @@ export type Facts = Partial<{
   thread_attempt: Record<string, never>;
   thread_ready: { channel: string };
   diagnostic: Diagnostic & { level: string };
+  outcome: unknown;
 }>;
 export type Request = {
   facts: Facts;
@@ -27,7 +28,7 @@ export type Request = {
   deployment: string;
   grantExpiresAt: number | null;
   context: InvocationContext;
-  input: string | null;
+  input: string;
   persistent: boolean;
   overrides: Overrides;
   source: {
@@ -47,18 +48,20 @@ export type Delivery = {
 
 export class Store {
   readonly #sql: SQLTagStore;
-  readonly #temporary = new Map<string, string>();
-  readonly #temporaryDeliveries = new Map<string, string>();
-
-  constructor(readonly config: ReturnType<typeof parseConfig>) {
+  constructor(public config: ReturnType<typeof parseConfig>, readonly persistent: boolean) {
     const state = join(config.directory, ".agc");
-    Deno.mkdirSync(state, { recursive: true, mode: 0o700 });
+    if (persistent) Deno.mkdirSync(state, { recursive: true, mode: 0o700 });
     const path = join(state, "requests.db");
-    const db = new DatabaseSync(path);
+    const db = new DatabaseSync(persistent ? path : ":memory:");
     this.#sql = db.createTagStore();
     try {
-      if (Deno.build.os !== "windows") Deno.chmodSync(path, 0o600);
-      db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON");
+      if (persistent && Deno.build.os !== "windows") Deno.chmodSync(path, 0o600);
+      db.exec("PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY");
+      if (persistent) {
+        db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL");
+      } else {
+        db.exec(`PRAGMA max_page_count=${Math.ceil(config.limits.rpc_bytes * config.limits.pending_requests / 4096)}`);
+      }
       if (this.#sql.get`SELECT name FROM sqlite_schema WHERE name='request_events'`) {
         throw new Error("incompatible Connector ledger; initialize fresh Connector state");
       }
@@ -66,10 +69,9 @@ export class Store {
         CREATE TABLE IF NOT EXISTS requests(
           id TEXT PRIMARY KEY,input_key TEXT NOT NULL UNIQUE,
           admission TEXT NOT NULL CHECK(json_valid(admission)),
-          input TEXT CHECK(input IS NULL OR json_valid(input)),
+          input TEXT NOT NULL CHECK(json_valid(input)),
           facts TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(facts)),
-          created_at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-          CHECK(json_extract(admission,'$.persistent')=1 OR input IS NULL)
+          created_at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now'))
         ) STRICT;
         CREATE TABLE IF NOT EXISTS deliveries(
           request TEXT NOT NULL REFERENCES requests(id),key TEXT NOT NULL,
@@ -97,7 +99,8 @@ export class Store {
     source: Request["source"];
     overrides?: Overrides;
   }, key: string): string {
-    const persistent = input.persist !== false;
+    const persistent = this.persistent;
+    if ((input.persist !== false) !== persistent) throw new Error("Request persistence differs from its owner");
     const snapshot = {
       context,
       source,
@@ -124,7 +127,7 @@ export class Store {
         throw new Error("Queue capacity exceeded; request rejected");
       }
       this.#sql.run`INSERT INTO requests(id,input_key,admission,input)
-        VALUES(${id},${key},${JSON.stringify(snapshot)},${persistent ? bytes : null})`;
+        VALUES(${id},${key},${JSON.stringify(snapshot)},${bytes})`;
       if (source.replace) {
         for (const previous of this.open(context)) {
           if (
@@ -139,11 +142,10 @@ export class Store {
       this.#sql.db.exec("ROLLBACK");
       throw error;
     }
-    if (!persistent) this.#temporary.set(id, bytes);
     return id;
   }
 
-  authorize(id: string, active = true): Request {
+  authorize(id: string, active = true, current = this.config): Request {
     const request = this.request(id);
     if (
       !request ||
@@ -151,11 +153,11 @@ export class Store {
       active && (!request.facts.invocation_attempted || request.facts.abort_requested ||
           request.facts.cancelled || request.facts.failure)
     ) throw new Error("Request authority expired or revoked");
-    const policy = this.config.agents[request.context.policy];
+    const policy = current.agents[request.context.policy];
     const context = this.context(request);
     if (
       !policy || policy.deployment !== request.deployment ||
-      selectPolicy(this.config, context).policy !== request.context.policy ||
+      selectPolicy(current, context).policy !== request.context.policy ||
       request.source.view === "user" && !request.facts.abort_requested && !policy.user?.members.includes(context.member)
     ) throw new Error("Request authority changed");
     return { ...request, context };
@@ -167,21 +169,12 @@ export class Store {
     data?: NonNullable<Facts[K]>,
     payload?: Partial<Diagnostic>,
   ): void {
-    const retained = this.request(request)?.persistent;
-    const body: Record<string, unknown> = { ...data, ...payload };
-    const value = JSON.stringify(
-      !retained && kind === "diagnostic"
-        ? { code: body.code, level: body.level, message: "Temporary diagnostic content is not retained" }
-        : !retained && kind === "failure"
-        ? { code: body.code, stage: body.stage }
-        : body,
-    );
+    const value = JSON.stringify({ ...data, ...payload, at: new Date().toISOString() });
     const result = this.#sql
       .run`UPDATE requests SET facts=json_set(
         CASE WHEN ${kind}='abort_requested' AND json_extract(facts,'$.failure.stage')='request.abort'
           THEN json_remove(facts,'$.failure') ELSE facts END,${`$.${kind}`},json(${value})) WHERE id=${request}`;
     if (!result.changes) throw new Error("Request unavailable");
-    if (["delivered", "cancelled", "failure", "observation_lost"].includes(kind)) this.#temporary.delete(request);
   }
 
   last<T>(request: string, kind: keyof Facts): T | undefined {
@@ -233,8 +226,10 @@ export class Store {
     const admission = this.request(request);
     if (!admission) throw new Error("Request unavailable");
     for (const message of messages) {
-      const retain = admission.persistent && message.persistent !== false;
-      const data = JSON.stringify({ ...message, channel, ...(!retain ? { content: undefined } : {}) });
+      if (message.persistent !== undefined && message.persistent !== this.persistent) {
+        throw new Error("Presentation persistence differs from its owner");
+      }
+      const data = JSON.stringify({ ...message, channel });
       const previous = this.#sql.get`SELECT data FROM deliveries WHERE request=${request} AND key=${message.key}`;
       if (previous) {
         if (previous.data !== data) throw new Error("Delivery key reused with different data");
@@ -244,7 +239,6 @@ export class Store {
       const count = Number(this.#sql.get`SELECT count(*) n FROM deliveries WHERE request=${request}`!.n);
       if (maximum && count >= maximum) throw new Error("Output message limit exhausted");
       this.#sql.run`INSERT INTO deliveries(request,key,data) VALUES(${request},${message.key},${data})`;
-      if (!retain) this.#temporaryDeliveries.set(`${request}:${message.key}`, message.content);
     }
   }
 
@@ -265,37 +259,29 @@ export class Store {
     }
     const receipts: string[] = [];
     for (const message of messages) {
-      const sent = this.#sql.get`SELECT message FROM deliveries WHERE request=${request} AND key=${message.key}`;
+      const sent = this.#sql.get`SELECT message,data FROM deliveries WHERE request=${request} AND key=${message.key}`;
       if (sent?.message) {
         receipts.push(sent.message as string);
         continue;
       }
       signal.throwIfAborted();
-      const row = this.#sql.get`UPDATE deliveries SET attempted_at=${Date.now()}
-        WHERE request=${request} AND key=${message.key} AND attempted_at IS NULL RETURNING data`;
-      if (!row) throw new Error(`Ambiguous delivery ${message.key}; inspect before repeating`);
       try {
         const authority = this.authorize(request, false);
         if (authority.facts.abort_requested || authority.facts.cancelled) throw new Error("Delivery authority revoked");
-        const payload = JSON.parse(row.data as string);
-        const content = payload.content ?? this.#temporaryDeliveries.get(`${request}:${message.key}`);
-        if (content === undefined) throw new Error("Temporary presentation content was lost");
-        const sent = await api.channels.createMessage(payload.channel, {
+        const payload = JSON.parse(sent!.data as string);
+        const content = payload.content;
+        const row = this.#sql.get`UPDATE deliveries SET attempted_at=${Date.now()}
+          WHERE request=${request} AND key=${message.key} AND attempted_at IS NULL RETURNING key`;
+        if (!row) throw new Error(`Ambiguous delivery ${message.key}; inspect before repeating`);
+        const receipt = await api.channels.createMessage(payload.channel, {
           content,
           allowed_mentions: { parse: payload.mentions ? [AllowedMentionsTypes.User] : [] },
         }, { signal });
-        this.#sql.run`UPDATE deliveries SET message=${sent.id} WHERE request=${request} AND key=${message.key}`;
-        this.#temporaryDeliveries.delete(`${request}:${message.key}`);
-        receipts.push(sent.id);
+        this.#sql.run`UPDATE deliveries SET message=${receipt.id} WHERE request=${request} AND key=${message.key}`;
+        receipts.push(receipt.id);
       } catch (error) {
         const failure = diagnostic(error);
-        this.#sql.run`UPDATE deliveries SET error=${
-          JSON.stringify(
-            this.request(request)?.persistent
-              ? failure
-              : { code: failure.code, message: "Temporary delivery details are not retained" },
-          )
-        }
+        this.#sql.run`UPDATE deliveries SET error=${JSON.stringify({ ...failure, at: new Date().toISOString() })}
           WHERE request=${request} AND key=${message.key}`;
         throw error;
       }
@@ -305,26 +291,17 @@ export class Store {
 
   async flush(api: API): Promise<void> {
     for (
-      const row of this.#sql.all`SELECT request,key,data FROM deliveries WHERE attempted_at IS NULL ORDER BY rowid`
+      const row of this.#sql
+        .all`SELECT request,key,data FROM deliveries WHERE attempted_at IS NULL AND error IS NULL ORDER BY rowid`
     ) {
       const payload = JSON.parse(row.data as string);
       const request = row.request as string;
       const key = row.key as string;
-      const content = payload.content ?? this.#temporaryDeliveries.get(`${request}:${key}`);
-      const message = { ...payload, key, content: content ?? "" } as Delivery;
+      const message = { ...payload, key } as Delivery;
       try {
         await this.deliver(request, [message], payload.channel, api, AbortSignal.timeout(this.config.limits.stop_ms));
       } catch (error) {
         console.error(error);
-      }
-    }
-  }
-
-  recover(): void {
-    for (const request of this.open()) {
-      if (!request.persistent) {
-        if (request.facts.invocation_attempted) this.event(request.id, "observation_lost");
-        else this.event(request.id, "failure", { code: "TemporaryInputLost", stage: "admission" });
       }
     }
   }
@@ -335,7 +312,7 @@ export class Store {
     return {
       ...JSON.parse(row.admission as string),
       id,
-      input: this.#temporary.get(id) ?? row.input,
+      input: row.input as string,
       facts: JSON.parse(row.facts as string),
     };
   }
@@ -356,18 +333,19 @@ export class Store {
   open(
     context?: Pick<InvocationContext, "policy" | "member" | "channel">,
   ): (Request & { ready: boolean; abort: boolean; detached: boolean; observationKey: string })[] {
-    return this.#sql.all`SELECT id,admission,input,facts FROM requests ORDER BY rowid`.map((row) => ({
+    return this.#sql.all`SELECT id,admission,input,facts FROM requests
+      WHERE (json_type(facts,'$.abort_requested') IS NOT NULL AND json_type(facts,'$.cancelled') IS NULL)
+        OR (json_type(facts,'$.cancelled') IS NULL AND json_type(facts,'$.delivered') IS NULL
+          AND json_type(facts,'$.failure') IS NULL AND json_type(facts,'$.observation_lost') IS NULL)
+      ORDER BY rowid`.map((row) => ({
       ...JSON.parse(row.admission as string),
       id: row.id as string,
-      input: this.#temporary.get(row.id as string) ?? row.input,
+      input: row.input as string,
       facts: JSON.parse(row.facts as string),
     } as Request)).filter((request) => {
-      const facts = request.facts;
       if (!request.persistent && request.context.caller) return false;
-      return (facts.abort_requested && !facts.cancelled ||
-        !facts.cancelled && !facts.delivered && !facts.failure && !facts.observation_lost) &&
-        (!context || request.context.policy === context.policy && request.context.member === context.member &&
-            (request.context.channel === context.channel || this.context(request).channel === context.channel));
+      return !context || request.context.policy === context.policy && request.context.member === context.member &&
+          (request.context.channel === context.channel || this.context(request).channel === context.channel);
     }).map((request) => ({
       ...request,
       abort: !!request.facts.abort_requested && !request.facts.cancelled,
@@ -409,14 +387,17 @@ export class Store {
     const known = this.#sql.all`SELECT message FROM deliveries WHERE message IN (SELECT value FROM json_each(${
       JSON.stringify(messages)
     }))`;
-    for (const row of this.#sql.all`SELECT admission FROM requests`) {
+    for (
+      const row of this.#sql.all`SELECT admission FROM requests
+      WHERE json_extract(admission,'$.context.message') IN (SELECT value FROM json_each(${JSON.stringify(messages)}))`
+    ) {
       const request = JSON.parse(row.admission as string);
       if (
         !request.persistent ||
         request.context.policy === context.policy && request.context.member === context.member &&
           request.context.channel === context.channel
       ) {
-        if (messages.includes(request.context.message)) known.push({ message: request.context.message });
+        known.push({ message: request.context.message });
       }
     }
     return new Set(known.map((row) => row.message as string));

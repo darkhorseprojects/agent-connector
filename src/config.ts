@@ -99,21 +99,6 @@ export type InvocationContext = Readonly<{
   caller?: { agent: string; request: string };
 }>;
 
-export function sourceIdentity(directory: string): string {
-  const files = new Deno.Command("git", {
-    args: ["-C", directory, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-    stdout: "piped",
-    stderr: "piped",
-  }).outputSync();
-  if (!files.success) throw new Error(new TextDecoder().decode(files.stderr));
-  const source = createHash("sha256");
-  for (const name of new TextDecoder().decode(files.stdout).split("\0").filter(Boolean).sort()) {
-    if (name === "ac.yaml" || name.startsWith("private/") || name.startsWith(".agc/")) continue;
-    source.update(name).update("\0").update(Deno.readFileSync(join(directory, name))).update("\0");
-  }
-  return source.digest("hex");
-}
-
 export function parseConfig(source: string, directory: string, allowEmpty = false) {
   const root = Root.parse(parseYaml(source));
   const peers = Object.fromEntries(
@@ -132,7 +117,6 @@ export function parseConfig(source: string, directory: string, allowEmpty = fals
       }
       const agent = {
         instance: directory,
-        source: sourceIdentity(location),
         directory: location,
         peers,
         imports: input.imports,

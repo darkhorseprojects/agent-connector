@@ -1,6 +1,5 @@
 import { decode, encode, type Message } from "@darkhorseprojects/portable-agents";
 import { stripVTControlCharacters } from "node:util";
-import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import {
   type Deployment,
@@ -8,7 +7,6 @@ import {
   type InvocationContext,
   libraryDirectory,
   type Overrides,
-  sourceIdentity,
 } from "./config.ts";
 
 export type Diagnostic = Extract<Message, { type: "error" }>["error"];
@@ -87,7 +85,7 @@ export async function runAgent(options: {
   override?: Overrides;
   request?: string;
   expires?: number | null;
-  credentialDirectory?: string;
+  capability?: { url: string; token: string; [Symbol.dispose](): void };
   entry?: string;
   after?: number;
   store?: string;
@@ -95,10 +93,7 @@ export async function runAgent(options: {
   signal?: AbortSignal;
   observe?: (event: Observation) => void;
 }): Promise<unknown> {
-  const { agent, context } = options;
-  if (sourceIdentity(agent.directory) !== agent.source) {
-    throw new AgentError("SourceChanged", "Source changed; restart Connector before invoking it");
-  }
+  const { agent, context, input } = options;
   const variables = { ...context, guild: context?.guild ?? "", directory: agent.directory };
   const config = options.entry === "describe"
     ? Object.fromEntries(Object.entries(agent.config).filter(([, value]) => !JSON.stringify(value).includes("${")))
@@ -129,25 +124,7 @@ export async function runAgent(options: {
     ]
   ) {
     imports[target === "discord" ? "connector/discord" : target] = {
-      command: [
-        Deno.execPath(),
-        ...(!Deno.build.standalone
-          ? [
-            "run",
-            "--allow-all",
-            "--frozen",
-            "--config",
-            fileURLToPath(new URL("../deno.json", import.meta.url)),
-            fileURLToPath(new URL("./main.ts", import.meta.url)),
-          ]
-          : []),
-        "import",
-        agent.instance,
-        options.request ?? "",
-        target,
-        options.credentialDirectory ?? agent.instance,
-      ],
-      timeoutSeconds: options.expires == null ? 0 : Math.max(0.001, (options.expires - Date.now()) / 1000),
+      target,
       exports: target === "discord"
         ? { invoke: "Connector-authorized Discord operations.", receipt: "Read a committed Discord delivery receipt." }
         : target === "connector/exa" || target === "connector/tinyfish"
@@ -161,22 +138,37 @@ export async function runAgent(options: {
     type: "call",
     method: options.entry ?? "self",
     params: {
-      input: options.input ?? {},
+      input: options.expires != null && (options.entry ?? "self") === "self" && input &&
+          typeof input === "object" && ["text", "code", "stages"].some((key) => key in input)
+        ? { ...input, deadline: options.expires / 1000 }
+        : input ?? {},
       config,
       imports,
       after: options.after,
       store: options.store,
     },
   }, agent.limits.frameBytes);
-  const child = new Deno.Command("janet", {
-    args: [agent.module],
-    cwd: agent.directory,
-    env: { ...agent.environment, PA_FRAME_BYTES: String(agent.limits.frameBytes) },
-    stdin: "piped",
-    stdout: "piped",
-    stderr: "piped",
-  }).spawn();
+  let child: Deno.ChildProcess;
+  try {
+    child = new Deno.Command("janet", {
+      args: [agent.module],
+      cwd: agent.directory,
+      env: {
+        ...agent.environment,
+        PA_FRAME_BYTES: String(agent.limits.frameBytes),
+        AGC_CAPABILITY_URL: options.capability?.url ?? "",
+        AGC_CAPABILITY_TOKEN: options.capability?.token ?? "",
+      },
+      stdin: "piped",
+      stdout: "piped",
+      stderr: "piped",
+    }).spawn();
+  } catch (error) {
+    options.capability?.[Symbol.dispose]();
+    throw error;
+  }
   const status = child.status;
+  void status.finally(() => options.capability?.[Symbol.dispose]());
   const temporary = options.request && options.input && typeof options.input === "object" &&
     "persist" in options.input && options.input.persist === false;
   if (temporary) {
@@ -205,10 +197,18 @@ export async function runAgent(options: {
   );
   let result: unknown;
   let caught: unknown;
+  let eof = false;
   try {
     for await (
       const message of decode(
-        child.stdout.pipeThrough(new TransformStream<Uint8Array, Uint8Array>(), { signal }),
+        child.stdout.pipeThrough(
+          new TransformStream<Uint8Array, Uint8Array>({
+            flush() {
+              eof = true;
+            },
+          }),
+          { signal },
+        ),
         agent.limits.frameBytes,
       )
     ) {
@@ -242,7 +242,26 @@ export async function runAgent(options: {
     }
     return result;
   } catch (error) {
-    caught = signal.aborted ? signal.reason : error;
+    caught = error;
+    if (!signal.aborted && eof && !(error instanceof AgentError)) {
+      const stopped = Promise.withResolvers<never>();
+      const abort = () => stopped.reject(signal.reason);
+      signal.addEventListener("abort", abort, { once: true });
+      try {
+        signal.throwIfAborted();
+        const exit = await Promise.race([status, stopped.promise]);
+        if (!exit.success) {
+          caught = new AgentError("ProcessFailure", `Janet exited ${exit.code}`, undefined, {
+            cause: diagnostic(error),
+          });
+        }
+      } catch (failure) {
+        caught = failure;
+      } finally {
+        signal.removeEventListener("abort", abort);
+      }
+    }
+    if (signal.aborted) caught = signal.reason;
   } finally {
     clearTimeout(admission);
     failure.abort();
