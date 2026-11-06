@@ -57,6 +57,11 @@ Durable deliveries have stable keys, dispatch timestamps and optional Discord me
 reconcile interrupted creation calls. An attempt without a receipt is uncertain and is not blindly resent. Execution
 completion does not imply Discord delivery completion. Delivery errors remain inspectable.
 
+Committed staging wakes channel-local delivery drains. Channels deliver concurrently; each drain keeps queued source and
+result messages ordered and includes newly staged work before stopping. Results reply to their source message using its
+retained Discord receipt. Tool errors are fenced JSON with the original diagnostic. Capability calls and presentation
+delivery share a REST rate-limit owner per bot application.
+
 Temporary inputs, request metadata, outcomes, diagnostics, presentation and receipts stay in the owner's RAM ledgers.
 Source execution also uses RAM. Losing an owner may lose the session; restart neither recovers nor queues it from disk.
 External messages and other explicit external effects are not undone or made temporary. RAM ledgers have a page ceiling

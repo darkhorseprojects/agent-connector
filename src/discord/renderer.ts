@@ -10,6 +10,8 @@ const Frame = z.strictObject({
   store: z.string().min(1),
   agent: z.string().min(1),
   request: z.string().min(1),
+  call: z.string().min(1).nullable(),
+  reply: Id.nullable(),
   parent: Id.nullable(),
   status: z.string(),
   world: z.string(),
@@ -27,6 +29,7 @@ export function render(value: unknown) {
   const footer = "-# " + [
     `${frame.agent.split(/[\\/]/).at(-1)} · task ${frame.task}`,
     `${frame.kind} ${frame.persist ? "#" : "local "}${point}`,
+    frame.call && `call ${frame.call}`,
     frame.status !== "done" && frame.status !== "complete" && frame.status,
     deriveThreadTitle(frame.world, 48).replace(/[\\`*_~|[\]<>]/g, "\\$&"),
     !frame.persist && "temporary",
@@ -42,11 +45,13 @@ export function render(value: unknown) {
         agent: frame.agent,
         request: frame.request,
         task: frame.task,
+        call: frame.call,
         kind: frame.kind,
         event: point,
         sequence: index === parts.length - 1 ? frame.sequence : undefined,
       },
       persistent: frame.persist,
+      reply: frame.reply ?? undefined,
     })),
   };
 }

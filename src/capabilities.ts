@@ -1,3 +1,5 @@
+import { API } from "@discordjs/core/http-only";
+import { REST } from "@discordjs/rest";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { ByteSliceStream } from "@std/streams/byte-slice-stream";
@@ -6,6 +8,7 @@ import { parseConfig } from "./config.ts";
 import { Admission, diagnostic, Outcome, runAgent } from "./agent.ts";
 import { configureInstance } from "./instance.ts";
 import { loadCredential } from "./discord/credentials.ts";
+import { discord } from "./discord/capability.ts";
 import { Store } from "./store.ts";
 
 const Call = z.strictObject({
@@ -19,11 +22,13 @@ export class Capabilities {
   readonly #scopes = new Map<string, { store: Store; id: string; credentials: string }>();
   readonly #owners = new Map<string, Store>();
   readonly #peers = new Map<string, Store>();
+  readonly #discord = new Map<string, API>();
   readonly #server: Deno.HttpServer<Deno.NetAddr>;
   readonly #stop = new AbortController();
   readonly #workers = new Set<Promise<void>>();
 
-  constructor() {
+  constructor(application: string, api: API) {
+    this.#discord.set(application, api);
     this.#server = Deno.serve(
       { hostname: "127.0.0.1", port: 0, signal: this.#stop.signal, onListen() {} },
       async (request) => {
@@ -139,13 +144,14 @@ export class Capabilities {
       } else if (target === "discord") {
         const credential = await loadCredential(credentials);
         if (credential.application !== context.application) throw new Error("Capability application changed");
-        const [{ REST }, { API }, { discord }] = await Promise.all([
-          import("@discordjs/rest"),
-          import("@discordjs/core/http-only"),
-          import("./discord/capability.ts"),
-        ]);
+        let api = this.#discord.get(credential.application);
+        if (!api) {
+          api = new API(new REST({ version: "10" }));
+          this.#discord.set(credential.application, api);
+        }
+        api.rest.setToken(credential.token);
         value = await discord(
-          new API(new REST({ version: "10" }).setToken(credential.token)),
+          api,
           origin,
           args[0],
           store,

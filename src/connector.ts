@@ -59,7 +59,6 @@ export async function runConnector({ token, config, commands }: {
 }) {
   using store = new Store(config, true);
   using temporary = new Store(config, false);
-  await using capabilities = new Capabilities();
   using lock = await Deno.open(join(config.directory, ".agc", "connector.lock"), {
     create: true,
     write: true,
@@ -68,6 +67,7 @@ export async function runConnector({ token, config, commands }: {
   if (!await lock.tryLock(true)) throw new Error("Connector is already running for this instance");
   const rest = new REST({ version: "10" }).setToken(token);
   const api = new API(rest);
+  await using capabilities = new Capabilities(config.identity.application, api);
   const gateway = new WebSocketManager({
     token,
     rest,
@@ -78,7 +78,6 @@ export async function runConnector({ token, config, commands }: {
   const observations = new Map<string, { abort: boolean; controller: AbortController; store: Store }>();
   const sessions = new Map<string, Record<string, unknown>>();
   const retryAt = new Map<string, number>();
-  let delivering = false;
 
   const observe = (key: string, abort = false, timeout = config.limits.observation_ms, ledger = store) => {
     observations.get(key)?.controller.abort();
@@ -119,17 +118,14 @@ export async function runConnector({ token, config, commands }: {
     }
   };
 
+  const deliver = () => {
+    void Promise.all([store.flush(api), temporary.flush(api)])
+      .catch((error) => console.error(formatDiagnostic(diagnostic(error))));
+  };
+  store.addEventListener("delivery", deliver);
+  temporary.addEventListener("delivery", deliver);
   setInterval(drain, 250);
-  setInterval(() => {
-    if (delivering) return;
-    delivering = true;
-    void Promise.all([store.flush(api), temporary.flush(api)]).catch((error) =>
-      console.error(formatDiagnostic(diagnostic(error)))
-    )
-      .finally(() => {
-        delivering = false;
-      });
-  }, 250);
+  setInterval(deliver, 250);
 
   const receive = async (
     source:
@@ -469,6 +465,7 @@ export async function runConnector({ token, config, commands }: {
   gateway.on(WebSocketShardEvents.Ready, (data) => {
     console.log(`Connected as ${data.user.username}`);
     drain();
+    deliver();
   });
   gateway.on(WebSocketShardEvents.Resumed, drain);
   await gateway.connect();
@@ -678,13 +675,15 @@ export async function execute(
     }
     store.event(admission.id, "failure", { stage, code: failure.code }, failure);
     console.error(formatDiagnostic(failure, admission.id, stage));
-    store.stage(admission.id, [{
-      key: `${admission.id}:failure`,
-      content: `${
-        formatDiagnostic({ code: failure.code, message: failure.message }).slice(0, 1200)
-      }\n-# incident ${admission.id}`,
-      persistent: admission.persistent,
-    }], context.channel);
+    store.stage(
+      admission.id,
+      splitDiscordMessages(JSON.stringify({ error: failure }, null, 2), 1800, "json").map((part, index) => ({
+        key: `${admission.id}:failure:${index}`,
+        content: `${part.content}\n-# incident ${admission.id}`,
+        persistent: admission.persistent,
+      })),
+      context.channel,
+    );
   } finally {
     typing.abort();
   }

@@ -1,6 +1,6 @@
 (import connector/discord :as host)
 
-(defn context "(discord/context) returns the current Discord context." []
+(defn context "(discord/context) returns :message (inquiry message ID), :channel, :member and other Discord context fields." []
   (host/invoke {:type "context"}))
 
 (defn list-messages "(discord/list-messages &opt limit before) lists messages; limit defaults to 20." [&opt limit before]

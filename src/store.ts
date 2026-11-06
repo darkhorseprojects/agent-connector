@@ -43,12 +43,23 @@ export type Delivery = {
   key: string;
   persistent?: boolean;
   mentions?: boolean;
-  presentation?: { agent: string; request: string; task: number; kind: string; event: number; sequence?: number };
+  reply?: number;
+  presentation?: {
+    agent: string;
+    request: string;
+    task: number;
+    call: string | null;
+    kind: string;
+    event: number;
+    sequence?: number;
+  };
 };
 
-export class Store {
+export class Store extends EventTarget {
   readonly #sql: SQLTagStore;
+  readonly #delivering = new Set<string>();
   constructor(public config: ReturnType<typeof parseConfig>, readonly persistent: boolean) {
+    super();
     const state = join(config.directory, ".agc");
     if (persistent) Deno.mkdirSync(state, { recursive: true, mode: 0o700 });
     const path = join(state, "requests.db");
@@ -225,6 +236,7 @@ export class Store {
   stage(request: string, messages: readonly Delivery[], channel: string): void {
     const admission = this.request(request);
     if (!admission) throw new Error("Request unavailable");
+    let staged = false;
     for (const message of messages) {
       if (message.persistent !== undefined && message.persistent !== this.persistent) {
         throw new Error("Presentation persistence differs from its owner");
@@ -239,7 +251,9 @@ export class Store {
       const count = Number(this.#sql.get`SELECT count(*) n FROM deliveries WHERE request=${request}`!.n);
       if (maximum && count >= maximum) throw new Error("Output message limit exhausted");
       this.#sql.run`INSERT INTO deliveries(request,key,data) VALUES(${request},${message.key},${data})`;
+      staged = true;
     }
+    if (staged) queueMicrotask(() => this.dispatchEvent(new Event("delivery")));
   }
 
   async deliver(
@@ -270,12 +284,21 @@ export class Store {
         if (authority.facts.abort_requested || authority.facts.cancelled) throw new Error("Delivery authority revoked");
         const payload = JSON.parse(sent!.data as string);
         const content = payload.content;
+        const source = payload.reply === undefined ? undefined : this.#sql.get`
+          SELECT message FROM deliveries WHERE request=${request}
+            AND json_extract(data,'$.presentation.kind')='task'
+            AND json_extract(data,'$.presentation.task')=${payload.reply}
+            AND message IS NOT NULL ORDER BY rowid DESC LIMIT 1`;
+        if (payload.reply !== undefined && !source) {
+          throw new Error("Originating tool message has no delivery receipt");
+        }
         const row = this.#sql.get`UPDATE deliveries SET attempted_at=${Date.now()}
           WHERE request=${request} AND key=${message.key} AND attempted_at IS NULL RETURNING key`;
         if (!row) throw new Error(`Ambiguous delivery ${message.key}; inspect before repeating`);
         const receipt = await api.channels.createMessage(payload.channel, {
           content,
-          allowed_mentions: { parse: payload.mentions ? [AllowedMentionsTypes.User] : [] },
+          allowed_mentions: { parse: payload.mentions ? [AllowedMentionsTypes.User] : [], replied_user: false },
+          message_reference: source ? { message_id: source.message as string, fail_if_not_exists: true } : undefined,
         }, { signal });
         this.#sql.run`UPDATE deliveries SET message=${receipt.id} WHERE request=${request} AND key=${message.key}`;
         receipts.push(receipt.id);
@@ -290,20 +313,35 @@ export class Store {
   }
 
   async flush(api: API): Promise<void> {
-    for (
-      const row of this.#sql
-        .all`SELECT request,key,data FROM deliveries WHERE attempted_at IS NULL AND error IS NULL ORDER BY rowid`
-    ) {
-      const payload = JSON.parse(row.data as string);
-      const request = row.request as string;
-      const key = row.key as string;
-      const message = { ...payload, key } as Delivery;
+    const channels = this.#sql.all`SELECT DISTINCT json_extract(data,'$.channel') channel
+      FROM deliveries WHERE attempted_at IS NULL AND error IS NULL`;
+    await Promise.all(channels.map(async (row) => {
+      const channel = row.channel as string;
+      if (this.#delivering.has(channel)) return;
+      this.#delivering.add(channel);
       try {
-        await this.deliver(request, [message], payload.channel, api, AbortSignal.timeout(this.config.limits.stop_ms));
-      } catch (error) {
-        console.error(error);
+        while (true) {
+          const next = this.#sql.get`SELECT request,data FROM deliveries
+            WHERE attempted_at IS NULL AND error IS NULL AND json_extract(data,'$.channel')=${channel}
+            ORDER BY rowid LIMIT 1`;
+          if (!next) break;
+          const message = JSON.parse(next.data as string);
+          try {
+            await this.deliver(
+              next.request as string,
+              [message],
+              channel,
+              api,
+              AbortSignal.timeout(this.config.limits.stop_ms),
+            );
+          } catch (error) {
+            console.error(error);
+          }
+        }
+      } finally {
+        this.#delivering.delete(channel);
       }
-    }
+    }));
   }
 
   request(id: string): Request | undefined {
