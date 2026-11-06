@@ -267,7 +267,7 @@ export async function runConnector({ token, config, commands }: {
         ) {
           throw new Error("Inspection exceeds rpc_bytes; increase the configured limit.");
         }
-        const messages = action === "world" ? splitDiscordMessages(text, 2000 - summary.length - 1, "json") : [];
+        const messages = action === "world" ? splitDiscordMessages(text, 2000 - summary.length - 1, "clojure") : [];
         await api.interactions.editReply(source.application_id, source.token, {
           content: summary + (action === "world" ? `\n${messages.shift()!.content}` : ""),
           files,
