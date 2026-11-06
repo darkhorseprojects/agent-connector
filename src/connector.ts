@@ -509,7 +509,7 @@ export async function execute(
       return;
     }
     if (abort) {
-      const receipt = z.object({ task: Id.nullable(), state: z.enum(["cancelled", "completed"]) }).parse(
+      const receipt = z.object({ script: Id.nullable(), state: z.enum(["cancelled", "completed"]) }).parse(
         await runAgent({
           ...invocation,
           input: { request: admission.id, reason: "requested by the caller" },
@@ -640,7 +640,7 @@ export async function execute(
       }),
     );
     const accepted = store.request(admission.id)!.facts.application_accepted;
-    if (!accepted || accepted.task !== value.task || accepted.store !== value.store) {
+    if (!accepted || accepted.task !== value.script || accepted.store !== value.store) {
       throw new Error("Execution outcome does not match admission");
     }
     store.event(admission.id, "delivered");

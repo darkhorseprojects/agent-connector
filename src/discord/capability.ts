@@ -47,7 +47,10 @@ export async function discord(
       return messages.map((message) => ({ ...message, presentation: provenance.get(message.id) }));
     }
     case "getMessage": {
-      const message = await api.channels.getMessage(context.channel, request.message, { signal });
+      const channel = request.message === context.message && context.messageChannel
+        ? context.messageChannel
+        : context.channel;
+      const message = await api.channels.getMessage(channel, request.message, { signal });
       return { ...message, presentation: store.provenance([message.id], directories).get(message.id) };
     }
     case "createMessage": {

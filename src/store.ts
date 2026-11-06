@@ -2,7 +2,7 @@ import { DatabaseSync, type SQLTagStore } from "node:sqlite";
 import { AllowedMentionsTypes } from "discord-api-types/v10";
 import type { API } from "@discordjs/core/http-only";
 import { join } from "node:path";
-import { Admission, AgentError, type Diagnostic, diagnostic } from "./agent.ts";
+import { Admission, AgentError, type Diagnostic, diagnostic, Outcome } from "./agent.ts";
 import { type InvocationContext, type Overrides, type parseConfig } from "./config.ts";
 import { selectPolicy } from "./route.ts";
 import { render } from "./discord/renderer.ts";
@@ -12,7 +12,7 @@ export type Facts = Partial<{
   invocation_attempted: Record<string, never>;
   application_accepted: { task: number; store: string };
   abort_requested: { replacement?: string; member?: string };
-  cancelled: { task?: number | null; state?: "cancelled" | "completed" };
+  cancelled: { script?: number | null; state?: "cancelled" | "completed" };
   delivered: Record<string, never>;
   observation_detached: Record<string, never>;
   observation_lost: Record<string, never>;
@@ -47,7 +47,7 @@ export type Delivery = {
   presentation?: {
     agent: string;
     request: string;
-    task: number;
+    script: number | null;
     call: string | null;
     kind: string;
     event: number;
@@ -211,9 +211,18 @@ export class Store extends EventTarget {
       const accepted = this.request(request)?.facts.application_accepted;
       if (
         receipt.request !== request || receipt.persist !== this.request(request)?.persistent ||
-        accepted && (accepted.task !== receipt.task || accepted.store !== receipt.store)
+        accepted && (accepted.task !== receipt.script || accepted.store !== receipt.store)
       ) throw new AgentError("InvalidAdmission", "Execution admission changed");
-      if (!accepted) this.event(request, "application_accepted", { task: receipt.task, store: receipt.store });
+      if (!accepted) this.event(request, "application_accepted", { task: receipt.script, store: receipt.store });
+      return;
+    }
+    if (value && typeof value === "object" && "type" in value && value.type === "outcome") {
+      const outcome = Outcome.parse(value);
+      const accepted = this.request(request)?.facts.application_accepted;
+      if (!accepted || accepted.task !== outcome.script || accepted.store !== outcome.store) {
+        throw new AgentError("InvalidOutcome", "Execution outcome does not match admission");
+      }
+      if (!this.persistent) this.event(request, "outcome", outcome);
       return;
     }
     const { frame, messages } = render(value);
@@ -286,9 +295,9 @@ export class Store extends EventTarget {
         const content = payload.content;
         const source = payload.reply === undefined ? undefined : this.#sql.get`
           SELECT message FROM deliveries WHERE request=${request}
-            AND json_extract(data,'$.presentation.kind')='task'
-            AND json_extract(data,'$.presentation.task')=${payload.reply}
-            AND message IS NOT NULL ORDER BY rowid DESC LIMIT 1`;
+            AND json_extract(data,'$.presentation.kind')='script'
+            AND json_extract(data,'$.presentation.event')=${payload.reply}
+            AND message IS NOT NULL ORDER BY rowid LIMIT 1`;
         if (payload.reply !== undefined && !source) {
           throw new Error("Originating tool message has no delivery receipt");
         }

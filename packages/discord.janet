@@ -9,6 +9,9 @@
 (defn get-message "(discord/get-message id) returns a message with provenance." [id]
   (host/invoke {:type "getMessage" :message id}))
 
+(defn receipt "(discord/receipt operation) reads this request's committed delivery receipt for an original operation identity." [operation]
+  (host/receipt operation))
+
 (defn create-message "(discord/create-message text) sends text to the current channel." [text]
   (host/invoke {:type "createMessage" :content text}))
 

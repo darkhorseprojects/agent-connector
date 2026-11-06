@@ -21,9 +21,10 @@ separately.
 ## Execution and recovery
 
 Connector records durable requests before invoking self. An admission event identifies accepted work; committed
-presentation and the final outcome follow. Persistent reattachment uses the same request identity, store and observation
-cursor. Source-process loss leaves durable observation open for reattachment. A committed execution failure is not
-retried. Zinc workflows resume stages; ordinary scripts report interruption rather than rerunning their source.
+presentation and outcomes follow. A committed root outcome can arrive before the source invocation ends: independent
+fibers and effects keep running. Persistent reattachment uses the same request identity, store and observation cursor.
+Source-process loss leaves durable observation open for reattachment. Zinc reports interrupted continuations and
+ambiguous effects to the model, which inspects evidence and continues remaining work without replaying original source.
 
 Observation loss does not cancel the source executor. Connector stages presentation and its cursor in one transaction.
 Discord delivery runs separately. concurrency bounds unattached observations; pending_requests bounds open user
@@ -48,8 +49,11 @@ guarantee compatibility with arbitrary capability-contract changes. Local Zinc r
 invocation. Stop active work before changing local execution grants; new invocations receive the new configuration.
 
 Credentials stay in the platform keyring or configured provider helper/environment. Peer calls require reciprocal trust,
-matching persistence and both code grants for code/stage input. A peer's temporary grant must match a temporary caller;
-delegation cannot change persistence. Peer handles identify independently admitted work.
+matching persistence and both code grants for code input. A peer's temporary grant must match a temporary caller;
+delegation cannot change persistence. Peer calls return committed root outcomes, not admission receipts, while
+observation continues independently for remaining execution. Retries reattach to the same deterministic peer request.
+Peer status inspects work by its original operation identity. A Discord receipt lookup likewise accepts the original
+operation identity.
 
 ## Delivery and temporary work
 
@@ -59,8 +63,10 @@ completion does not imply Discord delivery completion. Delivery errors remain in
 
 Committed staging wakes channel-local delivery drains. Channels deliver concurrently; each drain keeps queued source and
 result messages ordered and includes newly staged work before stopping. Results reply to their source message using its
-retained Discord receipt. Tool errors are fenced JSON with the original diagnostic. Capability calls and presentation
-delivery share a REST rate-limit owner per bot application.
+retained Discord receipt. Exact Janet source uses clojure fences; root returns, output and individual effect results use
+code fences, including empty-string results. Reasoning remains quoted and footers retain source/call/event metadata.
+Tool errors are fenced JSON with the original diagnostic. Capability calls and presentation delivery share a REST
+rate-limit owner per bot application.
 
 Temporary inputs, request metadata, outcomes, diagnostics, presentation and receipts stay in the owner's RAM ledgers.
 Source execution also uses RAM. Losing an owner may lose the session; restart neither recovers nor queues it from disk.

@@ -20,21 +20,21 @@ export const DiagnosticSchema = z.object({
 });
 export const Admission = z.strictObject({
   type: z.literal("admission"),
-  task: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+  script: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
   store: z.string().min(1),
   request: z.string().min(1),
   persist: z.boolean(),
 });
 export const Outcome = z.discriminatedUnion("state", [
   z.object({
-    task: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+    script: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
     store: z.string().min(1),
     state: z.literal("done"),
     value: z.unknown(),
     error: DiagnosticSchema.optional(),
   }),
   z.object({
-    task: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+    script: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
     store: z.string().min(1),
     state: z.enum(["failed", "cancelled"]),
     value: z.unknown().optional(),
@@ -129,7 +129,10 @@ export async function runAgent(options: {
         ? { invoke: "Connector-authorized Discord operations.", receipt: "Read a committed Discord delivery receipt." }
         : target === "connector/exa" || target === "connector/tinyfish"
         ? { search: "Connector-authorized search.", fetch: "Connector-authorized retrieval." }
-        : { self: "Admit peer work and return its handle.", status: "Read a peer's committed task status." },
+        : {
+          self: "Execute independent peer work and return its committed root outcome.",
+          status: "Inspect peer work by its original operation identity.",
+        },
     };
   }
   options.signal?.throwIfAborted();
@@ -139,7 +142,7 @@ export async function runAgent(options: {
     method: options.entry ?? "self",
     params: {
       input: options.expires != null && (options.entry ?? "self") === "self" && input &&
-          typeof input === "object" && ["text", "code", "stages"].some((key) => key in input)
+          typeof input === "object" && ["text", "code"].some((key) => key in input)
         ? { ...input, deadline: options.expires / 1000 }
         : input ?? {},
       config,

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { ByteSliceStream } from "@std/streams/byte-slice-stream";
 import { z } from "zod";
 import { parseConfig } from "./config.ts";
-import { Admission, diagnostic, Outcome, runAgent } from "./agent.ts";
+import { diagnostic, Outcome, runAgent } from "./agent.ts";
 import { configureInstance } from "./instance.ts";
 import { loadCredential } from "./discord/credentials.ts";
 import { discord } from "./discord/capability.ts";
@@ -109,7 +109,7 @@ export class Capabilities {
     const { target, method: name, arguments: args, operation } = call;
     const provider = target === "connector/exa" ? "exa" : target === "connector/tinyfish" ? "tinyfish" : undefined;
     if (
-      args.length !== (name === "receipt" ? 0 : 1) ||
+      args.length !== 1 ||
       (provider
         ? !["search", "fetch"].includes(name)
         : target === "discord"
@@ -140,7 +140,7 @@ export class Capabilities {
         const { webRequest } = await import("./web.ts");
         value = await webRequest(provider, name, args[0], config.limits, signal);
       } else if (target === "discord" && name === "receipt") {
-        value = store.receipt(id, operation);
+        value = store.receipt(id, z.string().min(1).parse(args[0]));
       } else if (target === "discord") {
         const credential = await loadCredential(credentials);
         if (credential.application !== context.application) throw new Error("Capability application changed");
@@ -184,36 +184,33 @@ export class Capabilities {
         }
         targetStore.config = configured;
         if (name === "status") {
-          const handle = z.object({
-            agent: z.literal(path),
-            request: z.string(),
-            store: z.string(),
-            persist: z.literal(origin.persistent),
-          }).parse(args[0]);
-          const admission = targetStore.authorize(handle.request, false, configured);
-          if (
-            admission.context.caller?.agent !== directory || admission.context.caller.request !== id ||
-            admission.facts.application_accepted?.store !== handle.store
-          ) throw new Error("Peer task belongs to a different caller or store");
-          value = origin.persistent
-            ? await runAgent({
-              agent,
-              context: admission.context,
-              entry: "status",
-              input: { request: handle.request, store: handle.store },
-              signal,
-            })
-            : targetStore.last(handle.request, "outcome") ?? { state: "pending" };
+          const original = z.string().min(1).parse(args[0]);
+          const request = createHash("sha256").update(JSON.stringify([id, original, target])).digest("hex");
+          const recorded = targetStore.request(request);
+          if (!recorded) value = { state: "unknown" };
+          else {
+            const admission = targetStore.authorize(request, false, configured);
+            if (admission.context.caller?.agent !== directory || admission.context.caller.request !== id) {
+              throw new Error("Peer execution belongs to a different caller");
+            }
+            value = origin.persistent && admission.facts.application_accepted
+              ? await runAgent({
+                agent,
+                context: admission.context,
+                entry: "status",
+                input: { request, store: admission.facts.application_accepted.store },
+                signal,
+              })
+              : targetStore.last(request, "outcome") ?? { state: "pending" };
+          }
         } else {
           const input = z.strictObject({
             text: z.string().min(1).optional(),
             code: z.string().min(1).optional(),
-            stages: z.array(z.unknown()).optional(),
           })
-            .refine((input) =>
-              [input.text, input.code, input.stages].filter((value) => value !== undefined).length === 1
-            ).parse(args[0]);
-          if ((input.code || input.stages) && (!peer.code || !reciprocal.code)) {
+            .refine((input) => [input.text, input.code].filter((value) => value !== undefined).length === 1)
+            .parse(args[0]);
+          if (input.code && (!peer.code || !reciprocal.code)) {
             throw new Error("Peer code execution is not granted");
           }
           const credential = await loadCredential(credentials);
@@ -232,45 +229,42 @@ export class Capabilities {
             source: { view: "agent", replace: false, createThread: false },
           }, `peer:${request}`);
           const admission = targetStore.authorize(request, false, configured);
-          if (admission.facts.application_accepted) {
-            value = {
-              type: "admission",
-              agent: path,
-              request,
-              persist: origin.persistent,
-              ...admission.facts.application_accepted,
-            };
-          } else {
+          const completed = targetStore.last<z.infer<typeof Outcome>>(request, "outcome");
+          if (completed) value = { agent: path, request, persist: origin.persistent, ...completed };
+          else {
             if (admission.facts.invocation_attempted && !origin.persistent) {
-              throw new Error("Temporary peer admission cannot be replayed");
+              throw new Error("Temporary peer execution cannot be reattached");
             }
             targetStore.event(request, "invocation_attempted");
-            const accepted = Promise.withResolvers<z.infer<typeof Admission>>();
+            const returned = Promise.withResolvers<z.infer<typeof Outcome>>();
             const ledger = targetStore;
             const worker = runAgent({
               agent,
               context: admission.context,
-              input: JSON.parse(admission.input),
+              input: admission.facts.application_accepted ? { request } : JSON.parse(admission.input),
+              store: admission.facts.application_accepted?.store,
               request,
               capability: this.grant(ledger, request, origin.persistent ? path : credentials),
               signal: this.#stop.signal,
               expires: admission.grantExpiresAt,
               observe: (event) => {
-                if (event.type !== "output") return;
-                if (
-                  event.value && typeof event.value === "object" && "type" in event.value &&
-                  event.value.type === "admission"
-                ) {
+                if (event.type !== "output" || !event.value || typeof event.value !== "object") return;
+                if ("type" in event.value && ["admission", "outcome"].includes(String(event.value.type))) {
                   ledger.present(request, event.value);
-                  accepted.resolve(Admission.parse(event.value));
+                  if (event.value.type === "outcome") returned.resolve(Outcome.parse(event.value));
                 }
               },
             }).then((result) => {
               const outcome = Outcome.parse(result);
+              const accepted = ledger.request(request)?.facts.application_accepted;
+              if (!accepted || accepted.task !== outcome.script || accepted.store !== outcome.store) {
+                throw new Error("Peer outcome does not match admission");
+              }
+              returned.resolve(outcome);
               if (!origin.persistent) ledger.event(request, "outcome", outcome);
               ledger.event(request, "delivered");
             }).catch((error) => {
-              accepted.reject(error);
+              returned.reject(error);
               if (this.#stop.signal.aborted) return;
               const failure = diagnostic(error);
               ledger.event(request, "diagnostic", { ...failure, level: "error" });
@@ -280,7 +274,7 @@ export class Capabilities {
               console.error(error);
             }).finally(() => this.#workers.delete(worker));
             this.#workers.add(worker);
-            value = { agent: path, ...await accepted.promise };
+            value = { agent: path, request, persist: origin.persistent, ...await returned.promise };
           }
         }
       }
