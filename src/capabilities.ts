@@ -274,7 +274,20 @@ export class Capabilities {
               console.error(error);
             }).finally(() => this.#workers.delete(worker));
             this.#workers.add(worker);
-            value = { agent: path, request, persist: origin.persistent, ...await returned.promise };
+            const stopped = Promise.withResolvers<never>();
+            const abort = () => stopped.reject(signal.reason);
+            signal.addEventListener("abort", abort, { once: true });
+            try {
+              if (signal.aborted) abort();
+              value = {
+                agent: path,
+                request,
+                persist: origin.persistent,
+                ...await Promise.race([returned.promise, stopped.promise]),
+              };
+            } finally {
+              signal.removeEventListener("abort", abort);
+            }
           }
         }
       }

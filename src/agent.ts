@@ -278,6 +278,7 @@ export async function runAgent(options: {
     child.unref();
     await Promise.all([writing, logs]);
   }
+  if (caught instanceof AgentError) throw caught;
   const value = diagnostic(caught);
   throw new AgentError(
     value.code,
