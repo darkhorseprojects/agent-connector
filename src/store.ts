@@ -43,7 +43,6 @@ export type Delivery = {
   key: string;
   persistent?: boolean;
   mentions?: boolean;
-  reply?: number;
   presentation?: {
     agent: string;
     request: string;
@@ -139,15 +138,6 @@ export class Store extends EventTarget {
       }
       this.#sql.run`INSERT INTO requests(id,input_key,admission,input)
         VALUES(${id},${key},${JSON.stringify(snapshot)},${bytes})`;
-      if (source.replace) {
-        for (const previous of this.open(context)) {
-          if (
-            previous.id !== id && !previous.facts.abort_requested &&
-            (previous.source.replace || previous.facts.preparation_started) &&
-            BigInt(previous.context.message) < BigInt(context.message)
-          ) this.event(previous.id, "abort_requested", { replacement: id });
-        }
-      }
       this.#sql.db.exec("COMMIT");
     } catch (error) {
       this.#sql.db.exec("ROLLBACK");
@@ -270,7 +260,7 @@ export class Store extends EventTarget {
     messages: readonly Delivery[],
     channel: string,
     api: API,
-    signal: AbortSignal,
+    signal?: AbortSignal,
   ): Promise<string[]> {
     this.#sql.db.exec("BEGIN IMMEDIATE");
     try {
@@ -287,27 +277,20 @@ export class Store extends EventTarget {
         receipts.push(sent.message as string);
         continue;
       }
-      signal.throwIfAborted();
+      signal?.throwIfAborted();
       try {
         const authority = this.authorize(request, false);
-        if (authority.facts.abort_requested || authority.facts.cancelled) throw new Error("Delivery authority revoked");
+        if (authority.facts.abort_requested || authority.facts.cancelled) {
+          throw new AgentError("DeliveryRevoked", "Delivery authority revoked");
+        }
         const payload = JSON.parse(sent!.data as string);
         const content = payload.content;
-        const source = payload.reply === undefined ? undefined : this.#sql.get`
-          SELECT message FROM deliveries WHERE request=${request}
-            AND json_extract(data,'$.presentation.kind')='script'
-            AND json_extract(data,'$.presentation.event')=${payload.reply}
-            AND message IS NOT NULL ORDER BY rowid LIMIT 1`;
-        if (payload.reply !== undefined && !source) {
-          throw new Error("Originating tool message has no delivery receipt");
-        }
         const row = this.#sql.get`UPDATE deliveries SET attempted_at=${Date.now()}
           WHERE request=${request} AND key=${message.key} AND attempted_at IS NULL RETURNING key`;
         if (!row) throw new Error(`Ambiguous delivery ${message.key}; inspect before repeating`);
         const receipt = await api.channels.createMessage(payload.channel, {
           content,
           allowed_mentions: { parse: payload.mentions ? [AllowedMentionsTypes.User] : [], replied_user: false },
-          message_reference: source ? { message_id: source.message as string, fail_if_not_exists: true } : undefined,
         }, { signal });
         this.#sql.run`UPDATE deliveries SET message=${receipt.id} WHERE request=${request} AND key=${message.key}`;
         receipts.push(receipt.id);
@@ -336,15 +319,9 @@ export class Store extends EventTarget {
           if (!next) break;
           const message = JSON.parse(next.data as string);
           try {
-            await this.deliver(
-              next.request as string,
-              [message],
-              channel,
-              api,
-              AbortSignal.timeout(this.config.limits.stop_ms),
-            );
+            await this.deliver(next.request as string, [message], channel, api);
           } catch (error) {
-            console.error(error);
+            if (!(error instanceof AgentError && error.code === "DeliveryRevoked")) console.error(error);
           }
         }
       } finally {
@@ -375,6 +352,20 @@ export class Store extends EventTarget {
   prepare(id: string): boolean {
     return !!this.#sql.get`UPDATE requests SET facts=json_set(facts,'$.preparation_started',json('{}'))
       WHERE id=${id} AND json_type(facts,'$.preparation_started') IS NULL RETURNING id`;
+  }
+
+  latest(
+    context: Pick<InvocationContext, "policy" | "member" | "channel">,
+  ): { id: string; message: string } | undefined {
+    const row = this.#sql.get`SELECT id,json_extract(admission,'$.context.message') message FROM requests
+      WHERE json_extract(admission,'$.source.replace')=1
+        AND json_extract(admission,'$.context.policy')=${context.policy}
+        AND json_extract(admission,'$.context.member')=${context.member}
+        AND (json_extract(admission,'$.context.channel')=${context.channel}
+          OR json_extract(facts,'$.thread_ready.channel')=${context.channel})
+      ORDER BY length(json_extract(admission,'$.context.message')) DESC,
+        json_extract(admission,'$.context.message') DESC LIMIT 1`;
+    return row ? { id: row.id as string, message: row.message as string } : undefined;
   }
 
   open(

@@ -30,8 +30,10 @@ Observation loss does not cancel the source executor. Connector stages presentat
 Discord delivery runs separately. concurrency bounds unattached observations; pending_requests bounds open user
 requests. Queue capacity is shared by durable and temporary user requests.
 
-Messages and /agent replace earlier work in the lane. /queue add preserves it. /queue list and /abort manage requests.
-Abort does not undo effects. Failed cancellation requires an explicit retry.
+Messages and /agent replace unfinished normal requests and started queued requests in the same member/policy/channel
+lane. Discord message IDs fence late admissions across durable and temporary ledgers, including when the newer request
+has completed. /queue add does not replace existing requests. /queue list and /abort manage requests. Abort does not
+undo effects or retract delivered messages. Failed cancellation requires an explicit retry.
 
 ## Authority and capabilities
 
@@ -59,14 +61,16 @@ operation identity.
 
 Durable deliveries have stable keys, dispatch timestamps and optional Discord message receipts. Known receipts can
 reconcile interrupted creation calls. An attempt without a receipt is uncertain and is not blindly resent. Execution
-completion does not imply Discord delivery completion. Delivery errors remain inspectable.
+completion does not imply Discord delivery completion. The internal delivered fact records completed observation, not
+confirmed Discord delivery. Delivery errors remain inspectable.
 
 Committed staging wakes channel-local delivery drains. Channels deliver concurrently; each drain keeps queued source and
-result messages ordered and includes newly staged work before stopping. Results reply to their source message using its
-retained Discord receipt. Exact Janet source uses clojure fences; root returns, output and individual effect results use
-code fences, including empty-string results. Reasoning remains quoted and footers retain source/call/event metadata.
-Tool errors are fenced JSON with the original diagnostic. Capability calls and presentation delivery share a REST
-rate-limit owner per bot application.
+result messages ordered and includes newly staged work before stopping. Messages do not depend on source-message
+receipts. Exact Janet source uses clojure fences; root returns, output and effect receipts use code fences, including
+empty-string results. Complete effect values remain in Zinc history and model context. Reasoning remains quoted and
+footers retain source/call/event metadata. Tool errors are fenced JSON with the original diagnostic. Capability calls
+and presentation delivery share a REST rate-limit owner per bot application. stop_ms bounds cancellation, not delivery.
+REST network retries are disabled; rate-limit scheduling remains enabled.
 
 Temporary inputs, request metadata, outcomes, diagnostics, presentation and receipts stay in the owner's RAM ledgers.
 Source execution also uses RAM. Losing an owner may lose the session; restart neither recovers nor queues it from disk.

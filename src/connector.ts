@@ -65,7 +65,7 @@ export async function runConnector({ token, config, commands }: {
     mode: 0o600,
   });
   if (!await lock.tryLock(true)) throw new Error("Connector is already running for this instance");
-  const rest = new REST({ version: "10" }).setToken(token);
+  const rest = new REST({ version: "10", retries: 0 }).setToken(token);
   const api = new API(rest);
   await using capabilities = new Capabilities(config.identity.application, api);
   const gateway = new WebSocketManager({
@@ -391,14 +391,23 @@ export async function runConnector({ token, config, commands }: {
       },
     }, `${command ? "interaction" : "message"}:${config.identity.application}:${source.id}`);
     if (action !== "queue") {
+      let latest = { id: admitted, message: context.message };
       for (const owner of [store, temporary]) {
-        for (const previous of owner.open(context)) {
-          if (
-            previous.id !== admitted && !previous.facts.abort_requested &&
-            (previous.source.replace || previous.facts.preparation_started) &&
-            BigInt(previous.context.message) < BigInt(context.message)
-          ) {
-            owner.event(previous.id, "abort_requested", { replacement: admitted });
+        const candidate = owner.latest(context);
+        if (candidate && BigInt(candidate.message) > BigInt(latest.message)) latest = candidate;
+      }
+      if (latest.id !== admitted) {
+        ledger.event(admitted, "abort_requested", { replacement: latest.id });
+      } else {
+        for (const owner of [store, temporary]) {
+          for (const previous of owner.open(context)) {
+            if (
+              previous.id !== admitted && !previous.facts.abort_requested &&
+              (previous.source.replace || previous.facts.preparation_started) &&
+              BigInt(previous.context.message) < BigInt(context.message)
+            ) {
+              owner.event(previous.id, "abort_requested", { replacement: admitted });
+            }
           }
         }
       }

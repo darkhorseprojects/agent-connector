@@ -146,7 +146,7 @@ export class Capabilities {
         if (credential.application !== context.application) throw new Error("Capability application changed");
         let api = this.#discord.get(credential.application);
         if (!api) {
-          api = new API(new REST({ version: "10" }));
+          api = new API(new REST({ version: "10", retries: 0 }));
           this.#discord.set(credential.application, api);
         }
         api.rest.setToken(credential.token);

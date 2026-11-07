@@ -11,7 +11,6 @@ const Frame = z.strictObject({
   agent: z.string().min(1),
   request: z.string().min(1),
   call: z.string().min(1).nullable(),
-  reply: Id.nullable(),
   parent: Id.nullable(),
   status: z.string(),
   world: z.string(),
@@ -54,7 +53,6 @@ export function render(value: unknown) {
         sequence: index === parts.length - 1 ? frame.sequence : undefined,
       },
       persistent: frame.persist,
-      reply: frame.reply ?? undefined,
     })),
   };
 }
