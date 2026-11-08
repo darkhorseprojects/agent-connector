@@ -627,7 +627,15 @@ export async function execute(
       } else {
         stage = "message.stage";
         const frame = store.present(admission.id, event.value);
-        if (frame?.diagnostic) console.error(formatDiagnostic(frame.diagnostic, admission.id, "execution"));
+        if (frame?.diagnostic) {
+          console.error(
+            formatDiagnostic(
+              frame.diagnostic,
+              admission.id,
+              `execution event=${frame.sequence} owner=${frame.script ?? frame.root} kind=${frame.kind}`,
+            ),
+          );
+        }
         stage = "request.observe";
       }
     };
