@@ -79,6 +79,7 @@ agents:
           parameters:
             reasoning_format: deepseek
       chat: codex:gpt-5-codex
+      summary: { thinking: low }
       rerank: openrouter:YOUR_RERANK_MODEL
       thinking: low
 routes:
