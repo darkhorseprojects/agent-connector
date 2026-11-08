@@ -9,8 +9,8 @@ export type DiscordCredential = z.infer<typeof Credential>;
 const point = {
   type: 4 as const,
   name: "point",
-  description: "Model-admission event ID",
-  required: true,
+  description: "Event ID; omit for latest context, other events select the nearest related prompt",
+  required: false,
   min_value: 1,
 };
 export const inspections: Record<string, {

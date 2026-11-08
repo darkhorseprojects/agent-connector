@@ -240,7 +240,7 @@ export async function runConnector({ token, config, commands }: {
           entry: action,
           input: action === "world"
             ? { ...args, action: subcommand }
-            : { event: Id.parse(point), ...("mode" in args ? { mode: args.mode } : {}) },
+            : { ...(point === undefined ? {} : { event: point }), ...("mode" in args ? { mode: args.mode } : {}) },
           view: rewind ? "user" : "agent",
           signal: observing.signal,
         });
@@ -251,11 +251,11 @@ export async function runConnector({ token, config, commands }: {
         }).passthrough().parse(value);
         const data = new TextEncoder().encode(text);
         const files = action === "world" ? [] : [{
-          name: `${action}-${point}.md`,
+          name: `${action}-${Id.parse(result.event)}.md`,
           data,
           contentType: "text/markdown; charset=utf-8",
         }, {
-          name: `${action}-${point}.json`,
+          name: `${action}-${Id.parse(result.event)}.json`,
           data: new TextEncoder().encode(
             action === "render" ? result.request!.body : JSON.stringify(result, null, 2),
           ),
@@ -362,8 +362,15 @@ export async function runConnector({ token, config, commands }: {
       if (!policy.user?.members.includes(member)) throw new Error("Direct execution is not granted to you here.");
       if (attachments.length) throw new Error("Direct execution does not accept images.");
     }
+    const ledger = inputOptions.persist === false ? temporary : store;
+    const target = view === "user" && ledger.persistent
+      ? ledger.open(context).findLast((item) =>
+        item.source.view === "agent" && !item.abort && item.facts.application_accepted
+      )?.facts.application_accepted
+      : undefined;
     const input = {
       ...inputOptions,
+      ...(target ? { notify: target.task } : {}),
       ...(view === "user" ? { code } : {
         text: request.input || "Describe each attached image.",
         images: await loadImages(
@@ -373,7 +380,6 @@ export async function runConnector({ token, config, commands }: {
       }),
       at: new Date(command ? DiscordSnowflake.timestampFrom(source.id) : source.timestamp).toISOString(),
     };
-    const ledger = inputOptions.persist === false ? temporary : store;
     if (store.open().length + temporary.open().length >= config.limits.pending_requests) {
       throw new Error("Queue capacity exceeded");
     }
@@ -385,12 +391,12 @@ export async function runConnector({ token, config, commands }: {
       ),
       source: {
         view,
-        replace: action !== "queue",
+        replace: action !== "queue" && view === "agent",
         preferences: request.createThread ? preferences : undefined,
         createThread: request.createThread,
       },
     }, `${command ? "interaction" : "message"}:${config.identity.application}:${source.id}`);
-    if (action !== "queue") {
+    if (action !== "queue" && view === "agent") {
       let latest = { id: admitted, message: context.message };
       for (const owner of [store, temporary]) {
         const candidate = owner.latest(context);
@@ -403,6 +409,7 @@ export async function runConnector({ token, config, commands }: {
           for (const previous of owner.open(context)) {
             if (
               previous.id !== admitted && !previous.facts.abort_requested &&
+              previous.source.view === "agent" &&
               (previous.source.replace || previous.facts.preparation_started) &&
               BigInt(previous.context.message) < BigInt(context.message)
             ) {
