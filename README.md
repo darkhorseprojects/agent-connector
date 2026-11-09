@@ -20,6 +20,10 @@ separately.
 
 ## Execution and recovery
 
+The runtime owns ledger connections, request scheduling, source observation, capability scopes and temporary child
+handles. Discord and peer requests use the same execution path; concurrent peer retries share an active observation.
+Discord routing borrows runtime-owned ledgers, and read-only inspection does not take ownership of them.
+
 Connector records durable requests before invoking self. An admission event identifies accepted work; committed
 presentation and outcomes follow. A committed root outcome can arrive before the source invocation ends: independent
 fibers and effects keep running. Persistent reattachment uses the same request identity, store and observation cursor.

@@ -58,7 +58,7 @@ async function main(): Promise<void> {
         context: admission.context,
         entry: "diagnostics",
         input: { request: args[0] },
-      }) as typeof records;
+      }).result as typeof records;
       records.push(...errors);
       records.sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
     }
@@ -106,7 +106,7 @@ async function main(): Promise<void> {
   for (const [name, agent] of Object.entries(agents)) {
     if (command === "init") {
       if (!agent.initialize) throw new Error("application does not expose instance initialization");
-      await runAgent({ agent, entry: agent.initialize, input: {} });
+      await runAgent({ agent, entry: agent.initialize, input: {} }).result;
     }
     if (command === "check") console.log(`${name}: ${agent.module}`);
   }

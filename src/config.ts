@@ -85,7 +85,6 @@ export type Overrides = Readonly<Record<string, unknown>>;
 export type ConnectorConfig = Omit<ReturnType<typeof parseConfig>, "agents"> & {
   agents: Record<string, Agent>;
   identity: { application: string; bot: string };
-  credentialDirectory?: string;
 };
 export type InvocationContext = Readonly<{
   application: string;

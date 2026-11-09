@@ -7,8 +7,10 @@ import { runAgent } from "./agent.ts";
 export async function configureInstance(config: ReturnType<typeof parseConfig>, signal?: AbortSignal) {
   const agents: Record<string, import("./config.ts").Agent> = {};
   for (const [name, agent] of Object.entries(config.agents)) {
-    agents[name] = configureParameters(agent, await runAgent({ agent, entry: "describe", signal }));
-    if (agent.user) await runAgent({ agent: { ...agent, config: agent.user.config }, entry: "describe", signal });
+    agents[name] = configureParameters(agent, await runAgent({ agent, entry: "describe", signal }).result);
+    if (agent.user) {
+      await runAgent({ agent: { ...agent, config: agent.user.config }, entry: "describe", signal }).result;
+    }
   }
   return { ...config, agents };
 }

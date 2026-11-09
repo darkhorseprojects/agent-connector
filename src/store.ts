@@ -7,6 +7,9 @@ import { type InvocationContext, type Overrides, type parseConfig } from "./conf
 import { selectPolicy } from "./route.ts";
 import { render } from "./discord/renderer.ts";
 
+const layout = Deno.readTextFileSync(new URL("./store.sql", import.meta.url));
+const views = Deno.readTextFileSync(new URL("./store-views.sql", import.meta.url));
+
 export type Facts = Partial<{
   preparation_started: Record<string, never>;
   invocation_attempted: Record<string, never>;
@@ -16,7 +19,7 @@ export type Facts = Partial<{
   delivered: Record<string, never>;
   observation_detached: Record<string, never>;
   observation_lost: Record<string, never>;
-  failure: { stage?: string; code?: string };
+  failure: Partial<Diagnostic> & { stage?: string };
   thread_attempt: Record<string, never>;
   thread_ready: { channel: string };
   diagnostic: Diagnostic & { level: string };
@@ -74,28 +77,8 @@ export class Store extends EventTarget {
       if (this.#sql.get`SELECT name FROM sqlite_schema WHERE name='request_events'`) {
         throw new Error("incompatible Connector ledger; initialize fresh Connector state");
       }
-      db.exec(`
-        CREATE TABLE IF NOT EXISTS requests(
-          id TEXT PRIMARY KEY,input_key TEXT NOT NULL UNIQUE,
-          admission TEXT NOT NULL CHECK(json_valid(admission)),
-          input TEXT NOT NULL CHECK(json_valid(input)),
-          facts TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(facts)),
-          created_at TEXT NOT NULL DEFAULT(strftime('%Y-%m-%dT%H:%M:%fZ','now'))
-        ) STRICT;
-        CREATE TABLE IF NOT EXISTS deliveries(
-          request TEXT NOT NULL REFERENCES requests(id),key TEXT NOT NULL,
-          data TEXT NOT NULL CHECK(json_valid(data)),attempted_at INTEGER,message TEXT,
-          error TEXT CHECK(error IS NULL OR json_valid(error)),PRIMARY KEY(request,key)
-        ) STRICT;
-        CREATE UNIQUE INDEX IF NOT EXISTS delivery_message ON deliveries(message) WHERE message IS NOT NULL;
-        CREATE TABLE IF NOT EXISTS cursors(source TEXT PRIMARY KEY,value TEXT NOT NULL) STRICT;
-        CREATE TEMP VIEW pending AS SELECT rowid position,* FROM requests
-          WHERE (json_extract(admission,'$.persistent')=1 OR json_extract(admission,'$.context.caller') IS NULL)
-          AND ((json_type(facts,'$.abort_requested') IS NOT NULL AND json_type(facts,'$.cancelled') IS NULL)
-            OR (json_type(facts,'$.cancelled') IS NULL AND json_type(facts,'$.delivered') IS NULL
-              AND json_type(facts,'$.failure') IS NULL AND json_type(facts,'$.observation_lost') IS NULL));
-        PRAGMA user_version=1;
-      `);
+      db.exec(layout);
+      db.exec(views);
     } catch (error) {
       db.close();
       throw error;
@@ -108,21 +91,21 @@ export class Store extends EventTarget {
 
   static incident(directory: string, id: string, all: boolean) {
     using db = new DatabaseSync(Store.#path(directory), { readOnly: true });
+    db.exec(views);
     const sql = db.createTagStore();
     const request = sql.get`SELECT admission FROM requests WHERE id=${id}`;
     if (!request) throw new Error("incident is not retained in this deployment");
     return {
       admission: JSON.parse(request.admission as string) as Pick<Request, "context" | "persistent">,
-      records: sql.all`SELECT r.id,j.key kind,json_extract(j.value,'$.at') created_at,j.value data
-        FROM requests r,json_each(r.facts) j WHERE r.id=${id} AND (${Number(all)} OR j.key IN ('failure','diagnostic'))
-        UNION ALL SELECT key,'delivery',json_extract(error,'$.at'),error FROM deliveries
-        WHERE request=${id} AND error IS NOT NULL`.map(({ id, kind, created_at, data }) => ({
-        source: "connector",
-        id,
-        kind,
-        created_at,
-        data: JSON.parse(data as string),
-      })),
+      records: sql.all`SELECT id,kind,created_at,data FROM incidents
+        WHERE request=${id} AND (${Number(all)} OR kind IN ('failure','diagnostic','delivery'))`
+        .map(({ id, kind, created_at, data }) => ({
+          source: "connector",
+          id,
+          kind,
+          created_at,
+          data: JSON.parse(data as string),
+        })),
     };
   }
 
@@ -225,9 +208,8 @@ export class Store extends EventTarget {
     request: string,
     kind: K,
     data?: NonNullable<Facts[K]>,
-    payload?: Partial<Diagnostic>,
   ): void {
-    const value = JSON.stringify({ ...data, ...payload, at: new Date().toISOString() });
+    const value = JSON.stringify({ ...data, at: new Date().toISOString() });
     const result = this.#sql
       .run`UPDATE requests SET facts=json_set(
         CASE WHEN ${kind}='abort_requested' AND json_extract(facts,'$.failure.stage')='request.abort'
@@ -259,6 +241,7 @@ export class Store extends EventTarget {
     if (!accepted || accepted.task !== outcome.script || accepted.store !== outcome.store) {
       throw new AgentError("InvalidOutcome", "Execution outcome does not match admission");
     }
+    if (!this.persistent) this.event(request, "outcome", outcome);
     return outcome;
   }
 
@@ -274,9 +257,7 @@ export class Store extends EventTarget {
       return;
     }
     if (value && typeof value === "object" && "type" in value && value.type === "outcome") {
-      const outcome = this.outcome(request, value);
-      if (!this.persistent) this.event(request, "outcome", outcome);
-      return outcome;
+      return this.outcome(request, value);
     }
     if (!publish) return;
     const { frame, messages } = render(value);
@@ -424,30 +405,23 @@ export class Store extends EventTarget {
   latest(
     context: Pick<InvocationContext, "policy" | "member" | "channel">,
   ): { id: string; message: string } | undefined {
-    const row = this.#sql.get`SELECT id,json_extract(admission,'$.context.message') message FROM requests
-      WHERE json_extract(admission,'$.source.replace')=1
-        AND json_extract(admission,'$.context.policy')=${context.policy}
-        AND json_extract(admission,'$.context.member')=${context.member}
-        AND (json_extract(admission,'$.context.channel')=${context.channel}
-          OR json_extract(facts,'$.thread_ready.channel')=${context.channel})
-      ORDER BY length(json_extract(admission,'$.context.message')) DESC,
-        json_extract(admission,'$.context.message') DESC LIMIT 1`;
+    const row = this.#sql.get`SELECT id,message FROM request_state
+      WHERE replace_previous=1 AND policy=${context.policy} AND member=${context.member}
+        AND (source_channel=${context.channel} OR channel=${context.channel})
+      ORDER BY length(message) DESC,message DESC LIMIT 1`;
     return row ? { id: row.id as string, message: row.message as string } : undefined;
   }
 
   open(
     context?: Pick<InvocationContext, "policy" | "member" | "channel">,
-  ): (Request & { abort: boolean; observationKey: string })[] {
+  ): (Request & { abort: boolean })[] {
     return this.#requests(this.#sql.all`SELECT id,admission,input,facts FROM pending
       WHERE ${context?.policy ?? null} IS NULL OR (
-        json_extract(admission,'$.context.policy')=${context?.policy ?? null}
-        AND json_extract(admission,'$.context.member')=${context?.member ?? null}
-        AND (json_extract(admission,'$.context.channel')=${context?.channel ?? null}
-          OR json_extract(facts,'$.thread_ready.channel')=${context?.channel ?? null}))
+        policy=${context?.policy ?? null} AND member=${context?.member ?? null}
+        AND (source_channel=${context?.channel ?? null} OR channel=${context?.channel ?? null}))
       ORDER BY position`).map((request) => ({
       ...request,
       abort: !!request.facts.abort_requested,
-      observationKey: request.id + (request.facts.abort_requested ? ":abort" : ""),
     }));
   }
 
@@ -480,29 +454,15 @@ export class Store extends EventTarget {
   }
 
   known(messages: string[], context: InvocationContext): Set<string> {
-    const known = this.#sql.all`SELECT message FROM deliveries WHERE message IN (SELECT value FROM json_each(${
-      JSON.stringify(messages)
-    }))`;
-    for (
-      const row of this.#sql.all`SELECT admission FROM requests
-      WHERE json_extract(admission,'$.context.message') IN (SELECT value FROM json_each(${JSON.stringify(messages)}))`
-    ) {
-      const request = JSON.parse(row.admission as string);
-      if (
-        !request.persistent ||
-        request.context.policy === context.policy && request.context.member === context.member &&
-          request.context.channel === context.channel
-      ) {
-        known.push({ message: request.context.message });
-      }
-    }
-    return new Set(known.map((row) => row.message as string));
+    const rows = this.#sql.all`SELECT message FROM known_messages
+      WHERE message IN (SELECT value FROM json_each(${JSON.stringify(messages)}))
+        AND (policy IS NULL OR (policy=${context.policy} AND member=${context.member} AND channel=${context.channel}))`;
+    return new Set(rows.map((row) => row.message as string));
   }
 
   unattached(request: string): Request[] {
-    return this.#requests(this.#sql.all`SELECT id,admission,input,facts FROM requests
-      WHERE json_extract(facts,'$.abort_requested.replacement')=${request}
-        AND json_extract(admission,'$.persistent')=1 AND json_type(facts,'$.application_accepted') IS NULL`);
+    return this.#requests(this.#sql.all`SELECT id,admission,input,facts FROM request_state
+      WHERE replacement=${request} AND persistent=1 AND json_type(facts,'$.application_accepted') IS NULL`);
   }
 
   cursor(source: string): string | undefined {
