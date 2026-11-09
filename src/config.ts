@@ -159,6 +159,10 @@ export function parseConfig(source: string, directory: string, allowEmpty = fals
   return { ...root, peers, directory, agents };
 }
 
+export async function readConfig(directory: string) {
+  return parseConfig(await Deno.readTextFile(join(directory, "ac.yaml")), directory);
+}
+
 export function emptyConfig(): string {
   return stringifyYaml({
     version: 1,

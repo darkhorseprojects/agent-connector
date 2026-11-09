@@ -1,5 +1,7 @@
 import { decode, encode, type Message } from "@darkhorseprojects/portable-agents";
 import { stripVTControlCharacters } from "node:util";
+import { addAbortListener } from "node:events";
+import type { Request, Store } from "./store.ts";
 import { z } from "zod";
 import {
   type Deployment,
@@ -76,6 +78,66 @@ export function formatDiagnostic(value: Diagnostic, request?: string, stage?: st
       Deno.args.includes("--debug") && value.context && JSON.stringify(value.context, null, 2),
     ].filter(Boolean).join("\n"),
   );
+}
+
+export function observeRequest(
+  store: Store,
+  admission: Request,
+  agent: Parameters<typeof runAgent>[0]["agent"],
+  capability: NonNullable<Parameters<typeof runAgent>[0]["capability"]>,
+  signal: AbortSignal,
+  publish = true,
+) {
+  const root = Promise.withResolvers<z.infer<typeof Outcome>>();
+  void root.promise.catch(() => {});
+  let stage = "request.observe";
+  store.event(admission.id, "invocation_attempted");
+  const closed = runAgent({
+    agent,
+    context: store.context(store.request(admission.id)!),
+    override: admission.overrides,
+    view: admission.source.view,
+    signal,
+    request: admission.id,
+    input: admission.facts.application_accepted ? { request: admission.id } : JSON.parse(admission.input),
+    after: store.sequence(admission.id),
+    store: admission.facts.application_accepted?.store,
+    expires: admission.grantExpiresAt,
+    capability,
+    observe: (event) => {
+      if (event.type === "stderr") {
+        if (Deno.args.includes("--debug")) console.error(event.text);
+        return;
+      }
+      stage = "message.stage";
+      const value = store.present(admission.id, event.value, publish);
+      if (value && "state" in value) root.resolve(value);
+      if (value && "diagnostic" in value && value.diagnostic) {
+        console.error(formatDiagnostic(
+          value.diagnostic,
+          admission.id,
+          `execution event=${value.sequence} owner=${value.script ?? value.root} kind=${value.kind}`,
+        ));
+      }
+      stage = "request.observe";
+    },
+  }).then((value) => {
+    const outcome = store.outcome(admission.id, value);
+    root.resolve(outcome);
+    if (!publish && !admission.persistent) store.event(admission.id, "outcome", outcome);
+    store.event(admission.id, "delivered");
+    return outcome;
+  }).catch((error) => {
+    root.reject(error);
+    throw error;
+  });
+  return {
+    root: root.promise,
+    closed,
+    get stage() {
+      return stage;
+    },
+  };
 }
 
 export async function runAgent(options: {
@@ -202,40 +264,50 @@ export async function runAgent(options: {
   let caught: unknown;
   let eof = false;
   try {
-    for await (
-      const message of decode(
-        child.stdout.pipeThrough(
-          new TransformStream<Uint8Array, Uint8Array>({
-            flush() {
-              eof = true;
-            },
-          }),
-          { signal },
-        ),
-        agent.limits.frameBytes,
-      )
-    ) {
-      switch (message.type) {
-        case "ready":
-          clearTimeout(admission);
-          break;
-        case "event":
-          options.observe?.({ type: "output", value: message.value });
-          break;
-        case "result":
-          result = message.value;
-          break;
-        case "error":
-          throw new AgentError(message.error.code, message.error.message, message.error.detail, message.error.context);
-        default:
-          throw new Error("Source replied with a call");
-      }
-    }
-    const stopped = Promise.withResolvers<never>();
-    const abort = () => stopped.reject(signal.reason);
-    signal.addEventListener("abort", abort, { once: true });
+    let failed = false;
     try {
+      for await (
+        const message of decode(
+          child.stdout.pipeThrough(
+            new TransformStream<Uint8Array, Uint8Array>({
+              flush() {
+                eof = true;
+              },
+            }),
+            { signal },
+          ),
+          agent.limits.frameBytes,
+        )
+      ) {
+        switch (message.type) {
+          case "ready":
+            clearTimeout(admission);
+            break;
+          case "event":
+            options.observe?.({ type: "output", value: message.value });
+            break;
+          case "result":
+            result = message.value;
+            break;
+          case "error":
+            throw new AgentError(
+              message.error.code,
+              message.error.message,
+              message.error.detail,
+              message.error.context,
+            );
+          default:
+            throw new Error("Source replied with a call");
+        }
+      }
+    } catch (error) {
+      failed = true;
+      caught = error;
+    }
+    if (!failed || eof && !(caught instanceof AgentError)) {
       signal.throwIfAborted();
+      const stopped = Promise.withResolvers<never>();
+      using _cancellation = addAbortListener(signal, () => stopped.reject(signal.reason));
       const exit = await Promise.race([status, stopped.promise]);
       await Promise.all([writing, logs]);
       signal.throwIfAborted();
@@ -243,35 +315,15 @@ export async function runAgent(options: {
         throw new AgentError("ProcessFailure", `Janet exited ${exit.code}`, undefined, {
           exit: exit.code,
           signal: exit.signal,
+          ...(failed ? { cause: diagnostic(caught) } : {}),
         });
       }
-    } finally {
-      signal.removeEventListener("abort", abort);
     }
+    signal.throwIfAborted();
+    if (failed) throw caught;
     return result;
   } catch (error) {
-    caught = error;
-    if (!signal.aborted && eof && !(error instanceof AgentError)) {
-      const stopped = Promise.withResolvers<never>();
-      const abort = () => stopped.reject(signal.reason);
-      signal.addEventListener("abort", abort, { once: true });
-      try {
-        signal.throwIfAborted();
-        const exit = await Promise.race([status, stopped.promise]);
-        if (!exit.success) {
-          caught = new AgentError("ProcessFailure", `Janet exited ${exit.code}`, undefined, {
-            exit: exit.code,
-            signal: exit.signal,
-            cause: diagnostic(error),
-          });
-        }
-      } catch (failure) {
-        caught = failure;
-      } finally {
-        signal.removeEventListener("abort", abort);
-      }
-    }
-    if (signal.aborted) caught = signal.reason;
+    caught = signal.aborted ? signal.reason : error;
   } finally {
     clearTimeout(admission);
     failure.abort();

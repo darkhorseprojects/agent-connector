@@ -1,7 +1,7 @@
 import { DatabaseSync, type SQLTagStore } from "node:sqlite";
 import { AllowedMentionsTypes } from "discord-api-types/v10";
 import type { API } from "@discordjs/core/http-only";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Admission, AgentError, type Diagnostic, diagnostic, Outcome } from "./agent.ts";
 import { type InvocationContext, type Overrides, type parseConfig } from "./config.ts";
 import { selectPolicy } from "./route.ts";
@@ -59,9 +59,8 @@ export class Store extends EventTarget {
   readonly #delivering = new Set<string>();
   constructor(public config: ReturnType<typeof parseConfig>, readonly persistent: boolean) {
     super();
-    const state = join(config.directory, ".agc");
-    if (persistent) Deno.mkdirSync(state, { recursive: true, mode: 0o700 });
-    const path = join(state, "requests.db");
+    const path = Store.#path(config.directory);
+    if (persistent) Deno.mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     const db = new DatabaseSync(persistent ? path : ":memory:");
     this.#sql = db.createTagStore();
     try {
@@ -90,6 +89,11 @@ export class Store extends EventTarget {
         ) STRICT;
         CREATE UNIQUE INDEX IF NOT EXISTS delivery_message ON deliveries(message) WHERE message IS NOT NULL;
         CREATE TABLE IF NOT EXISTS cursors(source TEXT PRIMARY KEY,value TEXT NOT NULL) STRICT;
+        CREATE TEMP VIEW pending AS SELECT rowid position,* FROM requests
+          WHERE (json_extract(admission,'$.persistent')=1 OR json_extract(admission,'$.context.caller') IS NULL)
+          AND ((json_type(facts,'$.abort_requested') IS NOT NULL AND json_type(facts,'$.cancelled') IS NULL)
+            OR (json_type(facts,'$.cancelled') IS NULL AND json_type(facts,'$.delivered') IS NULL
+              AND json_type(facts,'$.failure') IS NULL AND json_type(facts,'$.observation_lost') IS NULL));
         PRAGMA user_version=1;
       `);
     } catch (error) {
@@ -98,17 +102,45 @@ export class Store extends EventTarget {
     }
   }
 
+  static #path(directory: string): string {
+    return join(directory, ".agc", "requests.db");
+  }
+
+  static incident(directory: string, id: string, all: boolean) {
+    using db = new DatabaseSync(Store.#path(directory), { readOnly: true });
+    const sql = db.createTagStore();
+    const request = sql.get`SELECT admission FROM requests WHERE id=${id}`;
+    if (!request) throw new Error("incident is not retained in this deployment");
+    return {
+      admission: JSON.parse(request.admission as string) as Pick<Request, "context" | "persistent">,
+      records: sql.all`SELECT r.id,j.key kind,json_extract(j.value,'$.at') created_at,j.value data
+        FROM requests r,json_each(r.facts) j WHERE r.id=${id} AND (${Number(all)} OR j.key IN ('failure','diagnostic'))
+        UNION ALL SELECT key,'delivery',json_extract(error,'$.at'),error FROM deliveries
+        WHERE request=${id} AND error IS NOT NULL`.map(({ id, kind, created_at, data }) => ({
+        source: "connector",
+        id,
+        kind,
+        created_at,
+        data: JSON.parse(data as string),
+      })),
+    };
+  }
+
   [Symbol.dispose](): void {
     this.#sql.db.close();
   }
 
-  admit({ id = crypto.randomUUID(), context, input, source, overrides = {} }: {
-    id?: string;
-    context: InvocationContext;
-    input: Record<string, unknown>;
-    source: Request["source"];
-    overrides?: Overrides;
-  }, key: string): string {
+  admit(
+    { id = crypto.randomUUID(), context, input, source, overrides = {} }: {
+      id?: string;
+      context: InvocationContext;
+      input: Record<string, unknown>;
+      source: Request["source"];
+      overrides?: Overrides;
+    },
+    key: string,
+    other?: Store,
+  ): string {
     const persistent = this.persistent;
     if ((input.persist !== false) !== persistent) throw new Error("Request persistence differs from its owner");
     const snapshot = {
@@ -130,20 +162,45 @@ export class Store extends EventTarget {
     try {
       const previous = this.#sql.get`SELECT id FROM requests WHERE input_key=${key}`;
       if (previous) {
-        this.#sql.db.exec("COMMIT");
-        return previous.id as string;
+        id = previous.id as string;
+      } else {
+        if (this.pending + (other?.pending ?? 0) >= this.config.limits.pending_requests) {
+          throw new Error("Queue capacity exceeded; request rejected");
+        }
+        this.#sql.run`INSERT INTO requests(id,input_key,admission,input)
+          VALUES(${id},${key},${JSON.stringify(snapshot)},${bytes})`;
       }
-      if (this.open().length >= this.config.limits.pending_requests) {
-        throw new Error("Queue capacity exceeded; request rejected");
-      }
-      this.#sql.run`INSERT INTO requests(id,input_key,admission,input)
-        VALUES(${id},${key},${JSON.stringify(snapshot)},${bytes})`;
       this.#sql.db.exec("COMMIT");
     } catch (error) {
       this.#sql.db.exec("ROLLBACK");
       throw error;
     }
+    if (source.replace) {
+      const owners = other ? [this, other] : [this];
+      const latest = owners.reduce((latest, owner) => {
+        const candidate = owner.latest(context);
+        return candidate && BigInt(candidate.message) > BigInt(latest.message) ? candidate : latest;
+      }, { id, message: context.message });
+      if (latest.id !== id) this.event(id, "abort_requested", { replacement: latest.id });
+      else {
+        for (const owner of owners) {
+          for (const previous of owner.open(context)) {
+            if (
+              previous.id !== id && !previous.facts.abort_requested && previous.source.view === "agent" &&
+              (previous.source.replace || previous.facts.preparation_started) &&
+              BigInt(previous.context.message) < BigInt(context.message)
+            ) {
+              owner.event(previous.id, "abort_requested", { replacement: id });
+            }
+          }
+        }
+      }
+    }
     return id;
+  }
+
+  get pending(): number {
+    return Number(this.#sql.get`SELECT count(*) n FROM pending`!.n);
   }
 
   authorize(id: string, active = true, current = this.config): Request {
@@ -179,7 +236,8 @@ export class Store extends EventTarget {
   }
 
   last<T>(request: string, kind: keyof Facts): T | undefined {
-    return this.request(request)?.facts[kind] as T | undefined;
+    const row = this.#sql.get`SELECT facts -> ${`$.${kind}`} value FROM requests WHERE id=${request}`;
+    return row?.value == null ? undefined : JSON.parse(row.value as string);
   }
 
   sequence(request: string): number {
@@ -195,34 +253,41 @@ export class Store extends EventTarget {
     return !!this.#sql.get`SELECT key FROM deliveries WHERE request=${request} AND message=${message}`;
   }
 
-  present(request: string, value: unknown) {
+  outcome(request: string, value: unknown) {
+    const outcome = Outcome.parse(value);
+    const accepted = this.last<NonNullable<Facts["application_accepted"]>>(request, "application_accepted");
+    if (!accepted || accepted.task !== outcome.script || accepted.store !== outcome.store) {
+      throw new AgentError("InvalidOutcome", "Execution outcome does not match admission");
+    }
+    return outcome;
+  }
+
+  present(request: string, value: unknown, publish = true) {
     if (value && typeof value === "object" && "type" in value && value.type === "admission") {
       const receipt = Admission.parse(value);
-      const accepted = this.request(request)?.facts.application_accepted;
+      const accepted = this.last<NonNullable<Facts["application_accepted"]>>(request, "application_accepted");
       if (
-        receipt.request !== request || receipt.persist !== this.request(request)?.persistent ||
+        receipt.request !== request || receipt.persist !== this.persistent ||
         accepted && (accepted.task !== receipt.script || accepted.store !== receipt.store)
       ) throw new AgentError("InvalidAdmission", "Execution admission changed");
       if (!accepted) this.event(request, "application_accepted", { task: receipt.script, store: receipt.store });
       return;
     }
     if (value && typeof value === "object" && "type" in value && value.type === "outcome") {
-      const outcome = Outcome.parse(value);
-      const accepted = this.request(request)?.facts.application_accepted;
-      if (!accepted || accepted.task !== outcome.script || accepted.store !== outcome.store) {
-        throw new AgentError("InvalidOutcome", "Execution outcome does not match admission");
-      }
+      const outcome = this.outcome(request, value);
       if (!this.persistent) this.event(request, "outcome", outcome);
-      return;
+      return outcome;
     }
+    if (!publish) return;
     const { frame, messages } = render(value);
-    const accepted = this.request(request)?.facts.application_accepted;
+    const current = this.request(request);
+    const accepted = current?.facts.application_accepted;
     if (!accepted || frame.request !== request || accepted.store !== frame.store || accepted.task !== frame.root) {
       throw new AgentError("InvalidPresentation", "Execution identity changed");
     }
     this.#sql.db.exec("BEGIN IMMEDIATE");
     try {
-      this.stage(request, messages, this.context(this.request(request)!).channel);
+      this.stage(request, messages, this.context(current!).channel);
       this.advance(`observe:${request}`, String(frame.sequence));
       this.#sql.db.exec("COMMIT");
     } catch (error) {
@@ -233,8 +298,7 @@ export class Store extends EventTarget {
   }
 
   stage(request: string, messages: readonly Delivery[], channel: string): void {
-    const admission = this.request(request);
-    if (!admission) throw new Error("Request unavailable");
+    if (!this.#sql.get`SELECT id FROM requests WHERE id=${request}`) throw new Error("Request unavailable");
     let staged = false;
     for (const message of messages) {
       if (message.persistent !== undefined && message.persistent !== this.persistent) {
@@ -247,8 +311,9 @@ export class Store extends EventTarget {
         continue;
       }
       const maximum = this.config.limits.output_messages;
-      const count = Number(this.#sql.get`SELECT count(*) n FROM deliveries WHERE request=${request}`!.n);
-      if (maximum && count >= maximum) throw new Error("Output message limit exhausted");
+      if (maximum && Number(this.#sql.get`SELECT count(*) n FROM deliveries WHERE request=${request}`!.n) >= maximum) {
+        throw new Error("Output message limit exhausted");
+      }
       this.#sql.run`INSERT INTO deliveries(request,key,data) VALUES(${request},${message.key},${data})`;
       staged = true;
     }
@@ -331,14 +396,16 @@ export class Store extends EventTarget {
   }
 
   request(id: string): Request | undefined {
-    const row = this.#sql.get`SELECT admission,input,facts FROM requests WHERE id=${id}`;
-    if (!row) return;
-    return {
+    return this.#requests(this.#sql.all`SELECT id,admission,input,facts FROM requests WHERE id=${id}`)[0];
+  }
+
+  #requests(rows: Record<string, unknown>[]): Request[] {
+    return rows.map((row) => ({
       ...JSON.parse(row.admission as string),
-      id,
+      id: row.id as string,
       input: row.input as string,
       facts: JSON.parse(row.facts as string),
-    };
+    }));
   }
 
   context(request: Request): InvocationContext {
@@ -349,9 +416,9 @@ export class Store extends EventTarget {
     };
   }
 
-  prepare(id: string): boolean {
-    return !!this.#sql.get`UPDATE requests SET facts=json_set(facts,'$.preparation_started',json('{}'))
-      WHERE id=${id} AND json_type(facts,'$.preparation_started') IS NULL RETURNING id`;
+  prepare(id: string): void {
+    this.#sql.run`UPDATE requests SET facts=json_set(facts,'$.preparation_started',json('{}'))
+      WHERE id=${id} AND json_type(facts,'$.preparation_started') IS NULL`;
   }
 
   latest(
@@ -370,25 +437,16 @@ export class Store extends EventTarget {
 
   open(
     context?: Pick<InvocationContext, "policy" | "member" | "channel">,
-  ): (Request & { ready: boolean; abort: boolean; detached: boolean; observationKey: string })[] {
-    return this.#sql.all`SELECT id,admission,input,facts FROM requests
-      WHERE (json_type(facts,'$.abort_requested') IS NOT NULL AND json_type(facts,'$.cancelled') IS NULL)
-        OR (json_type(facts,'$.cancelled') IS NULL AND json_type(facts,'$.delivered') IS NULL
-          AND json_type(facts,'$.failure') IS NULL AND json_type(facts,'$.observation_lost') IS NULL)
-      ORDER BY rowid`.map((row) => ({
-      ...JSON.parse(row.admission as string),
-      id: row.id as string,
-      input: row.input as string,
-      facts: JSON.parse(row.facts as string),
-    } as Request)).filter((request) => {
-      if (!request.persistent && request.context.caller) return false;
-      return !context || request.context.policy === context.policy && request.context.member === context.member &&
-          (request.context.channel === context.channel || this.context(request).channel === context.channel);
-    }).map((request) => ({
+  ): (Request & { abort: boolean; observationKey: string })[] {
+    return this.#requests(this.#sql.all`SELECT id,admission,input,facts FROM pending
+      WHERE ${context?.policy ?? null} IS NULL OR (
+        json_extract(admission,'$.context.policy')=${context?.policy ?? null}
+        AND json_extract(admission,'$.context.member')=${context?.member ?? null}
+        AND (json_extract(admission,'$.context.channel')=${context?.channel ?? null}
+          OR json_extract(facts,'$.thread_ready.channel')=${context?.channel ?? null}))
+      ORDER BY position`).map((request) => ({
       ...request,
-      abort: !!request.facts.abort_requested && !request.facts.cancelled,
-      ready: request.persistent || !request.facts.observation_detached,
-      detached: !!request.facts.observation_detached,
+      abort: !!request.facts.abort_requested,
       observationKey: request.id + (request.facts.abort_requested ? ":abort" : ""),
     }));
   }
@@ -397,7 +455,7 @@ export class Store extends EventTarget {
     const result = new Map<string, Record<string, unknown>>();
     if (!messages.length) return result;
     for (const directory of [this.config.directory, ...peers]) {
-      const path = join(directory, ".agc", "requests.db");
+      const path = Store.#path(directory);
       if (directory !== this.config.directory) {
         try {
           Deno.statSync(path);
@@ -441,11 +499,10 @@ export class Store extends EventTarget {
     return new Set(known.map((row) => row.message as string));
   }
 
-  unattached(request: string): (Request & { input: string })[] {
-    return this.#sql.all`SELECT id FROM requests WHERE json_extract(facts,'$.abort_requested.replacement')=${request}`
-      .map((row) => this.request(row.id as string)!).filter((item): item is Request & { input: string } =>
-        item.persistent && item.input !== null && !item.facts.application_accepted
-      );
+  unattached(request: string): Request[] {
+    return this.#requests(this.#sql.all`SELECT id,admission,input,facts FROM requests
+      WHERE json_extract(facts,'$.abort_requested.replacement')=${request}
+        AND json_extract(admission,'$.persistent')=1 AND json_type(facts,'$.application_accepted') IS NULL`);
   }
 
   cursor(source: string): string | undefined {

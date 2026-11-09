@@ -16,8 +16,8 @@ import {
 } from "discord-api-types/v10";
 import { ByteSliceStream } from "@std/streams/byte-slice-stream";
 import { z } from "zod";
-import { diagnostic, formatDiagnostic, Outcome, runAgent, temporaryWorkers } from "./agent.ts";
-import { type ConnectorConfig, invocationConfig, optionValues, parseConfig } from "./config.ts";
+import { diagnostic, formatDiagnostic, observeRequest, runAgent, temporaryWorkers } from "./agent.ts";
+import { type ConnectorConfig, invocationConfig, optionValues, readConfig } from "./config.ts";
 import { join } from "node:path";
 import { deriveThreadTitle, splitDiscordMessages } from "./discord/format.ts";
 import { inspections } from "./discord/credentials.ts";
@@ -84,7 +84,7 @@ export async function runConnector({ token, config, commands }: {
     if (
       !abort &&
       [...observations.entries()].filter(([request, item]) =>
-          !item.abort && !item.controller.signal.aborted && !item.store.request(request)?.facts.application_accepted
+          !item.abort && !item.controller.signal.aborted && !item.store.last(request, "application_accepted")
         ).length >= config.concurrency
     ) return;
     const controller = new AbortController();
@@ -105,7 +105,7 @@ export async function runConnector({ token, config, commands }: {
         if (abort) observations.get(admission.id)?.controller.abort();
         if (abort && admission.facts.failure?.stage === "request.abort") continue;
         if (Date.now() < (retryAt.get(admission.id) ?? 0)) continue;
-        if (!admission.ready || observations.has(key)) continue;
+        if (observations.has(key)) continue;
         const observing = observe(key, abort, abort ? config.limits.stop_ms : config.limits.observation_ms, ledger);
         if (!observing) continue;
         void execute(admission, config, api, ledger, sessions, observing.signal, abort, capabilities)
@@ -214,9 +214,16 @@ export async function runConnector({ token, config, commands }: {
       }
       return;
     }
+    const image = command && typeof args.image === "string"
+      ? source.data.resolved?.attachments?.[args.image]
+      : undefined;
     const request = command
-      ? selected.policy &&
-        { input: ["agent", "queue"].includes(action) ? String(args.prompt ?? "").trim() : "", createThread: false }
+      ? selected.policy && {
+        input: ["agent", "queue"].includes(action) ? String(args.prompt ?? "").trim() : "",
+        attachments: image ? [image] : [],
+        at: DiscordSnowflake.timestampFrom(source.id),
+        createThread: false,
+      }
       : route(config, source, selected, parent);
     if (!request) {
       if (command) throw new Error("This command is not configured here.");
@@ -295,7 +302,7 @@ export async function runConnector({ token, config, commands }: {
               ? item.facts.failure && !observations.has(item.observationKey) ? "paused; retry /abort" : "interrupting"
               : observations.has(item.id)
               ? "active"
-              : item.detached
+              : item.facts.observation_detached
               ? "reattaching automatically"
               : "queued";
             return `${item.id} · ${state}`;
@@ -317,22 +324,14 @@ export async function runConnector({ token, config, commands }: {
       sessions.delete(session);
       return "Restored ac.yaml defaults here. History and world files are unchanged.";
     }
-    const image = command && typeof args.image === "string"
-      ? source.data.resolved?.attachments?.[args.image]
-      : undefined;
-    if (image && !policy.images) throw new Error("This agent does not accept images.");
-    const attachments = command
-      ? image ? [image] : []
-      : policy.images
-      ? source.attachments.filter((item) => item.content_type?.startsWith("image/"))
-      : [];
+    if (request.attachments.length && !policy.images) throw new Error("This agent does not accept images.");
     const values = command && ["agent", "queue"].includes(action)
       ? Object.fromEntries(Object.entries(args).filter(([name]) => !["prompt", "image"].includes(name)))
       : {};
     const preferences = sessions.get(session);
     const overrides = optionValues(policy, { ...preferences, ...values });
     const inputOptions = invocationConfig(policy, {}, overrides, "agent", "input");
-    if (action === "agent" && !request.input && !image) {
+    if (action === "agent" && !request.input && !request.attachments.length) {
       for (const name of Object.keys(values)) {
         const field = policy.parameters[name];
         if (field.path[0] !== "config" && field.path.join(".") !== "input.persist") {
@@ -344,7 +343,9 @@ export async function runConnector({ token, config, commands }: {
         `${field.name}: ${Object.hasOwn(overrides, field.name) ? String(overrides[field.name]) : String(field.default)}`
       ).join("\n") + "\nApplies here · /reset restores defaults.";
     }
-    if (action === "queue" && !request.input && !image) throw new Error("Provide a prompt or image to queue.");
+    if (action === "queue" && !request.input && !request.attachments.length) {
+      throw new Error("Provide a prompt or image to queue.");
+    }
     let view: Request["source"]["view"] = "agent";
     let code: string | undefined;
     const opening = /^(`{3,})janet[ \t]*(?:\r?\n|$)/.exec(request.input);
@@ -360,7 +361,7 @@ export async function runConnector({ token, config, commands }: {
     }
     if (view === "user") {
       if (!policy.user?.members.includes(member)) throw new Error("Direct execution is not granted to you here.");
-      if (attachments.length) throw new Error("Direct execution does not accept images.");
+      if (request.attachments.length) throw new Error("Direct execution does not accept images.");
     }
     const ledger = inputOptions.persist === false ? temporary : store;
     const target = view === "user" && ledger.persistent
@@ -374,51 +375,29 @@ export async function runConnector({ token, config, commands }: {
       ...(view === "user" ? { code } : {
         text: request.input || "Describe each attached image.",
         images: await loadImages(
-          attachments,
+          request.attachments,
           AbortSignal.any(config.limits.observation_ms ? [AbortSignal.timeout(config.limits.observation_ms)] : []),
         ),
       }),
-      at: new Date(command ? DiscordSnowflake.timestampFrom(source.id) : source.timestamp).toISOString(),
+      at: new Date(request.at).toISOString(),
     };
-    if (store.open().length + temporary.open().length >= config.limits.pending_requests) {
-      throw new Error("Queue capacity exceeded");
-    }
-    const admitted = ledger.admit({
-      context,
-      input,
-      overrides: Object.fromEntries(
-        Object.entries(overrides).filter(([name]) => policy.parameters[name].path[0] === "config"),
-      ),
-      source: {
-        view,
-        replace: action !== "queue" && view === "agent",
-        preferences: request.createThread ? preferences : undefined,
-        createThread: request.createThread,
+    const admitted = ledger.admit(
+      {
+        context,
+        input,
+        overrides: Object.fromEntries(
+          Object.entries(overrides).filter(([name]) => policy.parameters[name].path[0] === "config"),
+        ),
+        source: {
+          view,
+          replace: action !== "queue" && view === "agent",
+          preferences: request.createThread ? preferences : undefined,
+          createThread: request.createThread,
+        },
       },
-    }, `${command ? "interaction" : "message"}:${config.identity.application}:${source.id}`);
-    if (action !== "queue" && view === "agent") {
-      let latest = { id: admitted, message: context.message };
-      for (const owner of [store, temporary]) {
-        const candidate = owner.latest(context);
-        if (candidate && BigInt(candidate.message) > BigInt(latest.message)) latest = candidate;
-      }
-      if (latest.id !== admitted) {
-        ledger.event(admitted, "abort_requested", { replacement: latest.id });
-      } else {
-        for (const owner of [store, temporary]) {
-          for (const previous of owner.open(context)) {
-            if (
-              previous.id !== admitted && !previous.facts.abort_requested &&
-              previous.source.view === "agent" &&
-              (previous.source.replace || previous.facts.preparation_started) &&
-              BigInt(previous.context.message) < BigInt(context.message)
-            ) {
-              owner.event(previous.id, "abort_requested", { replacement: admitted });
-            }
-          }
-        }
-      }
-    }
+      `${command ? "interaction" : "message"}:${config.identity.application}:${source.id}`,
+      ledger === store ? temporary : store,
+    );
     drain();
     if (command) return `${action === "queue" ? "Queued" : "Accepted"} ${admitted}. Results are posted here.`;
   };
@@ -536,7 +515,6 @@ export async function execute(
       return;
     }
     if (!admission.facts.invocation_attempted) store.prepare(admission.id);
-    if (admission.input === null) throw new Error("Temporary input is unavailable");
     const input = JSON.parse(admission.input);
     if (admission.context.caller) {
       const caller = admission.context.caller;
@@ -546,7 +524,7 @@ export async function execute(
       const grant = directories.find((peer) => peer.directory === caller?.agent);
       if (!grant || input.code && !grant.code) throw new Error("target peer authority is not granted");
       const source = caller.agent;
-      using origin = new Store(parseConfig(await Deno.readTextFile(join(source, "ac.yaml")), source), true);
+      using origin = new Store(await readConfig(source), true);
       origin.authorize(caller.request);
     }
     if (admission.source.createThread && !admission.facts.thread_ready) {
@@ -621,54 +599,28 @@ export async function execute(
     stage = "request.ready";
     signal.throwIfAborted();
     if (store.last(admission.id, "abort_requested")) return;
-    store.event(admission.id, "invocation_attempted");
     stage = "request.observe";
     if (!admission.facts.invocation_attempted) {
       void api.channels.showTyping(context.channel, {
         signal: AbortSignal.any([signal, typing.signal, AbortSignal.timeout(2000)]),
       }).catch(() => {});
     }
-    const observing: NonNullable<Parameters<typeof runAgent>[0]["observe"]> = (event) => {
-      if (event.type === "stderr") {
-        if (Deno.args.includes("--debug")) console.error(event.text);
-      } else {
-        stage = "message.stage";
-        const frame = store.present(admission.id, event.value);
-        if (frame?.diagnostic) {
-          console.error(
-            formatDiagnostic(
-              frame.diagnostic,
-              admission.id,
-              `execution event=${frame.sequence} owner=${frame.script ?? frame.root} kind=${frame.kind}`,
-            ),
-          );
-        }
-        stage = "request.observe";
-      }
-    };
     if (!admission.persistent && admission.facts.invocation_attempted) {
       store.event(admission.id, "observation_lost");
       return;
     }
-    const value = Outcome.parse(
-      await runAgent({
-        ...invocation,
-        entry: "self",
-        request: admission.id,
-        input: admission.facts.application_accepted ? { request: admission.id } : input,
-        after: store.sequence(admission.id),
-        store: admission.facts.application_accepted?.store,
-        expires: admission.grantExpiresAt,
-        capability: capabilities.grant(store, admission.id, config.credentialDirectory ?? config.directory),
-        observe: observing,
-      }),
+    const observation = observeRequest(
+      store,
+      admission,
+      policy,
+      capabilities.grant(store, admission.id, config.credentialDirectory ?? config.directory),
+      signal,
     );
-    const accepted = store.request(admission.id)!.facts.application_accepted;
-    if (!accepted || accepted.task !== value.script || accepted.store !== value.store) {
-      throw new Error("Execution outcome does not match admission");
+    try {
+      return await observation.closed;
+    } finally {
+      stage = observation.stage;
     }
-    store.event(admission.id, "delivered");
-    return value;
   } catch (error) {
     const timeout = signal.aborted && signal.reason?.name === "TimeoutError";
     if (
@@ -691,14 +643,12 @@ export async function execute(
       console.error(formatDiagnostic(failure, admission.id, stage));
       return;
     }
+    store.event(admission.id, "failure", { stage, code: failure.code }, failure);
+    console.error(formatDiagnostic(failure, admission.id, stage));
     if (abort) {
-      store.event(admission.id, "failure", { stage, code: failure.code }, failure);
-      console.error(formatDiagnostic(failure, admission.id, stage));
       if (!admission.persistent) store.event(admission.id, "observation_lost");
       return;
     }
-    store.event(admission.id, "failure", { stage, code: failure.code }, failure);
-    console.error(formatDiagnostic(failure, admission.id, stage));
     store.stage(
       admission.id,
       splitDiscordMessages(JSON.stringify({ error: failure }, null, 2), 1800, "json").map((part, index) => ({

@@ -2,6 +2,7 @@ import { AgentError } from "./agent.ts";
 import { z } from "zod";
 import type { Limits } from "./config.ts";
 import { keyring } from "./credentials.ts";
+import { ByteSliceStream } from "@std/streams/byte-slice-stream";
 
 const Text = z.string().min(1).regex(/^[^\0]+$/);
 const HttpUrl = z.url({ protocol: /^https?$/ });
@@ -112,15 +113,9 @@ export async function webRequest(
       );
     }
     if (!response.body) throw new AgentError("InvalidWebResponse", `${provider} returned an empty response`);
-    const bytes = new ArrayBuffer(0, { maxByteLength: limits.rpc_bytes });
-    for await (const chunk of response.body) {
-      const offset = bytes.byteLength;
-      const size = offset + chunk.length;
-      if (size > limits.rpc_bytes) {
-        throw new AgentError("TransportLimit", "Web response exceeds rpc_bytes; provider usage may have occurred");
-      }
-      bytes.resize(size);
-      new Uint8Array(bytes).set(chunk, offset);
+    const bytes = await new Response(response.body.pipeThrough(new ByteSliceStream(0, limits.rpc_bytes + 1))).bytes();
+    if (bytes.length > limits.rpc_bytes) {
+      throw new AgentError("TransportLimit", "Web response exceeds rpc_bytes; provider usage may have occurred");
     }
     return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
   } finally {

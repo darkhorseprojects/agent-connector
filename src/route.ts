@@ -26,8 +26,10 @@ export function route(
     (!message.mentions.some((user) => user.id === config.identity.bot) || !mention.test(message.content))
   ) return null;
   const input = message.content.replace(mention, "").trim();
-  return selected.policy && (input || config.agents[selected.policy].images &&
-        message.attachments.some((attachment) => attachment.content_type?.startsWith("image/")))
-    ? { input, createThread: selected.channel && parent === undefined }
+  const attachments = selected.policy && config.agents[selected.policy].images
+    ? message.attachments.filter((attachment) => attachment.content_type?.startsWith("image/"))
+    : [];
+  return selected.policy && (input || attachments.length)
+    ? { input, attachments, at: Date.parse(message.timestamp), createThread: selected.channel && parent === undefined }
     : null;
 }

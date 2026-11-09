@@ -43,57 +43,37 @@ async function main(): Promise<void> {
     return;
   }
   if (command === "incident" && args.length >= 1 && args.length <= 2) {
-    const { DatabaseSync } = await import("node:sqlite");
+    const { Store } = await import("./store.ts");
     const directory = await Deno.realPath(resolve(args[1] ?? "."));
-    const db = new DatabaseSync(join(directory, ".agc", "requests.db"), { readOnly: true });
-    try {
-      const request = db.prepare("SELECT admission FROM requests WHERE id=?").get(args[0]);
-      if (!request) throw new Error("incident is not retained in this deployment");
-      const admission = JSON.parse(request.admission as string);
-      const rows = db.prepare(
-        `SELECT r.id,j.key kind,json_extract(j.value,'$.at') created_at,j.value data FROM requests r,json_each(r.facts) j
-        WHERE r.id=? AND (? OR j.key IN ('failure','diagnostic'))
-        UNION ALL SELECT d.key,'delivery',json_extract(d.error,'$.at'),d.error FROM deliveries d JOIN requests r ON r.id=d.request
-        WHERE d.request=? AND d.error IS NOT NULL`,
-      ).all(
-        args[0],
-        Number(Deno.args.includes("--debug") || Deno.args.includes("--json")),
-        args[0],
-      );
-      const records = rows.map(({ id, kind, created_at, data }) => ({
-        source: "connector",
-        id,
-        kind,
-        created_at,
-        data: JSON.parse(data as string),
-      }));
-      if (admission.persistent) {
-        const { parseConfig } = await import("./config.ts");
-        const config = parseConfig(await Deno.readTextFile(join(directory, "ac.yaml")), directory);
-        const errors = await runAgent({
-          agent: config.agents[admission.context.policy],
-          context: admission.context,
-          entry: "diagnostics",
-          input: { request: args[0] },
-        }) as typeof records;
-        records.push(...errors);
-        records.sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
+    const { admission, records } = Store.incident(
+      directory,
+      args[0],
+      Deno.args.includes("--debug") || Deno.args.includes("--json"),
+    );
+    if (admission.persistent) {
+      const { readConfig } = await import("./config.ts");
+      const config = await readConfig(directory);
+      const errors = await runAgent({
+        agent: config.agents[admission.context.policy],
+        context: admission.context,
+        entry: "diagnostics",
+        input: { request: args[0] },
+      }) as typeof records;
+      records.push(...errors);
+      records.sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
+    }
+    if (Deno.args.includes("--json")) console.log(JSON.stringify(records, null, 2));
+    else {
+      for (const row of records) {
+        const body = Deno.args.includes("--debug") ? JSON.stringify(row.data, null, 2) : formatDiagnostic(
+          { code: row.data.code ?? row.kind, message: row.data.message ?? "" },
+          undefined,
+          row.data.stage,
+        );
+        console.log(
+          stripVTControlCharacters(`${row.created_at} · ${row.source} #${row.id} · ${row.kind}\n${body}\n`),
+        );
       }
-      if (Deno.args.includes("--json")) console.log(JSON.stringify(records, null, 2));
-      else {
-        for (const row of records) {
-          const body = Deno.args.includes("--debug") ? JSON.stringify(row.data, null, 2) : formatDiagnostic(
-            { code: row.data.code ?? row.kind, message: row.data.message ?? "" },
-            undefined,
-            row.data.stage,
-          );
-          console.log(
-            stripVTControlCharacters(`${row.created_at} · ${row.source} #${row.id} · ${row.kind}\n${body}\n`),
-          );
-        }
-      }
-    } finally {
-      db.close();
     }
     return;
   }

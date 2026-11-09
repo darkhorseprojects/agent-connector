@@ -1,11 +1,11 @@
 import { API } from "@discordjs/core/http-only";
 import { REST } from "@discordjs/rest";
 import { createHash } from "node:crypto";
-import { join } from "node:path";
+import { addAbortListener } from "node:events";
 import { ByteSliceStream } from "@std/streams/byte-slice-stream";
 import { z } from "zod";
-import { parseConfig } from "./config.ts";
-import { diagnostic, Outcome, runAgent } from "./agent.ts";
+import { readConfig } from "./config.ts";
+import { diagnostic, observeRequest, Outcome, runAgent } from "./agent.ts";
 import { configureInstance } from "./instance.ts";
 import { loadCredential } from "./discord/credentials.ts";
 import { discord } from "./discord/capability.ts";
@@ -85,25 +85,18 @@ export class Capabilities {
     call: z.infer<typeof Call>,
   ) {
     const directory = store.config.directory;
-    const config = parseConfig(await Deno.readTextFile(join(directory, "ac.yaml")), directory);
+    const config = await readConfig(directory);
     const origin = store.authorize(id, true, config);
     const context = origin.context;
     using callerStore = context.caller && origin.persistent
-      ? new Store(
-        parseConfig(await Deno.readTextFile(join(context.caller.agent, "ac.yaml")), context.caller.agent),
-        true,
-      )
+      ? new Store(await readConfig(context.caller.agent), true)
       : null;
     if (context.caller) {
       const caller = origin.persistent
         ? callerStore
         : this.#owners.get(`${context.caller.agent}/${context.caller.request}`);
       if (!caller) throw new Error("Peer owner is unavailable");
-      const current = parseConfig(
-        await Deno.readTextFile(join(caller.config.directory, "ac.yaml")),
-        caller.config.directory,
-      );
-      caller.authorize(context.caller.request, true, current);
+      caller.authorize(context.caller.request, true, await readConfig(caller.config.directory));
     }
     const policy = config.agents[context.policy];
     const { target, method: name, arguments: args, operation } = call;
@@ -166,7 +159,7 @@ export class Capabilities {
         const key = JSON.stringify([path, origin.persistent]);
         let targetStore = this.#peers.get(key);
         if (name === "status" && !origin.persistent && !targetStore) throw new Error("Temporary peer session was lost");
-        const parsed = parseConfig(await Deno.readTextFile(join(path, "ac.yaml")), path);
+        const parsed = await readConfig(path);
         const entries = Object.entries(parsed.agents);
         if (entries.length !== 1) throw new Error("Peer invocation requires one target deployment");
         const [policy, deployment] = entries[0];
@@ -235,36 +228,16 @@ export class Capabilities {
             if (admission.facts.invocation_attempted && !origin.persistent) {
               throw new Error("Temporary peer execution cannot be reattached");
             }
-            targetStore.event(request, "invocation_attempted");
-            const returned = Promise.withResolvers<z.infer<typeof Outcome>>();
             const ledger = targetStore;
-            const worker = runAgent({
+            const observation = observeRequest(
+              ledger,
+              admission,
               agent,
-              context: admission.context,
-              input: admission.facts.application_accepted ? { request } : JSON.parse(admission.input),
-              store: admission.facts.application_accepted?.store,
-              request,
-              capability: this.grant(ledger, request, origin.persistent ? path : credentials),
-              signal: this.#stop.signal,
-              expires: admission.grantExpiresAt,
-              observe: (event) => {
-                if (event.type !== "output" || !event.value || typeof event.value !== "object") return;
-                if ("type" in event.value && ["admission", "outcome"].includes(String(event.value.type))) {
-                  ledger.present(request, event.value);
-                  if (event.value.type === "outcome") returned.resolve(Outcome.parse(event.value));
-                }
-              },
-            }).then((result) => {
-              const outcome = Outcome.parse(result);
-              const accepted = ledger.request(request)?.facts.application_accepted;
-              if (!accepted || accepted.task !== outcome.script || accepted.store !== outcome.store) {
-                throw new Error("Peer outcome does not match admission");
-              }
-              returned.resolve(outcome);
-              if (!origin.persistent) ledger.event(request, "outcome", outcome);
-              ledger.event(request, "delivered");
-            }).catch((error) => {
-              returned.reject(error);
+              this.grant(ledger, request, origin.persistent ? path : credentials),
+              this.#stop.signal,
+              false,
+            );
+            const worker = observation.closed.then(() => {}).catch((error) => {
               if (this.#stop.signal.aborted) return;
               const failure = diagnostic(error);
               ledger.event(request, "diagnostic", { ...failure, level: "error" });
@@ -274,24 +247,19 @@ export class Capabilities {
               console.error(error);
             }).finally(() => this.#workers.delete(worker));
             this.#workers.add(worker);
+            signal.throwIfAborted();
             const stopped = Promise.withResolvers<never>();
-            const abort = () => stopped.reject(signal.reason);
-            signal.addEventListener("abort", abort, { once: true });
-            try {
-              if (signal.aborted) abort();
-              value = {
-                agent: path,
-                request,
-                persist: origin.persistent,
-                ...await Promise.race([returned.promise, stopped.promise]),
-              };
-            } finally {
-              signal.removeEventListener("abort", abort);
-            }
+            using _cancellation = addAbortListener(signal, () => stopped.reject(signal.reason));
+            value = {
+              agent: path,
+              request,
+              persist: origin.persistent,
+              ...await Promise.race([observation.root, stopped.promise]),
+            };
           }
         }
       }
-      store.authorize(id, true, parseConfig(await Deno.readTextFile(join(directory, "ac.yaml")), directory));
+      store.authorize(id, true, await readConfig(directory));
       return value;
     } finally {
       clearInterval(watcher);
