@@ -1,5 +1,3 @@
-import { API } from "@discordjs/core/http-only";
-import { REST } from "@discordjs/rest";
 import { WebSocketManager, WebSocketShardEvents, WebSocketShardStatus } from "@discordjs/ws";
 import { DiscordSnowflake } from "@sapphire/snowflake";
 import {
@@ -16,14 +14,13 @@ import {
 } from "discord-api-types/v10";
 import { ByteSliceStream } from "@std/streams/byte-slice-stream";
 import { z } from "zod";
-import { diagnostic, formatDiagnostic, runAgent } from "./agent.ts";
+import { diagnostic, formatDiagnostic, Handle } from "./agent.ts";
 import { type ConnectorConfig, invocationConfig, optionValues } from "./config.ts";
 import { join } from "node:path";
-import { splitDiscordMessages } from "./discord/format.ts";
+import { deriveThreadTitle, splitDiscordMessages } from "./discord/format.ts";
 import { inspections } from "./discord/credentials.ts";
 import { route, selectPolicy } from "./route.ts";
-import type { Request } from "./store.ts";
-import { Runtime } from "./runtime.ts";
+import { Imports } from "./imports.ts";
 
 const Id = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
 
@@ -52,23 +49,23 @@ async function loadImages(attachments: readonly APIAttachment[], signal: AbortSi
   return images;
 }
 
-export async function runConnector({ token, config, commands }: {
+export async function runConnector({ token, config, commands, imports }: {
   token: string;
   config: ConnectorConfig;
   commands: ReadonlySet<string>;
+  imports: Imports;
 }) {
-  const rest = new REST({ version: "10", retries: 0 }).setToken(token);
-  const api = new API(rest);
-  await using runtime = new Runtime(config, api);
-  const store = runtime.store(config, true);
-  const temporary = runtime.store(config, false);
+  const api = await imports.api(config.directory);
+  const rest = api.rest;
+  const state = imports.state(config.directory);
+  await Deno.mkdir(join(config.directory, ".agc"), { recursive: true, mode: 0o700 });
   using lock = await Deno.open(join(config.directory, ".agc", "connector.lock"), {
     create: true,
     write: true,
     mode: 0o600,
   });
   if (!await lock.tryLock(true)) throw new Error("Connector is already running for this instance");
-  runtime.run();
+  const connectedAt = DiscordSnowflake.generate().toString();
   const gateway = new WebSocketManager({
     token,
     rest,
@@ -129,21 +126,15 @@ export async function runConnector({ token, config, commands }: {
     const action = command ? source.data.name : "message";
     const subcommand = command ? source.data.options?.[0]?.name : undefined;
     if (command && source.type === InteractionType.ApplicationCommandAutocomplete) {
-      using observing = runtime.observe(`catalog:${member}:${context.channel}`, false, 2000);
+      const signal = AbortSignal.any([imports.signal, AbortSignal.timeout(2000)]);
       let choices: { name: string; value: string }[] = [];
       try {
-        if (!policy || !["agent", "queue"].includes(action) || !observing) return;
+        if (!policy || !["agent", "queue"].includes(action)) return;
         const focused = fields.find((item) => "focused" in item && item.focused);
         const field = focused && policy.parameters[focused.name];
         if (!field?.autocomplete) throw new Error("autocomplete option is not enabled");
         const catalog = z.array(z.object({ ref: z.string(), name: z.string() })).parse(
-          await runAgent({
-            agent: policy,
-            context,
-            entry: "models",
-            input: { role: field.autocomplete },
-            signal: observing.signal,
-          }).result,
+          await imports.call(policy, "models", { role: field.autocomplete }, { context, signal }),
         );
         const query = String(args[focused!.name]).toLowerCase();
         const matches = catalog.filter((model) => `${model.ref} ${model.name}`.toLowerCase().includes(query)).slice(
@@ -151,16 +142,14 @@ export async function runConnector({ token, config, commands }: {
           25,
         );
         if (matches.some((model) => model.ref.length > 100)) throw new Error("model reference exceeds Discord limit");
-        observing.signal.throwIfAborted();
+        signal.throwIfAborted();
         choices = matches.map((model) => ({ name: model.ref, value: model.ref }));
       } catch (error) {
-        if (Deno.args.includes("--debug") && !observing?.signal.aborted) {
+        if (Deno.args.includes("--debug") && !signal.aborted) {
           console.error(formatDiagnostic(diagnostic(error), source.id, "models.autocomplete"));
         }
       } finally {
-        if (!observing?.controller.signal.aborted) {
-          await api.interactions.createAutocompleteResponse(source.id, source.token, { choices });
-        }
+        await api.interactions.createAutocompleteResponse(source.id, source.token, { choices });
       }
       return;
     }
@@ -179,28 +168,43 @@ export async function runConnector({ token, config, commands }: {
       if (command) throw new Error("This command is not configured here.");
       return;
     }
-    if (command && (action === "world" || Object.hasOwn(inspections, action))) {
-      const inspection = inspections[action === "world" ? `${action} ${subcommand}` : action];
+    if (command && (["world", "memory"].includes(action) || Object.hasOwn(inspections, action))) {
+      const inspection = inspections[["world", "memory"].includes(action) ? `${action} ${subcommand}` : action];
       if (!inspection) throw new Error("Unknown inspection command.");
       const permitted = policy.user?.members.includes(member);
       const rewind = action === "world" && subcommand === "rewind";
       if (rewind ? !permitted : !policy.inspect && !(inspection.permission === "world" && permitted)) {
         throw new Error("Inspection is not granted here.");
       }
-      using observing = runtime.observe(source.id);
-      if (!observing) throw new Error("All observation slots are occupied; retry shortly.");
+      const signal = AbortSignal.any([
+        imports.signal,
+        ...(config.limits.observation_ms ? [AbortSignal.timeout(config.limits.observation_ms)] : []),
+      ]);
+      if (action === "memory") {
+        const result = await imports.call(policy, `memory/${subcommand}`, args, { context, signal }) as Record<
+          string,
+          unknown
+        >;
+        const data = new TextEncoder().encode(JSON.stringify(result, null, 2));
+        await api.interactions.editReply(source.application_id, source.token, {
+          content: subcommand === "expand" ? "Original source records." : JSON.stringify(result),
+          files: subcommand === "expand"
+            ? [{ name: "source.json", data, contentType: "application/json; charset=utf-8" }]
+            : [],
+          allowed_mentions: { parse: [] },
+        });
+        return;
+      }
       const point = action === "world" ? args.point : args.point === undefined ? undefined : Id.parse(args.point);
       {
-        const value = await runAgent({
-          agent: policy,
-          context,
-          entry: action,
-          input: action === "world"
+        const value = await imports.call(
+          policy,
+          action,
+          action === "world"
             ? { ...args, action: subcommand }
             : { ...(point === undefined ? {} : { event: point }), ...("mode" in args ? { mode: args.mode } : {}) },
-          view: rewind ? "user" : "agent",
-          signal: observing.signal,
-        }).result;
+          { context, view: rewind ? "user" : "agent", signal },
+        );
         const { text, summary, ...result } = z.object({
           text: z.string(),
           summary: z.string(),
@@ -241,46 +245,33 @@ export async function runConnector({ token, config, commands }: {
       return;
     }
     const session = JSON.stringify([context.application, context.policy, member, context.channel]);
+    const lane = JSON.stringify([context.policy, member, context.channel]);
     if (action === "abort" || action === "queue" && subcommand !== "add") {
-      const requests = [store, temporary].flatMap((ledger) =>
-        ledger.open(context).map((item) => ({ ...item, ledger }))
+      const requests = z.array(Handle.extend({ state: z.string(), replace: z.boolean().optional() })).parse(
+        await imports.call(policy, "work", { lane }, { context }),
       );
       if (subcommand === "list") {
         return requests.length
-          ? requests.map((item) => {
-            const state = item.abort
-              ? item.facts.failure && !runtime.observing(item.ledger, item.id, item.abort)
-                ? "paused; retry /abort"
-                : "interrupting"
-              : runtime.observing(item.ledger, item.id)
-              ? "active"
-              : item.facts.observation_detached
-              ? "reattaching automatically"
-              : "queued";
-            return `${item.id} · ${state}`;
-          }).join("\n").slice(0, 2000)
+          ? requests.map((item) => `${item.request} · ${item.state}`).join("\n").slice(0, 2000)
           : "Queue is empty.";
       }
       const id = action === "queue" ? args.request : undefined;
-      const targets = requests.filter((item) =>
-        id ? item.id === id : item.source.replace || !!item.facts.preparation_started || !!item.facts.thread_attempt
-      );
+      const targets = requests.filter((item) => id ? item.request === id : item.replace || item.state === "active");
       if (id && !targets.length) throw new Error("Request is not in your queue.");
-      for (const item of targets) item.ledger.event(item.id, "abort_requested", { member });
-      runtime.drain();
+      for (const item of targets) await imports.call(policy, "cancel", Handle.parse(item), { context });
       return targets.length
         ? "Interruption requested. Performed effects are not rolled back."
         : "Nothing running here.";
     }
     if (action === "reset") {
-      runtime.sessions.delete(session);
+      imports.sessions.delete(session);
       return "Restored ac.yaml defaults here. History and world files are unchanged.";
     }
     if (request.attachments.length && !policy.images) throw new Error("This agent does not accept images.");
     const values = command && ["agent", "queue"].includes(action)
       ? Object.fromEntries(Object.entries(args).filter(([name]) => !["prompt", "image"].includes(name)))
       : {};
-    const preferences = runtime.sessions.get(session);
+    const preferences = imports.sessions.get(session);
     const overrides = optionValues(policy, { ...preferences, ...values });
     const inputOptions = invocationConfig(policy, {}, overrides, "agent", "input");
     if (action === "agent" && !request.input && !request.attachments.length) {
@@ -290,7 +281,7 @@ export async function runConnector({ token, config, commands }: {
           throw new Error(`${name} requires an inquiry.`);
         }
       }
-      runtime.sessions.set(session, overrides);
+      imports.sessions.set(session, overrides);
       return Object.values(policy.parameters).map((field) =>
         `${field.name}: ${Object.hasOwn(overrides, field.name) ? String(overrides[field.name]) : String(field.default)}`
       ).join("\n") + "\nApplies here · /reset restores defaults.";
@@ -298,7 +289,7 @@ export async function runConnector({ token, config, commands }: {
     if (action === "queue" && !request.input && !request.attachments.length) {
       throw new Error("Provide a prompt or image to queue.");
     }
-    let view: Request["source"]["view"] = "agent";
+    let view: "agent" | "user" = "agent";
     let code: string | undefined;
     const opening = /^(`{3,})janet[ \t]*(?:\r?\n|$)/.exec(request.input);
     if (opening) {
@@ -315,43 +306,97 @@ export async function runConnector({ token, config, commands }: {
       if (!policy.user?.members.includes(member)) throw new Error("Direct execution is not granted to you here.");
       if (request.attachments.length) throw new Error("Direct execution does not accept images.");
     }
-    const ledger = inputOptions.persist === false ? temporary : store;
-    const target = view === "user" && ledger.persistent
-      ? ledger.open(context).findLast((item) =>
-        item.source.view === "agent" && !item.abort && item.facts.application_accepted
-      )?.facts.application_accepted
-      : undefined;
-    const input = {
+    const persistent = inputOptions.persist !== false;
+    const input: Record<string, unknown> = {
       ...inputOptions,
-      ...(target ? { notify: target.task } : {}),
       ...(view === "user" ? { code } : {
         text: request.input || "Describe each attached image.",
         images: await loadImages(
           request.attachments,
-          AbortSignal.any(config.limits.observation_ms ? [AbortSignal.timeout(config.limits.observation_ms)] : []),
+          AbortSignal.any([
+            imports.signal,
+            ...(config.limits.observation_ms ? [AbortSignal.timeout(config.limits.observation_ms)] : []),
+          ]),
         ),
       }),
       at: new Date(request.at).toISOString(),
     };
-    const admitted = ledger.admit(
-      {
-        context,
-        input,
-        overrides: Object.fromEntries(
-          Object.entries(overrides).filter(([name]) => policy.parameters[name].path[0] === "config"),
-        ),
-        source: {
-          view,
+    const requestId = `${command ? "interaction" : "message"}:${config.identity.application}:${source.id}:0`;
+    try {
+      if (request.createThread) {
+        const original = await api.channels.getMessage(context.channel, context.message);
+        if (original.flags && original.flags & MessageFlags.HasThread) context.channel = original.id;
+        else {
+          const known = state.thread(requestId, persistent);
+          context.channel = known ?? (await api.channels.createThread(
+            context.channel,
+            {
+              name: deriveThreadTitle(request.input),
+              auto_archive_duration: 60,
+            },
+            context.message,
+            { signal: imports.signal },
+          )).id;
+        }
+        state.thread(requestId, persistent, context.channel);
+        context.parent = original.channel_id;
+        imports.sessions.set(JSON.stringify([context.application, context.policy, member, context.channel]), overrides);
+      }
+      const position = JSON.stringify([context.policy, member, context.channel]);
+      const lower = state.cursor(position, persistent);
+      const after = lower && BigInt(lower) > BigInt(connectedAt) ? lower : connectedAt;
+      const upper = (await api.channels.getMessages(context.channel, { limit: 1 }, { signal: imports.signal }))[0]?.id;
+      const records = [];
+      let cursor = after;
+      let scanned = 0;
+      if (upper) {
+        while (BigInt(cursor) < BigInt(upper)) {
+          const page =
+            (await api.channels.getMessages(context.channel, { after: cursor, limit: 100 }, { signal: imports.signal }))
+              .filter((message) => BigInt(message.id) <= BigInt(upper)).sort((a, b) =>
+                BigInt(a.id) < BigInt(b.id) ? -1 : 1
+              );
+          if (!page.length) break;
+          scanned += page.length;
+          if (scanned > policy.history) throw new Error("Catch-up exceeds history-records; position was not advanced");
+          const known = state.provenance(page.map((message) => message.id));
+          for (const message of page) {
+            if (
+              message.id === context.message || message.author.id === config.identity.bot || known.has(message.id) ||
+              !message.content
+            ) continue;
+            records.push({
+              key: `message:${context.application}:${message.id}:${
+                message.edited_timestamp ? Date.parse(message.edited_timestamp) : 0
+              }`,
+              author: message.author.id,
+              at: new Date(message.edited_timestamp ?? message.timestamp).toISOString(),
+              text: message.content,
+            });
+          }
+          cursor = page.at(-1)!.id;
+        }
+      }
+      if (records.length) {
+        const receipt = z.object({ store: z.string() }).parse(
+          await imports.call(policy, "append", { records, persist: persistent }, { context, override: overrides }),
+        );
+        if (!persistent) input.store = receipt.store;
+      }
+      const admitted = Handle.parse(
+        await imports.call(policy, action === "queue" ? "queue" : "self", {
+          ...input,
+          request: requestId,
+          lane: JSON.stringify([context.policy, member, context.channel]),
           replace: action !== "queue" && view === "agent",
-          preferences: request.createThread ? preferences : undefined,
-          createThread: request.createThread,
-        },
-      },
-      `${command ? "interaction" : "message"}:${config.identity.application}:${source.id}`,
-      ledger === store ? temporary : store,
-    );
-    runtime.drain();
-    if (command) return `${action === "queue" ? "Queued" : "Accepted"} ${admitted}. Results are posted here.`;
+        }, { context, override: overrides, view }),
+      );
+      if (upper) state.advance(position, upper, persistent);
+      if (command) return `${action === "queue" ? "Queued" : "Accepted"} ${admitted.request}. Results are posted here.`;
+    } catch (error) {
+      state.record(requestId, error, persistent);
+      throw error;
+    }
   };
 
   gateway.on(WebSocketShardEvents.Dispatch, async (packet, shardId) => {
@@ -411,10 +456,21 @@ export async function runConnector({ token, config, commands }: {
   gateway.on(WebSocketShardEvents.Error, (error) => console.error(formatDiagnostic(diagnostic(error))));
   gateway.on(WebSocketShardEvents.Ready, (data) => {
     console.log(`Connected as ${data.user.username}`);
-    runtime.drain();
-    runtime.flush();
+    for (const agent of Object.values(config.agents)) {
+      void imports.call(agent, "resume").catch((error) => console.error(formatDiagnostic(diagnostic(error))));
+    }
+    void imports.flush(config.directory).catch((error) => console.error(formatDiagnostic(diagnostic(error))));
   });
-  gateway.on(WebSocketShardEvents.Resumed, runtime.drain);
-  await gateway.connect();
-  await new Promise<never>(() => {});
+  const stopped = Promise.withResolvers<void>();
+  const shutdown = () => stopped.resolve();
+  Deno.addSignalListener("SIGINT", shutdown);
+  if (Deno.build.os !== "windows") Deno.addSignalListener("SIGTERM", shutdown);
+  try {
+    await gateway.connect();
+    await stopped.promise;
+  } finally {
+    Deno.removeSignalListener("SIGINT", shutdown);
+    if (Deno.build.os !== "windows") Deno.removeSignalListener("SIGTERM", shutdown);
+    await gateway.destroy();
+  }
 }

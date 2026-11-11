@@ -1,8 +1,8 @@
 import { Buffer } from "node:buffer";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { keyring } from "./credentials.ts";
+import { dataDirectory } from "./config.ts";
 
 const clientId = "app_EMoamEEZ73f0CkXaXp7hrann";
 const redirectUri = "http://localhost:1455/auth/callback";
@@ -19,7 +19,7 @@ const Token = z.object({
 });
 
 export async function codexCredential(grant?: Record<string, string>) {
-  const directory = join(Deno.env.get("XDG_STATE_HOME") ?? join(homedir(), ".local", "state"), "agc");
+  const directory = dataDirectory;
   await Deno.mkdir(directory, { recursive: true, mode: 0o700 });
   using lock = await Deno.open(join(directory, "codex.lock"), {
     create: true,

@@ -29,6 +29,25 @@ export const inspections: Record<string, {
     }],
   },
   render: { permission: "inspect", description: "Download readable and exact model requests", options: [point] },
+  "memory summarize": {
+    permission: "inspect",
+    description: "Summarize an inclusive source range; text is the summary itself",
+    options: [
+      { type: 4, name: "start", description: "First source event; omit for granted history", min_value: 1 },
+      { type: 4, name: "end", description: "Last source event; omit for current history", min_value: 1 },
+      { type: 3, name: "text", description: "The summary itself, not generation instructions", max_length: 6000 },
+    ],
+  },
+  "memory expand": {
+    permission: "inspect",
+    description: "Return original source without modification",
+    options: [point],
+  },
+  "memory invalidate": {
+    permission: "inspect",
+    description: "Invalidate the summary associated with a point or summary",
+    options: [point],
+  },
   "world view": {
     permission: "world",
     description: "Show the current world or a historical snapshot",
@@ -87,12 +106,15 @@ export async function registerCommand(token: string, application: string, agents
       name === "world rewind" ? !!agent.user : agent.inspect || command.permission === "world" && agent.user
     )
   );
-  const world = available.filter(([name]) => name.startsWith("world ")).map(([name, command]) => ({
-    type: 1,
-    name: name.slice(6),
-    description: command.description,
-    options: command.options,
-  }));
+  const groups = ["world", "memory"].flatMap((group) => {
+    const options = available.filter(([name]) => name.startsWith(`${group} `)).map(([name, command]) => ({
+      type: 1,
+      name: name.slice(group.length + 1),
+      description: command.description,
+      options: command.options,
+    }));
+    return options.length ? [{ name: group, description: `Inspect or modify ${group}`, options }] : [];
+  });
   const body = [
     ...(exposed.length ? [{ name: "agent", description: "Run the agent or change your settings", options }] : []),
     { name: "reset", description: "Restore ac.yaml settings for your messages here" },
@@ -116,9 +138,7 @@ export async function registerCommand(token: string, application: string, agents
       description: command.description,
       options: command.options,
     })),
-    ...(world.length
-      ? [{ name: "world", description: "Inspect or rewind committed world images", options: world }]
-      : []),
+    ...groups,
   ];
   await new REST({ version: "10" }).setToken(token).put(`/applications/${application}/commands`, { body });
   return new Set(body.map((command) => command.name));

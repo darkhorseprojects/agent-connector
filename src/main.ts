@@ -1,8 +1,9 @@
 import manifest from "../deno.json" with { type: "json" };
-import { diagnostic, formatDiagnostic, runAgent } from "./agent.ts";
+import { diagnostic, formatDiagnostic } from "./agent.ts";
 import { join, resolve } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { keyring, readSecret } from "./credentials.ts";
+import { Imports } from "./imports.ts";
 
 async function main(): Promise<void> {
   const [command, ...args] = Deno.args.filter((value) => !["--debug", "--json"].includes(value));
@@ -21,8 +22,7 @@ async function main(): Promise<void> {
       const { loginCodex } = await import("./codex.ts");
       await loginCodex();
     } else {
-      const key = await readSecret(`${args[0]} API key`);
-      await (await keyring(args[0])).setPassword(key);
+      await (await keyring(args[0])).setPassword(await readSecret(`${args[0]} API key`));
       console.log(`Stored ${args[0]} API key in the platform keyring.`);
     }
     return;
@@ -31,10 +31,9 @@ async function main(): Promise<void> {
     if (args.length !== 1 || args[0] !== "codex") throw new Error("usage: agc credential codex");
     const { codexCredential } = await import("./codex.ts");
     const credential = await codexCredential();
-    console.log(JSON.stringify({
-      Authorization: `Bearer ${credential.access}`,
-      "ChatGPT-Account-Id": credential.account,
-    }));
+    console.log(
+      JSON.stringify({ Authorization: `Bearer ${credential.access}`, "ChatGPT-Account-Id": credential.account }),
+    );
     return;
   }
   if (command === "create" && args.length === 3 && args[1] === "--from") {
@@ -42,45 +41,13 @@ async function main(): Promise<void> {
     console.log((await createInstance(args[0], resolve(args[2]))).directory);
     return;
   }
-  if (command === "incident" && args.length >= 1 && args.length <= 2) {
-    const { Store } = await import("./store.ts");
-    const directory = await Deno.realPath(resolve(args[1] ?? "."));
-    const { admission, records } = Store.incident(
-      directory,
-      args[0],
-      Deno.args.includes("--debug") || Deno.args.includes("--json"),
-    );
-    if (admission.persistent) {
-      const { readConfig } = await import("./config.ts");
-      const config = await readConfig(directory);
-      const errors = await runAgent({
-        agent: config.agents[admission.context.policy],
-        context: admission.context,
-        entry: "diagnostics",
-        input: { request: args[0] },
-      }).result as typeof records;
-      records.push(...errors);
-      records.sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
-    }
-    if (Deno.args.includes("--json")) console.log(JSON.stringify(records, null, 2));
-    else {
-      for (const row of records) {
-        const body = Deno.args.includes("--debug") ? JSON.stringify(row.data, null, 2) : formatDiagnostic(
-          { code: row.data.code ?? row.kind, message: row.data.message ?? "" },
-          undefined,
-          row.data.stage,
-        );
-        console.log(
-          stripVTControlCharacters(`${row.created_at} · ${row.source} #${row.id} · ${row.kind}\n${body}\n`),
-        );
-      }
-    }
-    return;
+  if (
+    !["connect", "init", "check", "run", "incident"].includes(command) ||
+    args.length > (command === "incident" ? 2 : 1) || command === "incident" && !args.length
+  ) {
+    throw new Error("usage: agc connect|init|check|run [DIRECTORY], or agc incident ID [DIRECTORY]");
   }
-  if (!["connect", "init", "check", "run"].includes(command) || args.length > 1) {
-    throw new Error(`usage: agc connect|init|check|run [DIRECTORY]`);
-  }
-  const directory = resolve(args[0] ?? ".");
+  const directory = resolve(args[command === "incident" ? 1 : 0] ?? ".");
   if (command === "connect") await Deno.mkdir(directory, { recursive: true, mode: 0o700 });
   const path = await Deno.realPath(directory);
   if (Deno.build.os !== "windows" && ((await Deno.stat(path)).mode! & 0o077)) {
@@ -88,7 +55,6 @@ async function main(): Promise<void> {
   }
   const configPath = join(path, "ac.yaml");
   const { emptyConfig, parseConfig } = await import("./config.ts");
-  const { configureInstance } = await import("./instance.ts");
   let source: string;
   try {
     source = await Deno.readTextFile(configPath);
@@ -98,19 +64,36 @@ async function main(): Promise<void> {
     await Deno.writeTextFile(configPath, source, { createNew: true, mode: 0o600 });
   }
   const deployment = parseConfig(source, path, command === "connect");
-  const config = await configureInstance(
-    deployment,
-    deployment.limits.observation_ms ? AbortSignal.timeout(deployment.limits.observation_ms) : undefined,
-  );
-  const { agents } = config;
+  await using imports = new Imports(deployment.limits);
+  const agents: Record<string, import("./config.ts").Agent> = {};
+  for (const [name, agent] of Object.entries(deployment.agents)) agents[name] = (await imports.open(agent)).agent;
   for (const [name, agent] of Object.entries(agents)) {
     if (command === "init") {
       if (!agent.initialize) throw new Error("application does not expose instance initialization");
-      await runAgent({ agent, entry: agent.initialize, input: {} }).result;
+      await imports.call(agent, agent.initialize);
     }
     if (command === "check") console.log(`${name}: ${agent.module}`);
   }
   if (["init", "check"].includes(command)) return;
+  if (command === "incident") {
+    const records = imports.state(path).incident(args[0]);
+    for (const agent of Object.values(agents)) {
+      const errors = await imports.call(agent, "diagnostics", { request: args[0] }) as typeof records;
+      records.push(...errors);
+    }
+    records.sort((a, b) => a.created_at.localeCompare(b.created_at));
+    if (Deno.args.includes("--json")) console.log(JSON.stringify(records, null, 2));
+    else {for (const row of records) {
+        console.log(
+          stripVTControlCharacters(
+            `${row.created_at} · ${row.source} #${row.id} · ${row.kind}\n${
+              Deno.args.includes("--debug") ? JSON.stringify(row.data, null, 2) : formatDiagnostic(row.data)
+            }`,
+          ),
+        );
+      }}
+    return;
+  }
   const { botInviteUrl, loadCredential, registerCommand, saveCredential, validateToken } = await import(
     "./discord/credentials.ts"
   );
@@ -129,7 +112,8 @@ async function main(): Promise<void> {
     await runConnector({
       token: credential.token,
       commands,
-      config: { ...config, agents, identity: { application: credential.application, bot: credential.bot } },
+      imports,
+      config: { ...deployment, agents, identity: { application: credential.application, bot: credential.bot } },
     });
   }
 }
@@ -137,6 +121,6 @@ async function main(): Promise<void> {
 if (import.meta.main) {
   main().catch((error) => {
     console.error(formatDiagnostic(diagnostic(error)));
-    Deno.exit(1);
+    Deno.exitCode = 1;
   });
 }

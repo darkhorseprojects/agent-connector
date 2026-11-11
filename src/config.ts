@@ -1,13 +1,17 @@
-import manifest from "../deno.json" with { type: "json" };
 import { createHash } from "node:crypto";
-import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { extname, isAbsolute, join, relative, resolve } from "node:path";
+import { homedir } from "node:os";
 import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
 import { z } from "zod";
 
-export const libraryDirectory = Deno.build.standalone
-  ? join(dirname(Deno.realPathSync(Deno.execPath())), "lib", "agc", manifest.version)
-  : fileURLToPath(new URL("../packages/", import.meta.url));
+export const dataDirectory = join(
+  Deno.build.os === "windows"
+    ? Deno.env.get("LOCALAPPDATA")!
+    : Deno.build.os === "darwin"
+    ? join(homedir(), "Library", "Application Support")
+    : Deno.env.get("XDG_DATA_HOME") ?? join(homedir(), ".local", "share"),
+  "agc",
+);
 
 const Text = z.string().min(1).regex(/^[^\0]+$/);
 const Positive = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
@@ -18,7 +22,7 @@ const AgentSource = z.strictObject({
   directory: Text.optional(),
   environment: z.record(Text, Text).optional(),
   module: Text.default("src/main.janet"),
-  imports: z.array(z.enum(["exa", "tinyfish"]))
+  imports: z.array(Text.regex(/^[a-z][a-z0-9_-]{0,31}$/))
     .refine((items) => new Set(items).size === items.length).default([]),
   transport: z.strictObject({
     "frame-bytes": Positive.max(2147483647),
@@ -38,9 +42,7 @@ const AgentSource = z.strictObject({
 });
 const Root = z.strictObject({
   version: z.literal(1),
-  concurrency: Positive.default(4),
   limits: z.strictObject({
-    pending_requests: Positive.default(32),
     observation_ms: z.number().int().min(0).max(2147483647).default(0),
     stop_ms: Positive,
     rpc_bytes: Positive.default(8388608),
@@ -75,6 +77,8 @@ const Parameter = z.strictObject({
 const Description = z.strictObject({
   contract: z.literal("inquiry-v1"),
   initialize: ProfileField.optional(),
+  import: z.strictObject({ entry: Text, exports: z.record(Text, Text) }),
+  history: Positive,
   profile: z.strictObject({ field: ProfileField, inference: ProfileField.optional() }).optional(),
   parameters: z.array(Parameter),
 });
@@ -115,6 +119,7 @@ export function parseConfig(source: string, directory: string, allowEmpty = fals
         throw new TypeError("module must belong to its source installation");
       }
       const agent = {
+        name,
         instance: directory,
         directory: location,
         peers,
@@ -149,6 +154,14 @@ export function parseConfig(source: string, directory: string, allowEmpty = fals
       }];
     }),
   );
+  for (const agent of Object.values(agents)) {
+    for (const name of agent.imports) {
+      if (!["exa", "tinyfish"].includes(name) && !agents[name] && !peers[name]) {
+        throw new TypeError(`unknown import: ${name}`);
+      }
+      if (name === agent.name) throw new TypeError("an agent cannot import itself through Connector");
+    }
+  }
   if (!allowEmpty && !Object.keys(agents).length) throw new TypeError("at least one agent must be defined");
   for (const routes of Object.values(root.routes)) {
     for (const selected of Object.values(routes)) {
@@ -233,6 +246,8 @@ export function configureParameters(agent: Deployment, source: unknown) {
     ...agent,
     parameters,
     initialize: description.initialize,
+    import: description.import,
+    history: description.history,
     profileField: profile?.field,
   };
 }

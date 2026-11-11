@@ -440,6 +440,9 @@
       "integrity": "sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg=="
     }
   },
+  "remote": {
+    "https://raw.githubusercontent.com/darkhorseprojects/portable-agents/2d91bf3fbddc120966d83260a0bcf8d86049d122/sdk/mod.ts": "8cf0358d32f2501d236545cf9117e00f637eab9ceb15ec4d48bd0fd5aa78c9d2"
+  },
   "workspace": {
     "dependencies": [
       "jsr:@std/streams@1.2.0",
@@ -452,9 +455,6 @@
       "npm:discord-api-types@0.38.53",
       "npm:mdast-util-from-markdown@2.0.2",
       "npm:zod@4.6.7"
-    ],
-    "links": {
-      "jsr:@darkhorseprojects/portable-agents@0.2.0": {}
-    }
+    ]
   }
 }

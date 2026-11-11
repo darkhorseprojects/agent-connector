@@ -2,45 +2,22 @@ import { decode, encode, type Message } from "@darkhorseprojects/portable-agents
 import { stripVTControlCharacters } from "node:util";
 import { addAbortListener } from "node:events";
 import { z } from "zod";
-import {
-  type Deployment,
-  invocationConfig,
-  type InvocationContext,
-  libraryDirectory,
-  type Overrides,
-} from "./config.ts";
+import type { Deployment } from "./config.ts";
 
 export type Diagnostic = Extract<Message, { type: "error" }>["error"];
-type Observation = { type: "stderr"; text: string } | { type: "output"; value: unknown };
 export const DiagnosticSchema = z.object({
   code: z.string(),
   message: z.string(),
   detail: z.string().optional(),
   context: z.record(z.string(), z.unknown()).optional(),
 });
-export const Admission = z.strictObject({
-  type: z.literal("admission"),
+export const Handle = z.object({
   script: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
   store: z.string().min(1),
   request: z.string().min(1),
   persist: z.boolean(),
 });
-export const Outcome = z.discriminatedUnion("state", [
-  z.object({
-    script: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
-    store: z.string().min(1),
-    state: z.literal("done"),
-    value: z.unknown(),
-    error: DiagnosticSchema.optional(),
-  }),
-  z.object({
-    script: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
-    store: z.string().min(1),
-    state: z.enum(["failed", "cancelled"]),
-    value: z.unknown().optional(),
-    error: DiagnosticSchema.optional(),
-  }),
-]);
+export type WorkHandle = z.infer<typeof Handle>;
 
 export class AgentError extends Error {
   constructor(
@@ -78,204 +55,128 @@ export function formatDiagnostic(value: Diagnostic, request?: string, stage?: st
   );
 }
 
-export function runAgent(options: {
-  agent: Deployment & { profileField?: string };
-  context?: InvocationContext;
-  input?: unknown;
-  override?: Overrides;
-  expires?: number | null;
-  capability?: { url: string; token: string; [Symbol.dispose](): void };
-  entry?: string;
-  after?: number;
-  store?: string;
-  view?: "agent" | "user";
-  signal?: AbortSignal;
-  observe?: (event: Observation) => void;
-}) {
-  const { agent, context, input } = options;
-  let child: Deno.ChildProcess;
-  let request: Uint8Array;
-  try {
-    const variables = { ...context, guild: context?.guild ?? "", directory: agent.directory };
-    const config = options.entry === "describe"
-      ? Object.fromEntries(Object.entries(agent.config).filter(([, value]) => !JSON.stringify(value).includes("${")))
-      : invocationConfig(agent, variables, options.override, options.view);
-    for (
-      const profile of [
-        config,
-        ...(agent.profileField && config[agent.profileField]
-          ? [config[agent.profileField] as Record<string, unknown>]
-          : []),
-      ]
-    ) {
-      profile.identity = agent.instance;
-      if (context?.caller) profile.caller = context.caller;
-      const janet = profile.janet as { imports?: Record<string, { module: string }> } | undefined;
-      for (const item of Object.values(janet?.imports ?? {})) {
-        if (item.module.startsWith("@connector/")) {
-          item.module = `${libraryDirectory}/${item.module.slice("@connector/".length)}.janet`;
-        }
-      }
-    }
-    const imports: Record<string, unknown> = {};
-    for (
-      const target of [
-        ...(agent.discord ? ["discord"] : []),
-        ...Object.keys(agent.peers),
-        ...agent.imports.map((name) => `connector/${name}`),
-      ]
-    ) {
-      imports[target === "discord" ? "connector/discord" : target] = {
-        target,
-        exports: target === "discord"
-          ? {
-            invoke: "Connector-authorized Discord operations.",
-            receipt: "Read a committed Discord delivery receipt.",
-          }
-          : target === "connector/exa" || target === "connector/tinyfish"
-          ? { search: "Connector-authorized search.", fetch: "Connector-authorized retrieval." }
-          : {
-            self: "Execute independent peer work and return its committed root outcome.",
-            status: "Inspect peer work by its original operation identity.",
-          },
-      };
-    }
-    options.signal?.throwIfAborted();
-    request = encode({
-      version: 1,
-      type: "call",
-      method: options.entry ?? "self",
-      params: {
-        input: options.expires != null && (options.entry ?? "self") === "self" && input &&
-            typeof input === "object" && ["text", "code"].some((key) => key in input)
-          ? { ...input, deadline: options.expires / 1000 }
-          : input ?? {},
-        config,
-        imports,
-        after: options.after,
-        store: options.store,
-      },
-    }, agent.limits.frameBytes);
-    child = new Deno.Command("janet", {
-      args: [agent.module],
-      cwd: agent.directory,
-      env: {
-        ...agent.environment,
-        PA_FRAME_BYTES: String(agent.limits.frameBytes),
-        AGC_CAPABILITY_URL: options.capability?.url ?? "",
-        AGC_CAPABILITY_TOKEN: options.capability?.token ?? "",
-      },
-      stdin: "piped",
-      stdout: "piped",
-      stderr: "piped",
-    }).spawn();
-  } catch (error) {
-    options.capability?.[Symbol.dispose]();
-    throw error;
-  }
+export type LiveAgent = ReturnType<typeof openAgent>;
+
+export function openAgent(
+  agent: Deployment,
+  capability: { url: string; token: string },
+  observe: (value: unknown) => void,
+) {
+  const child = new Deno.Command("janet", {
+    args: [agent.module],
+    cwd: agent.directory,
+    env: {
+      ...agent.environment,
+      PA_FRAME_BYTES: String(agent.limits.frameBytes),
+      AGC_CAPABILITY_URL: capability.url,
+      AGC_CAPABILITY_TOKEN: capability.token,
+    },
+    stdin: "piped",
+    stdout: "piped",
+    stderr: "piped",
+  }).spawn();
+  const writer = child.stdin.getWriter();
+  const ready = Promise.withResolvers<void>();
+  const pending = new Map<string, PromiseWithResolvers<unknown>>();
   const status = child.status;
-  void status.finally(() => options.capability?.[Symbol.dispose]());
-  return {
-    process: child,
-    result: (async (): Promise<unknown> => {
-      const failure = new AbortController();
-      const signal = AbortSignal.any([failure.signal, ...(options.signal ? [options.signal] : [])]);
-      const writing = ReadableStream.from([request]).pipeTo(child.stdin, { signal }).catch((error) =>
-        failure.abort(error)
-      );
-      let stderr = "";
-      const logs = (async () => {
-        for await (const text of child.stderr.pipeThrough(new TextDecoderStream(), { signal })) {
-          stderr = (stderr + stripVTControlCharacters(text)).slice(-agent.limits.frameBytes);
-          if (options.observe) options.observe({ type: "stderr", text });
-          else if (Deno.args.includes("--debug")) console.error(stripVTControlCharacters(text));
-        }
-      })().catch((error) => {
-        if (!signal.aborted) failure.abort(error);
-      });
-      const admission = setTimeout(
-        () =>
-          failure.abort(new AgentError("AdmissionTimeout", "Source readiness timed out; admission may have occurred")),
-        agent.limits.admissionSeconds * 1000,
-      );
-      let result: unknown;
-      let caught: unknown;
-      let eof = false;
-      try {
-        let failed = false;
-        try {
-          for await (
-            const message of decode(
-              child.stdout.pipeThrough(
-                new TransformStream<Uint8Array, Uint8Array>({
-                  flush() {
-                    eof = true;
-                  },
-                }),
-                { signal },
-              ),
-              agent.limits.frameBytes,
-            )
-          ) {
-            switch (message.type) {
-              case "ready":
-                clearTimeout(admission);
-                break;
-              case "event":
-                options.observe?.({ type: "output", value: message.value });
-                break;
-              case "result":
-                result = message.value;
-                break;
-              case "error":
-                throw new AgentError(
-                  message.error.code,
-                  message.error.message,
-                  message.error.detail,
-                  message.error.context,
-                );
-              default:
-                throw new Error("Source replied with a call");
+  let sequence = 0;
+  let loaded = false;
+  let closing = false;
+  let failure: unknown;
+  let stderr = "";
+  const timeout = setTimeout(() => {
+    failure = new AgentError("AdmissionTimeout", "Agent readiness timed out");
+    child.kill("SIGKILL");
+  }, agent.limits.admissionSeconds * 1000);
+  const logs = (async () => {
+    for await (const text of child.stderr.pipeThrough(new TextDecoderStream())) {
+      stderr = (stderr + stripVTControlCharacters(text)).slice(-agent.limits.frameBytes);
+      if (Deno.args.includes("--debug")) console.error(stripVTControlCharacters(text));
+    }
+  })();
+  const closed = (async () => {
+    try {
+      for await (const message of decode(child.stdout, agent.limits.frameBytes)) {
+        if (message.type === "ready") {
+          if (loaded) throw new Error("Duplicate agent readiness");
+          loaded = true;
+          clearTimeout(timeout);
+          ready.resolve();
+        } else {
+          if (!loaded) throw new Error("Missing agent readiness");
+          if (message.type === "event") observe(message.value);
+          else {
+            if (message.type === "call") throw new Error("Agent replied with a call");
+            const response = pending.get(message.id);
+            if (!response) throw new Error("Unexpected agent response identity");
+            pending.delete(message.id);
+            if (message.type === "result") response.resolve(message.value);
+            else {
+              const { code, message: text, detail, context } = message.error;
+              response.reject(new AgentError(code, text, detail, context));
             }
           }
-        } catch (error) {
-          failed = true;
-          caught = error;
         }
-        if (!failed || eof && !(caught instanceof AgentError)) {
-          signal.throwIfAborted();
-          const stopped = Promise.withResolvers<never>();
-          using _cancellation = addAbortListener(signal, () => stopped.reject(signal.reason));
-          const exit = await Promise.race([status, stopped.promise]);
-          await Promise.all([writing, logs]);
-          signal.throwIfAborted();
-          if (!exit.success) {
-            throw new AgentError("ProcessFailure", `Janet exited ${exit.code}`, undefined, {
-              exit: exit.code,
-              signal: exit.signal,
-              ...(failed ? { cause: diagnostic(caught) } : {}),
-            });
-          }
-        }
-        signal.throwIfAborted();
-        if (failed) throw caught;
-        return result;
-      } catch (error) {
-        caught = signal.aborted ? signal.reason : error;
-      } finally {
-        clearTimeout(admission);
-        failure.abort();
-        child.unref();
-        await Promise.all([writing, logs]);
       }
-      if (caught instanceof AgentError) throw caught;
-      const value = diagnostic(caught);
-      throw new AgentError(
-        value.code,
-        value.message,
-        [value.detail, stderr.trim()].filter(Boolean).join("\n"),
-        value.context,
-      );
-    })(),
+      if (!closing) throw new AgentError("ProcessFailure", "Agent connection ended unexpectedly", stderr);
+    } catch (error) {
+      failure ??= error;
+      try {
+        child.kill("SIGKILL");
+      } catch (killError) {
+        if (!(killError instanceof Deno.errors.NotFound)) throw killError;
+      }
+    } finally {
+      clearTimeout(timeout);
+      const exit = await status;
+      await logs;
+      failure ??= !exit.success || pending.size
+        ? new AgentError("ProcessFailure", `Janet exited ${exit.code}`, stderr)
+        : new AgentError("HostClosed", "Agent host closed");
+      ready.reject(failure);
+      for (const response of pending.values()) response.reject(failure);
+      pending.clear();
+    }
+  })();
+  void ready.promise.catch(() => {});
+  return {
+    process: child,
+    ready: ready.promise,
+    closed,
+    async call(method: string, params: unknown, signal?: AbortSignal): Promise<unknown> {
+      await ready.promise;
+      signal?.throwIfAborted();
+      if (failure || closing) throw failure ?? new Error("Agent host is closing");
+      const id = String(++sequence);
+      const response = Promise.withResolvers<unknown>();
+      const stopped = Promise.withResolvers<never>();
+      pending.set(id, response);
+      using _cancellation = signal ? addAbortListener(signal, () => stopped.reject(signal.reason)) : undefined;
+      const result = Promise.race([response.promise, stopped.promise]);
+      try {
+        await writer.write(encode({ version: 1, type: "call", id, method, params }, agent.limits.frameBytes));
+      } catch (error) {
+        pending.delete(id);
+        response.reject(error);
+      }
+      return await result;
+    },
+    async close(milliseconds: number) {
+      if (closing) return await closed;
+      closing = true;
+      const kill = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch (error) {
+          if (!(error instanceof Deno.errors.NotFound)) console.error(error);
+        }
+      }, milliseconds);
+      try {
+        await writer.close().catch(() => {});
+        await closed;
+      } finally {
+        clearTimeout(kill);
+      }
+    },
   };
 }

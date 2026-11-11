@@ -4,6 +4,21 @@ import type { Limits } from "./config.ts";
 import { keyring } from "./credentials.ts";
 import { ByteSliceStream } from "@std/streams/byte-slice-stream";
 
+export const webExports = {
+  exa: {
+    search:
+      "(exa/search request) returns Exa JSON. Required :query. Optional :type (auto/deep), :numResults, :includeDomains, :excludeDomains, :startPublishedDate, :endPublishedDate, :contents. Dates are ISO timestamps. Contents accepts :text, :highlights, :maxAgeHours; defaults to highlights.",
+    fetch:
+      "(exa/fetch request) returns page JSON and statuses. Required :urls. Optional :text (default true), :highlights, :maxAgeHours. Use :text {:maxCharacters n} to bound each page.",
+  },
+  tinyfish: {
+    search:
+      "(tinyfish/search request) returns TinyFish JSON. Required :query. Optional :purpose, :location, :language, :include_domains, :exclude_domains, :recency_minutes, :after_date, :before_date, :domain_type, :pub_year_min, :pub_year_max, :page. Domain filters are strings; dates are YYYY-MM-DD.",
+    fetch:
+      "(tinyfish/fetch request) retrieves up to ten :urls. Optional :purpose, :format, :links, :image_links, :iframe_links, :ttl, :per_url_timeout_ms. Inspect :results and :errors. No browser control.",
+  },
+};
+
 const Text = z.string().min(1).regex(/^[^\0]+$/);
 const HttpUrl = z.url({ protocol: /^https?$/ });
 const ExaText = z.union([

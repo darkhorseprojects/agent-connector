@@ -1,19 +1,6 @@
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
-import { configureParameters, parseConfig } from "./config.ts";
-import { runAgent } from "./agent.ts";
-
-export async function configureInstance(config: ReturnType<typeof parseConfig>, signal?: AbortSignal) {
-  const agents: Record<string, import("./config.ts").Agent> = {};
-  for (const [name, agent] of Object.entries(config.agents)) {
-    agents[name] = configureParameters(agent, await runAgent({ agent, entry: "describe", signal }).result);
-    if (agent.user) {
-      await runAgent({ agent: { ...agent, config: agent.user.config }, entry: "describe", signal }).result;
-    }
-  }
-  return { ...config, agents };
-}
+import { dataDirectory, parseConfig } from "./config.ts";
 
 export async function createInstance(name: string, from: string) {
   if (!/^[a-z0-9_-]{1,32}$/.test(name)) throw new Error("invalid instance name");
@@ -23,9 +10,7 @@ export async function createInstance(name: string, from: string) {
   const entries = Object.entries(config.agents);
   if (entries.length !== 1) throw new Error("instance creation requires one named deployment");
   const [previous] = entries[0];
-  const local = Deno.env.get("LOCALAPPDATA");
-  if (Deno.build.os === "windows" && !local) throw new Error("LOCALAPPDATA is required");
-  const root = Deno.build.os === "windows" ? join(local!, "agents") : join(homedir(), ".agents");
+  const root = join(dirname(dataDirectory), "agents");
   await Deno.mkdir(root, { recursive: true, mode: 0o700 });
   const directory = join(await Deno.realPath(root), name);
   const added = await new Deno.Command("git", {
