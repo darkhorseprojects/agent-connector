@@ -23,11 +23,11 @@ export async function discord(
   api: API,
   method: string,
   params: unknown,
-  grants: Readonly<Record<string, readonly string[]>>,
+  routes: Readonly<Record<string, { methods: readonly string[] }>>,
   signal: AbortSignal,
 ): Promise<unknown> {
   const { channel } = z.object({ channel: Id }).parse(params);
-  if (!grants[channel]?.includes(method)) throw new Error("Discord binding or channel is not granted");
+  if (!routes[channel]?.methods.includes(method)) throw new Error("Discord binding or channel is not granted");
   switch (method) {
     case "list-messages": {
       const request = Channel.extend({

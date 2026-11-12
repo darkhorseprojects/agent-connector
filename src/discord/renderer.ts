@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { deriveThreadTitle, splitDiscordMessages } from "./format.ts";
-import { DiagnosticSchema } from "../agent.ts";
+import { DiagnosticSchema } from "../runtime/agent.ts";
 
 const Id = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
 const Frame = z.strictObject({
@@ -54,16 +54,6 @@ export function render(value: unknown) {
     messages: parts.map((part, index) => ({
       content: [part.content.trimEnd(), index === parts.length - 1 ? footer : ""].filter(Boolean).join("\n"),
       key: `${frame.store}/${frame.sequence}/${index}`,
-      presentation: {
-        agent: frame.agent,
-        request: frame.request,
-        script: frame.script,
-        call: frame.call,
-        kind: frame.kind,
-        event: point,
-        sequence: index === parts.length - 1 ? frame.sequence : undefined,
-      },
-      persistent: frame.persist,
     })),
   };
 }

@@ -2,7 +2,7 @@ import { decode, encode, type Message } from "@darkhorseprojects/portable-agents
 import { stripVTControlCharacters } from "node:util";
 import { addAbortListener } from "node:events";
 import { z } from "zod";
-import type { Deployment } from "./config.ts";
+import type { Deployment } from "../config.ts";
 
 export type Diagnostic = Extract<Message, { type: "error" }>["error"];
 export const DiagnosticSchema = z.object({
@@ -17,7 +17,6 @@ export const Handle = z.object({
   request: z.string().min(1),
   persist: z.boolean(),
 });
-export type WorkHandle = z.infer<typeof Handle>;
 
 export class AgentError extends Error {
   constructor(
@@ -64,22 +63,25 @@ export function openAgent(
 ) {
   const connection = new AbortController();
   const incoming = new Set<string>();
+  const bytes = agent.transport["frame-bytes"];
   const child = new Deno.Command("janet", {
-    args: [agent.module],
+    args: ["-t", agent.module],
     cwd: agent.directory,
-    env: {
-      ...agent.environment,
-      PA_FRAME_BYTES: String(agent.limits.frameBytes),
-      PA_HANDLE: agent.handle,
-    },
+    env: { ...agent.environment, PA_FRAME_BYTES: String(bytes), PA_HANDLE: agent.handle },
     stdin: "piped",
     stdout: "piped",
     stderr: "piped",
   }).spawn();
+  const kill = () => {
+    try {
+      child.kill("SIGKILL");
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) console.error(error);
+    }
+  };
   const writer = child.stdin.getWriter();
   const ready = Promise.withResolvers<void>();
   const pending = new Map<string, PromiseWithResolvers<unknown>>();
-  const status = child.status;
   let sequence = 0;
   let loaded = false;
   let closing = false;
@@ -87,77 +89,72 @@ export function openAgent(
   let stderr = "";
   const timeout = setTimeout(() => {
     failure = new AgentError("AdmissionTimeout", "Agent readiness timed out");
-    child.kill("SIGKILL");
-  }, agent.limits.admissionSeconds * 1000);
+    kill();
+  }, agent.transport["admission-seconds"] * 1000);
   const logs = (async () => {
     for await (const text of child.stderr.pipeThrough(new TextDecoderStream())) {
-      stderr = (stderr + stripVTControlCharacters(text)).slice(-agent.limits.frameBytes);
+      stderr = (stderr + stripVTControlCharacters(text)).slice(-bytes);
       if (Deno.args.includes("--debug")) console.error(stripVTControlCharacters(text));
     }
   })();
   const closed = (async () => {
     try {
-      for await (const message of decode(child.stdout, agent.limits.frameBytes)) {
+      for await (const message of decode(child.stdout, bytes)) {
         if (message.type === "ready") {
-          if (loaded) throw new Error("Duplicate agent readiness");
-          if (message.handle !== agent.handle) throw new Error("Agent handle differs from its definition");
+          if (loaded || message.handle !== agent.handle) throw new Error("Invalid agent readiness");
           loaded = true;
           clearTimeout(timeout);
           ready.resolve();
-        } else {
-          if (!loaded) throw new Error("Missing agent readiness");
-          if (message.type === "event") observe(message.value);
-          else {
-            if (message.type === "call") {
-              if (message.caller !== agent.handle) throw new Error("Child asserted an unauthenticated caller");
-              if (incoming.has(message.id)) throw new Error("Duplicate outstanding incoming call");
-              incoming.add(message.id);
-              void (async () => {
-                let bytes: Uint8Array;
-                try {
-                  const value = await invoke(message, connection.signal);
-                  bytes = encode({ type: "result", id: message.id, value }, agent.limits.frameBytes);
-                } catch (error) {
-                  bytes = encode({ type: "error", id: message.id, error: diagnostic(error) }, agent.limits.frameBytes);
-                }
-                await writer.write(bytes);
-                incoming.delete(message.id);
-              })().catch((error) => {
-                failure ??= error;
-                connection.abort(error);
-                if (!closing) {
-                  try {
-                    child.kill("SIGKILL");
-                  } catch (killError) {
-                    if (!(killError instanceof Deno.errors.NotFound)) console.error(killError);
-                  }
-                }
-              });
-              continue;
+          continue;
+        }
+        if (!loaded) throw new Error("Missing agent readiness");
+        if (message.type === "event") {
+          observe(message.value);
+          continue;
+        }
+        if (message.type === "call") {
+          if (message.caller !== agent.handle) throw new Error("Child asserted an unauthenticated caller");
+          if (incoming.has(message.id)) throw new Error("Duplicate outstanding incoming call");
+          incoming.add(message.id);
+          void (async () => {
+            let response: Message;
+            try {
+              response = { type: "result", id: message.id, value: await invoke(message, connection.signal) };
+            } catch (error) {
+              response = { type: "error", id: message.id, error: diagnostic(error) };
             }
-            const response = pending.get(message.id);
-            if (!response) throw new Error("Unexpected agent response identity");
-            pending.delete(message.id);
-            if (message.type === "result") response.resolve(message.value);
-            else {
-              const { code, message: text, detail, context } = message.error;
-              response.reject(new AgentError(code, text, detail, context));
+            let encoded: Uint8Array;
+            try {
+              encoded = encode(response, bytes);
+            } catch (error) {
+              encoded = encode({ type: "error", id: message.id, error: diagnostic(error) }, bytes);
             }
-          }
+            await writer.write(encoded);
+            incoming.delete(message.id);
+          })().catch((error) => {
+            failure ??= error;
+            connection.abort(error);
+            if (!closing) kill();
+          });
+          continue;
+        }
+        const response = pending.get(message.id);
+        if (!response) throw new Error("Unexpected agent response identity");
+        pending.delete(message.id);
+        if (message.type === "result") response.resolve(message.value);
+        else {
+          const { code, message: text, detail, context } = message.error;
+          response.reject(new AgentError(code, text, detail, context));
         }
       }
       if (!closing) throw new AgentError("ProcessFailure", "Agent connection ended unexpectedly", stderr);
     } catch (error) {
       failure ??= error;
-      try {
-        child.kill("SIGKILL");
-      } catch (killError) {
-        if (!(killError instanceof Deno.errors.NotFound)) throw killError;
-      }
+      kill();
     } finally {
       connection.abort(failure ?? new Error("Agent connection closed"));
       clearTimeout(timeout);
-      const exit = await status;
+      const exit = await child.status;
       await logs;
       failure ??= !exit.success || pending.size
         ? new AgentError("ProcessFailure", `Janet exited ${exit.code}`, stderr)
@@ -169,7 +166,6 @@ export function openAgent(
   })();
   void ready.promise.catch(() => {});
   return {
-    process: child,
     ready: ready.promise,
     closed,
     async call(
@@ -189,7 +185,7 @@ export function openAgent(
       using _cancellation = signal ? addAbortListener(signal, () => stopped.reject(signal.reason)) : undefined;
       const result = Promise.race([response.promise, stopped.promise]);
       try {
-        await writer.write(encode({ type: "call", id, caller, method, params, imports }, agent.limits.frameBytes));
+        await writer.write(encode({ type: "call", id, caller, method, params, imports }, bytes));
       } catch (error) {
         pending.delete(id);
         response.reject(error);
@@ -200,18 +196,12 @@ export function openAgent(
       if (closing) return await closed;
       closing = true;
       connection.abort(new Error("Agent host is closing"));
-      const kill = setTimeout(() => {
-        try {
-          child.kill("SIGKILL");
-        } catch (error) {
-          if (!(error instanceof Deno.errors.NotFound)) console.error(error);
-        }
-      }, milliseconds);
+      const timer = setTimeout(kill, milliseconds);
       try {
         await writer.close().catch(() => {});
         await closed;
       } finally {
-        clearTimeout(kill);
+        clearTimeout(timer);
       }
     },
   };

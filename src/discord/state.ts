@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { AllowedMentionsTypes } from "discord-api-types/v10";
 import type { API } from "@discordjs/core/http-only";
-import { AgentError, type Diagnostic, diagnostic } from "../agent.ts";
+import { AgentError, type Diagnostic, diagnostic } from "../runtime/agent.ts";
 import type { InvocationContext } from "../config.ts";
 
 export type Owner = {
@@ -13,9 +13,7 @@ export type Owner = {
 export type Delivery = {
   key: string;
   content: string;
-  persistent?: boolean;
   mentions?: boolean;
-  presentation?: Record<string, unknown>;
 };
 type Receipt = Delivery & {
   owner: Owner;
@@ -112,9 +110,6 @@ export class DiscordState {
 
   stage(owner: Owner, channel: string, messages: readonly Delivery[], persistent: boolean, sequence?: number) {
     for (const message of messages) {
-      if (message.persistent !== undefined && message.persistent !== persistent) {
-        throw new Error("Delivery persistence differs from its source");
-      }
       const previous = this.#deliveries.get(message.key);
       if (previous) {
         if (
@@ -144,9 +139,9 @@ export class DiscordState {
   }
 
   provenance(messages: readonly string[]) {
-    return new Map(
+    return new Set(
       [...this.#deliveries.values()].filter((item) => item.message && messages.includes(item.message))
-        .map((item) => [item.message!, item.presentation ?? { kind: "capability", agent: item.owner.handle }]),
+        .map((item) => item.message!),
     );
   }
 

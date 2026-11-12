@@ -14,13 +14,13 @@ import {
 } from "discord-api-types/v10";
 import { ByteSliceStream } from "@std/streams/byte-slice-stream";
 import { z } from "zod";
-import { diagnostic, formatDiagnostic, Handle } from "./agent.ts";
-import { type ConnectorConfig, invocationConfig, optionValues } from "./config.ts";
+import { diagnostic, formatDiagnostic, Handle } from "../runtime/agent.ts";
+import { type ConnectorConfig, invocationConfig } from "../config.ts";
 import { join } from "node:path";
-import { deriveThreadTitle, splitDiscordMessages } from "./discord/format.ts";
-import { inspections } from "./discord/credentials.ts";
-import { route, selectPolicy } from "./route.ts";
-import { Imports } from "./imports.ts";
+import { deriveThreadTitle, splitDiscordMessages } from "./format.ts";
+import { inspections } from "./commands.ts";
+import { route, selectPolicy } from "./routes.ts";
+import { Imports } from "../runtime/host.ts";
 
 const Id = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
 
@@ -55,11 +55,13 @@ export async function runConnector({ token, config, commands, imports }: {
   commands: ReadonlySet<string>;
   imports: Imports;
 }) {
-  const api = await imports.api(config.directory);
+  const definition = config.definition;
+  const settings = definition.imports.discord!;
+  const api = await imports.api(definition.handle);
   const rest = api.rest;
-  const state = imports.state(config.directory);
-  await Deno.mkdir(join(config.directory, ".agc"), { recursive: true, mode: 0o700 });
-  using lock = await Deno.open(join(config.directory, ".agc", "connector.lock"), {
+  const state = imports.state(definition);
+  await Deno.mkdir(join(definition.instance, ".agc"), { recursive: true, mode: 0o700 });
+  using lock = await Deno.open(join(definition.instance, ".agc", "connector.lock"), {
     create: true,
     write: true,
     mode: 0o600,
@@ -113,12 +115,11 @@ export async function runConnector({ token, config, commands, imports }: {
       application: config.identity.application,
       policy: "",
       message: source.id,
-      messageChannel: command ? undefined : channelId,
       parent,
     };
-    const selected = selectPolicy(config, context);
+    const selected = selectPolicy(definition, context);
     context.policy = selected.policy!;
-    const policy = config.agents[context.policy];
+    const policy = config.profiles[context.policy];
     const fields = command
       ? (source.data.options ?? []).flatMap((item) => "options" in item ? item.options ?? [] : [item])
       : [];
@@ -171,14 +172,14 @@ export async function runConnector({ token, config, commands, imports }: {
     if (command && (["world", "memory"].includes(action) || Object.hasOwn(inspections, action))) {
       const inspection = inspections[["world", "memory"].includes(action) ? `${action} ${subcommand}` : action];
       if (!inspection) throw new Error("Unknown inspection command.");
-      const permitted = policy.user?.members.includes(member);
+      const permitted = selected.execute !== undefined;
       const rewind = action === "world" && subcommand === "rewind";
-      if (rewind ? !permitted : !policy.inspect && !(inspection.permission === "world" && permitted)) {
+      if (rewind ? !permitted : !settings.inspect && !(action === "world" && permitted)) {
         throw new Error("Inspection is not granted here.");
       }
       const signal = AbortSignal.any([
         imports.signal,
-        ...(config.limits.observation_ms ? [AbortSignal.timeout(config.limits.observation_ms)] : []),
+        ...(definition.limits.observation_ms ? [AbortSignal.timeout(definition.limits.observation_ms)] : []),
       ]);
       if (action === "memory") {
         const result = await imports.call(policy, `memory/${subcommand}`, args, { context, signal }) as Record<
@@ -224,7 +225,7 @@ export async function runConnector({ token, config, commands, imports }: {
         }];
         if (
           (action === "world" ? data.length : files.reduce((size, file) => size + file.data.length, 0)) >
-            config.limits.rpc_bytes
+            definition.limits.rpc_bytes
         ) {
           throw new Error("Inspection exceeds rpc_bytes; increase the configured limit.");
         }
@@ -267,13 +268,13 @@ export async function runConnector({ token, config, commands, imports }: {
       imports.sessions.delete(session);
       return "Restored ac.yaml defaults here. History and world files are unchanged.";
     }
-    if (request.attachments.length && !policy.images) throw new Error("This agent does not accept images.");
+    if (request.attachments.length && !settings.images) throw new Error("This agent does not accept images.");
     const values = command && ["agent", "queue"].includes(action)
       ? Object.fromEntries(Object.entries(args).filter(([name]) => !["prompt", "image"].includes(name)))
       : {};
     const preferences = imports.sessions.get(session);
-    const overrides = optionValues(policy, { ...preferences, ...values });
-    const inputOptions = invocationConfig(policy, {}, overrides, "agent", "input");
+    const overrides = { ...preferences, ...values };
+    const inputOptions = invocationConfig(policy, {}, overrides, "input");
     if (action === "agent" && !request.input && !request.attachments.length) {
       for (const name of Object.keys(values)) {
         const field = policy.parameters[name];
@@ -303,7 +304,7 @@ export async function runConnector({ token, config, commands, imports }: {
       }
     }
     if (view === "user") {
-      if (!policy.user?.members.includes(member)) throw new Error("Direct execution is not granted to you here.");
+      if (!selected.execute) throw new Error("Direct execution is not granted to you here.");
       if (request.attachments.length) throw new Error("Direct execution does not accept images.");
     }
     const persistent = inputOptions.persist !== false;
@@ -315,7 +316,7 @@ export async function runConnector({ token, config, commands, imports }: {
           request.attachments,
           AbortSignal.any([
             imports.signal,
-            ...(config.limits.observation_ms ? [AbortSignal.timeout(config.limits.observation_ms)] : []),
+            ...(definition.limits.observation_ms ? [AbortSignal.timeout(definition.limits.observation_ms)] : []),
           ]),
         ),
       }),
@@ -456,10 +457,10 @@ export async function runConnector({ token, config, commands, imports }: {
   gateway.on(WebSocketShardEvents.Error, (error) => console.error(formatDiagnostic(diagnostic(error))));
   gateway.on(WebSocketShardEvents.Ready, (data) => {
     console.log(`Connected as ${data.user.username}`);
-    for (const agent of Object.values(config.agents)) {
-      void imports.call(agent, "resume").catch((error) => console.error(formatDiagnostic(diagnostic(error))));
-    }
-    void imports.flush(config.directory).catch((error) => console.error(formatDiagnostic(diagnostic(error))));
+    void imports.call(config.profiles[definition.profile], "resume").catch((error) =>
+      console.error(formatDiagnostic(diagnostic(error)))
+    );
+    void imports.flush(definition).catch((error) => console.error(formatDiagnostic(diagnostic(error))));
   });
   const stopped = Promise.withResolvers<void>();
   const shutdown = () => stopped.resolve();

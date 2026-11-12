@@ -1,8 +1,8 @@
 import { Buffer } from "node:buffer";
 import { join } from "node:path";
 import { z } from "zod";
-import { keyring } from "./credentials.ts";
-import { dataDirectory } from "./config.ts";
+import { keyring } from "./keyring.ts";
+import { dataDirectory } from "../config.ts";
 
 const clientId = "app_EMoamEEZ73f0CkXaXp7hrann";
 const redirectUri = "http://localhost:1455/auth/callback";
