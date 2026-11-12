@@ -9,7 +9,8 @@ agents:
     imports: [exa]
     transport: { frame-bytes: 16777216, admission-seconds: 10 }
     discord:
-      capability: true
+      channels:
+        "000000000000000000": [list-messages, get-message, create-message, add-reaction]
       inspect: true
       images: true
       options: [config/chat, config/rerank, config/thinking, config/rounds, input/parent, input/persist]

@@ -5,8 +5,7 @@ import { AgentError, type Diagnostic, diagnostic } from "../agent.ts";
 import type { InvocationContext } from "../config.ts";
 
 export type Owner = {
-  directory: string;
-  name: string;
+  handle: string;
   store: string;
   request: string;
   context: InvocationContext;
@@ -34,7 +33,6 @@ export class DiscordState {
   readonly #temporary: Record<string, string> = {};
   readonly #deliveries: Map<string, Receipt>;
   readonly #channels = new Map<string, Promise<void>>();
-  readonly #signals = new Map<string, AbortSignal>();
   readonly #incidents: Record<string, Incident[]>;
 
   constructor(readonly directory: string, readonly maximum: number, readonly signal: AbortSignal) {
@@ -104,8 +102,8 @@ export class DiscordState {
     if (persistent) this.#save();
   }
 
-  observations(name: string) {
-    const prefix = `observe:${name}:`;
+  observations(handle: string) {
+    const prefix = `observe:${handle}:`;
     return Object.fromEntries(
       Object.entries(this.#positions).filter(([key]) => key.startsWith(prefix))
         .map(([key, value]) => [key.slice(prefix.length), Number(value)]),
@@ -121,6 +119,7 @@ export class DiscordState {
       if (previous) {
         if (
           previous.content !== message.content || previous.channel !== channel ||
+          previous.owner.handle !== owner.handle || previous.owner.store !== owner.store ||
           previous.owner.request !== owner.request
         ) {
           throw new Error("Delivery identity reused with different content");
@@ -136,7 +135,7 @@ export class DiscordState {
       this.#deliveries.set(message.key, { ...message, owner, channel, persistent });
     }
     if (persistent) {
-      const key = `observe:${owner.name}:${owner.store}`;
+      const key = `observe:${owner.handle}:${owner.store}`;
       if (sequence !== undefined && sequence > Number(this.#positions[key] ?? 0)) {
         this.#positions[key] = String(sequence);
       }
@@ -144,21 +143,10 @@ export class DiscordState {
     }
   }
 
-  receipt(request: string, operation: string) {
-    const record = this.#deliveries.get(`import:${operation}`);
-    return record?.owner.request === request && record.message
-      ? { state: "done", value: { id: record.message } }
-      : { state: "unknown" };
-  }
-
-  owns(request: string, message: string) {
-    return [...this.#deliveries.values()].some((item) => item.owner.request === request && item.message === message);
-  }
-
   provenance(messages: readonly string[]) {
     return new Map(
       [...this.#deliveries.values()].filter((item) => item.message && messages.includes(item.message))
-        .map((item) => [item.message!, item.presentation ?? { kind: "capability", agent: item.owner.directory }]),
+        .map((item) => [item.message!, item.presentation ?? { kind: "capability", agent: item.owner.handle }]),
     );
   }
 
@@ -191,30 +179,6 @@ export class DiscordState {
     return value;
   }
 
-  async deliver(
-    owner: Owner,
-    channel: string,
-    message: Delivery,
-    persistent: boolean,
-    api: API,
-    signal: AbortSignal,
-    authorize: (owner: Owner) => Promise<unknown>,
-  ) {
-    this.stage(owner, channel, [message], persistent);
-    this.#signals.set(message.key, signal);
-    try {
-      await this.flush(api, authorize);
-      const record = this.#deliveries.get(message.key)!;
-      if (record.error) {
-        throw new AgentError(record.error.code, record.error.message, record.error.detail, record.error.context);
-      }
-      if (!record.message) throw new AgentError("DeliveryUncertain", "Delivery has an attempt but no receipt");
-      return { id: record.message };
-    } finally {
-      this.#signals.delete(message.key);
-    }
-  }
-
   async flush(api: API, authorize: (owner: Owner) => Promise<unknown>) {
     const channels = new Set(
       [...this.#deliveries.values()].filter((item) => !item.attempted && !item.error).map((item) => item.channel),
@@ -226,15 +190,14 @@ export class DiscordState {
           for (const record of this.#deliveries.values()) {
             if (record.channel !== channel || record.attempted || record.error) continue;
             try {
-              const current = this.#signals.get(record.key) ?? this.signal;
-              current.throwIfAborted();
+              this.signal.throwIfAborted();
               await authorize(record.owner);
               record.attempted = new Date().toISOString();
               if (record.persistent) this.#save();
               record.message = (await api.channels.createMessage(channel, {
                 content: record.content,
                 allowed_mentions: { parse: record.mentions ? [AllowedMentionsTypes.User] : [], replied_user: false },
-              }, { signal: current })).id;
+              }, { signal: this.signal })).id;
             } catch (error) {
               record.error = diagnostic(error);
             }

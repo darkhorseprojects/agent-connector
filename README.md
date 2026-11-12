@@ -52,15 +52,21 @@ the platform application-data directory's `agents` directory: XDG data on Linux,
 macOS, and `%LOCALAPPDATA%` on Windows. Connector's shared local data, including its Codex refresh lock, uses the
 adjacent `agc` directory. Credentials remain in the platform keyring.
 
+Each `agents.NAME.handle` in the agent's own `ac.yaml` is authoritative. Owner startup saves a UUIDv4 once when absent;
+imports require the saved definition and never generate or override its handle. Creating a new instance generates a new
+handle. Renaming or moving an existing agent retains it. Conflicting resolved definitions are rejected. Handles identify
+authors and persisted ownership, not credentials or automatic permission continuity. Users retain authenticated provider
+identities. Paths, configured names, revisions, store IDs and work references remain separate.
+
 ## Work and imports
 
-One live Zinc child is reused per canonical instance directory and configured agent name. Discovery, commands, imports
-and work calls use the same connection. Each child receives that deployment's directory, module, environment,
-configuration and grants. Connector closes stdin on shutdown, waits up to `stop_ms`, then terminates a child that has
-not stopped. It never unrefs children or starts detached execution. Do not run overlapping Connector hosts for the same
-deployment/store.
+One live Zinc child is reused per resolved durable agent handle. Discovery, commands, imports and work calls use the
+same connection. Each child receives that deployment's directory, module, environment, configuration and grants.
+Connector closes stdin on shutdown, waits up to `stop_ms`, then terminates a child that has not stopped. It never unrefs
+children or starts detached execution. Do not run overlapping Connector hosts for the same deployment/store.
 
-Zinc advertises its import entry and operations in `describe`. Grant another deployment by its actual name:
+Owner-only discovery supplies Discord command metadata, not export advertisements. Grant another deployment by its
+actual name:
 
 ```yaml
 agents:
@@ -69,20 +75,38 @@ agents:
 ```
 
 `research` must be another configured deployment, or a same-named deployment in a granted peer directory. Invoke
-`(research request)`, never `(research/self request)`. The normal entry returns a work handle; `research/wait`,
-`research/status` and `research/cancel` operate on that handle. There are no generated proxies, additional routers or
-wrapper packages.
+`(research {:text "Review this" :persist true})`, never `(research/self request)`. The entry returns an admission
+handle; `research/status` and `research/wait` accept it. The peer dispatcher registers only `self`, `status` and `wait`.
+Memory, queues, cancellation, diagnostics, configuration and recovery remain on separate authorized owner/local
+dispatch. There are no generated proxies or wrapper packages.
 
-Cross-instance peers require reciprocal grants, matching persistence, and both code grants for code input. They use the
-target's configuration, not the caller's. Temporary delegated work and memory use a host-local RAM session; delegation
-cannot turn temporary information into persistent work. Imported work retains its caller reference in Zinc, so
-revocation can be checked without a Connector work ledger.
+Cross-instance peers require reciprocal grants, explicitly permitted persistence, and both code grants for code input.
+They use the target's own configuration. Persistence is an explicit admission argument, not inherited from a hidden
+source operation. Temporary target work stays in that host's RAM and disappears with it. Work ownership uses the
+preserved authenticated caller and still requires current grants; no Connector execution ledger or cross-process
+continuation guarantee is introduced.
 
-Connector also supplies `discord/context`, `discord/list-messages`, `discord/get-message`, `discord/receipt`, message
-creation/edit/deletion and reactions; `exa/search`, `exa/fetch`, `tinyfish/search`, and `tinyfish/fetch`. All go through
-the existing owner-held capability endpoint. The process bearer stays in RAM/environment. Every call rechecks the
-originating Zinc operation, current configuration, routing, grants and caller authority. Cancellation/revocation
-interrupts associated network requests; an external effect may already have occurred.
+Connector supplies Discord message/history/reaction bindings, `exa/search`, `exa/fetch`, `tinyfish/search` and
+`tinyfish/fetch` over the same bidirectional PA connection. PA codecs validate flat call-envelope import documentation;
+Connector keeps routes and checks current caller, binding and resource grants independently. Zinc applies its local
+binding selections and native grants. Documentation grants no authority. There is no second HTTP protocol, bearer, Janet
+adapter, generic invocation context or originating Zinc operation lookup.
+
+Discord requests identify resources explicitly, for example:
+
+```janet
+(discord/add-reaction {:channel "123456789012345678" :message "234567890123456789" :emoji "👋"})
+```
+
+Configure `discord.channels` as channel IDs mapped to allowed methods such as `get-message`, `create-message` and
+`add-reaction`. All Discord bindings take one request object with `channel`; message operations also require `message`,
+creation/editing require `text`, and reactions require `emoji`. Listing accepts optional `limit` and `before`. Connector
+selects credentials locally. Channel/action grants and Discord's own permissions authorize access, not a Zinc request's
+identity. There is no implicit context or operation-receipt binding.
+
+Zinc retains effect attempts, cancellation fences and recovery evidence. Connector aborts network requests on connection
+loss, shutdown or provider timeout; cancelling Zinc work does not guarantee cancellation of an external action already
+dispatched. Unknown external outcomes require verification, not automatic retry.
 
 ## Discord interface
 
@@ -98,8 +122,8 @@ interrupts associated network requests; an external effect may already have occu
 - `/memory invalidate [point]`: invalidate the associated summary. Omitted point selects the latest summary.
 
 Memory commands require the configured inspection grant. Expansion is returned as JSON preserving individual source
-strings. Native Janet and imported-agent operations use the same Zinc implementation. No old summary/expand aliases are
-installed.
+strings. Locally granted native Janet and owner commands use the same Zinc implementation. Imported agents have no
+memory interface. No old summary/expand aliases are installed.
 
 Queue capacity is Zinc's `pending-requests`; execution concurrency is Zinc's `parallel`. Connector no longer owns
 `concurrency` or `limits.pending_requests`. Immediate inquiries replace eligible current inquiries in the same lane;
@@ -137,8 +161,10 @@ ambiguous external effect is automatically replayed.
 
 Stop intake, finish or explicitly cancel old work, and drain deliveries before this coordinated update. Preserve the
 Zinc database and identity. Export the old Connector ledger's persistent `cursors`, known `deliveries`, delivery errors
-and retained incident snapshots into `discord.json` before removing the old ledger. A delivery's owner identifies its
-instance directory, configured name, Zinc store identity, request and Discord context. Preserve
+and retained incident snapshots into `discord.json` before removing the old ledger. A delivery's owner retains the
+emitting agent's durable `handle`, Zinc `store`, `request` and Discord `context`, not its location or configured name.
+Provision handles first, then convert old delivery owners and `observe:NAME:STORE` positions using verified owned
+definitions. Historical bot IDs and ambiguous `self` authors must not be blindly relabeled. Preserve
 attempted-without-receipt records as attempted; do not reset them to unsent. Snapshot fields are `positions`,
 `deliveries` and `incidents`; `src/discord/state.ts` defines their exact shapes. Finish this offline conversion before
 starting the new Connector.

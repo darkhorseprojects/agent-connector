@@ -1,12 +1,13 @@
 # Release notes
 
-Connector handles capabilities in an owner-held, request-scoped broker instead of a process per call. Temporary requests
-and delivery state stay in RAM. Peer delegation cannot change persistence.
+Connector uses the existing bidirectional PA connection for capabilities. The separate HTTP broker, bearer tokens and
+Zinc-operation polling are removed. Agent-to-agent dispatch registers only self, status and wait; authorized owner/local
+interfaces retain queues, cancellation, memory, configuration, diagnostics and recovery.
 
-Durable requests reattach after source-process loss. Zinc root outcomes arrive independently of remaining VM work; peer
-calls return actual root outcomes rather than admissions. Full Janet source uses clojure fences, and independent
-output/results reply to its retained source receipt with code fences and existing reasoning/footer presentation.
+Each agent's own ac.yaml retains its durable handle. Owner initialization saves a UUIDv4 when absent; importers read
+without overriding it. New instances receive new handles. Names, locations, credentials and revisions remain separate
+from authorship. Current grants still govern every dispatch.
 
-Uncertain effects remain available for model-led inspection, including request-scoped Discord receipts by original
-operation identity. Execution failures remain terminal and ambiguous sends are not blindly repeated. Configured
-authority remains checked without tying requests to source-file hashes. Versions and database layouts are unchanged.
+Discord capability arguments name channels and messages explicitly, with channel/action grants and locally selected
+credentials. Exa and TinyFish remain Connector-owned. Disconnected calls and ambiguous external effects are not retried
+automatically. No cross-process work durability is promised. Versions and database layouts are unchanged.

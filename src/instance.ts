@@ -3,7 +3,7 @@ import { parse as parseYaml, stringify as stringifyYaml } from "@std/yaml";
 import { dataDirectory, parseConfig } from "./config.ts";
 
 export async function createInstance(name: string, from: string) {
-  if (!/^[a-z0-9_-]{1,32}$/.test(name)) throw new Error("invalid instance name");
+  if (!/^(?!(?:discord|exa|tinyfish)$)[a-z0-9_-]{1,32}$/.test(name)) throw new Error("invalid instance name");
   const origin = await Deno.realPath(from);
   const source = await Deno.readTextFile(join(origin, "ac.yaml"));
   const config = parseConfig(source, origin);
@@ -22,7 +22,7 @@ export async function createInstance(name: string, from: string) {
   if (Deno.build.os !== "windows") await Deno.chmod(directory, 0o700);
   const document = parseYaml(source) as Record<string, unknown>;
   const agent = (document.agents as Record<string, Record<string, unknown>>)[previous];
-  document.agents = { [name]: { ...agent, directory: "." } };
+  document.agents = { [name]: { ...agent, handle: crypto.randomUUID(), directory: "." } };
   document.routes = Object.fromEntries(
     Object.entries(config.routes).map((
       [kind, routes],

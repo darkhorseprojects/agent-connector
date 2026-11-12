@@ -441,7 +441,7 @@
     }
   },
   "remote": {
-    "https://raw.githubusercontent.com/darkhorseprojects/portable-agents/2d91bf3fbddc120966d83260a0bcf8d86049d122/sdk/mod.ts": "8cf0358d32f2501d236545cf9117e00f637eab9ceb15ec4d48bd0fd5aa78c9d2"
+    "https://raw.githubusercontent.com/darkhorseprojects/portable-agents/af081d778037aee40332d4db4f5933c63cfda0fe/sdk/mod.ts": "8214d1b06f7a79a9f68e92ec2b5e0785887450413b5c5265d40232e7e41c06c6"
   },
   "workspace": {
     "dependencies": [

@@ -19,6 +19,7 @@ const Id = Text.regex(/^\d{17,20}$/);
 const Routes = z.record(Id, Text).default({});
 const ObjectSource = z.record(z.string(), z.unknown());
 const AgentSource = z.strictObject({
+  handle: Text.optional(),
   directory: Text.optional(),
   environment: z.record(Text, Text).optional(),
   module: Text.default("src/main.janet"),
@@ -29,7 +30,18 @@ const AgentSource = z.strictObject({
     "admission-seconds": z.number().positive(),
   }),
   discord: z.strictObject({
-    capability: z.boolean().default(false),
+    channels: z.record(
+      Id,
+      z.array(z.enum([
+        "list-messages",
+        "get-message",
+        "create-message",
+        "edit-message",
+        "delete-message",
+        "add-reaction",
+        "remove-reaction",
+      ])),
+    ).default({}),
     inspect: z.boolean().default(false),
     images: z.boolean().default(false),
     options: z.array(Text).refine((items) => new Set(items).size === items.length).default([]),
@@ -51,14 +63,14 @@ const Root = z.strictObject({
     grant_lifetime_ms: z.number().int().min(0).max(2147483647).default(86400000),
   }),
   peers: z.record(
-    Text.regex(/^(?!discord$)[a-z][a-z0-9_-]{0,31}$/),
+    Text.regex(/^(?!(?:discord|exa|tinyfish)$)[a-z][a-z0-9_-]{0,31}$/),
     z.strictObject({
       directory: Text,
       code: z.boolean().default(false),
       temporary: z.boolean().default(false),
     }),
   ).default({}),
-  agents: z.record(Text.regex(/^[a-z0-9_-]{1,32}$/), AgentSource),
+  agents: z.record(Text.regex(/^(?!(?:discord|exa|tinyfish)$)[a-z0-9_-]{1,32}$/), AgentSource),
   routes: z.strictObject({ members: Routes, channels: Routes, guilds: Routes }),
 });
 const ProfileField = Text.regex(/^(?!__proto__$|prototype$|constructor$)[A-Za-z_][A-Za-z0-9_-]*$/);
@@ -75,9 +87,7 @@ const Parameter = z.strictObject({
     .refine((items) => new Set(items).size === items.length).optional(),
 });
 const Description = z.strictObject({
-  contract: z.literal("inquiry-v1"),
-  initialize: ProfileField.optional(),
-  import: z.strictObject({ entry: Text, exports: z.record(Text, Text) }),
+  initialize: Text.optional(),
   history: Positive,
   profile: z.strictObject({ field: ProfileField, inference: ProfileField.optional() }).optional(),
   parameters: z.array(Parameter),
@@ -99,7 +109,6 @@ export type InvocationContext = Readonly<{
   message: string;
   parent?: string;
   messageChannel?: string;
-  caller?: { agent: string; request: string };
 }>;
 
 export function parseConfig(source: string, directory: string, allowEmpty = false) {
@@ -107,10 +116,11 @@ export function parseConfig(source: string, directory: string, allowEmpty = fals
   const peers = Object.fromEntries(
     Object.entries(root.peers).map((
       [name, peer],
-    ) => [name, { ...peer, directory: resolve(directory, peer.directory) }]),
+    ) => [name, { ...peer, directory: Deno.realPathSync(resolve(directory, peer.directory)) }]),
   );
   const agents = Object.fromEntries(
     Object.entries(root.agents).map(([name, input]) => {
+      if (!input.handle) throw new TypeError(`agent ${name} needs a handle in its own ac.yaml`);
       const location = Deno.realPathSync(resolve(directory, input.directory ?? "."));
       if (extname(input.module) !== ".janet") throw new TypeError("unsupported source runtime");
       const module = Deno.realPathSync(resolve(location, input.module));
@@ -119,6 +129,7 @@ export function parseConfig(source: string, directory: string, allowEmpty = fals
         throw new TypeError("module must belong to its source installation");
       }
       const agent = {
+        handle: input.handle,
         name,
         instance: directory,
         directory: location,
@@ -127,7 +138,7 @@ export function parseConfig(source: string, directory: string, allowEmpty = fals
         environment: expandTemplate(input.environment, { directory: location }) as Record<string, string> | undefined,
         module,
         limits: { frameBytes: input.transport["frame-bytes"], admissionSeconds: input.transport["admission-seconds"] },
-        discord: input.discord.capability,
+        discord: input.discord.channels,
         inspect: input.discord.inspect,
         images: input.discord.images,
         options: input.discord.options,
@@ -154,7 +165,10 @@ export function parseConfig(source: string, directory: string, allowEmpty = fals
       }];
     }),
   );
+  const handles = new Set<string>();
   for (const agent of Object.values(agents)) {
+    if (handles.has(agent.handle)) throw new TypeError(`conflicting agent handle: ${agent.handle}`);
+    handles.add(agent.handle);
     for (const name of agent.imports) {
       if (!["exa", "tinyfish"].includes(name) && !agents[name] && !peers[name]) {
         throw new TypeError(`unknown import: ${name}`);
@@ -171,8 +185,27 @@ export function parseConfig(source: string, directory: string, allowEmpty = fals
   return { ...root, peers, directory, agents };
 }
 
-export async function readConfig(directory: string) {
-  return parseConfig(await Deno.readTextFile(join(directory, "ac.yaml")), directory);
+export async function readConfig(directory: string, initialize = false, allowEmpty = false) {
+  directory = await Deno.realPath(directory);
+  const path = join(directory, "ac.yaml");
+  using file = await Deno.open(path, { read: true, write: initialize });
+  await file.lock(initialize);
+  const source = await Deno.readTextFile(path);
+  if (!initialize) return parseConfig(source, directory, allowEmpty);
+  const document = parseYaml(source) as Record<string, unknown>;
+  const root = Root.parse(document);
+  let changed = false;
+  for (const [name, agent] of Object.entries(root.agents)) {
+    if (agent.handle !== undefined) continue;
+    (document.agents as Record<string, Record<string, unknown>>)[name].handle = crypto.randomUUID();
+    changed = true;
+  }
+  const resolved = parseConfig(stringifyYaml(document), directory, allowEmpty);
+  if (changed) {
+    await Deno.writeTextFile(path, stringifyYaml(document));
+    await file.sync();
+  }
+  return resolved;
 }
 
 export function emptyConfig(): string {
@@ -246,7 +279,6 @@ export function configureParameters(agent: Deployment, source: unknown) {
     ...agent,
     parameters,
     initialize: description.initialize,
-    import: description.import,
     history: description.history,
     profileField: profile?.field,
   };

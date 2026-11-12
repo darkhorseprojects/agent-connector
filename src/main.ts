@@ -54,16 +54,14 @@ async function main(): Promise<void> {
     throw new Error("instance directory must be private; run chmod 700 on the instance directory");
   }
   const configPath = join(path, "ac.yaml");
-  const { emptyConfig, parseConfig } = await import("./config.ts");
-  let source: string;
+  const { emptyConfig, readConfig } = await import("./config.ts");
   try {
-    source = await Deno.readTextFile(configPath);
+    await Deno.stat(configPath);
   } catch (error) {
     if (command !== "connect" || !(error instanceof Deno.errors.NotFound)) throw error;
-    source = emptyConfig();
-    await Deno.writeTextFile(configPath, source, { createNew: true, mode: 0o600 });
+    await Deno.writeTextFile(configPath, emptyConfig(), { createNew: true, mode: 0o600 });
   }
-  const deployment = parseConfig(source, path, command === "connect");
+  const deployment = await readConfig(path, true, command === "connect");
   await using imports = new Imports(deployment.limits);
   const agents: Record<string, import("./config.ts").Agent> = {};
   for (const [name, agent] of Object.entries(deployment.agents)) agents[name] = (await imports.open(agent)).agent;

@@ -59,17 +59,18 @@ export type LiveAgent = ReturnType<typeof openAgent>;
 
 export function openAgent(
   agent: Deployment,
-  capability: { url: string; token: string },
   observe: (value: unknown) => void,
+  invoke: (call: Extract<Message, { type: "call" }>, signal: AbortSignal) => Promise<unknown>,
 ) {
+  const connection = new AbortController();
+  const incoming = new Set<string>();
   const child = new Deno.Command("janet", {
     args: [agent.module],
     cwd: agent.directory,
     env: {
       ...agent.environment,
       PA_FRAME_BYTES: String(agent.limits.frameBytes),
-      AGC_CAPABILITY_URL: capability.url,
-      AGC_CAPABILITY_TOKEN: capability.token,
+      PA_HANDLE: agent.handle,
     },
     stdin: "piped",
     stdout: "piped",
@@ -99,6 +100,7 @@ export function openAgent(
       for await (const message of decode(child.stdout, agent.limits.frameBytes)) {
         if (message.type === "ready") {
           if (loaded) throw new Error("Duplicate agent readiness");
+          if (message.handle !== agent.handle) throw new Error("Agent handle differs from its definition");
           loaded = true;
           clearTimeout(timeout);
           ready.resolve();
@@ -106,7 +108,33 @@ export function openAgent(
           if (!loaded) throw new Error("Missing agent readiness");
           if (message.type === "event") observe(message.value);
           else {
-            if (message.type === "call") throw new Error("Agent replied with a call");
+            if (message.type === "call") {
+              if (message.caller !== agent.handle) throw new Error("Child asserted an unauthenticated caller");
+              if (incoming.has(message.id)) throw new Error("Duplicate outstanding incoming call");
+              incoming.add(message.id);
+              void (async () => {
+                let bytes: Uint8Array;
+                try {
+                  const value = await invoke(message, connection.signal);
+                  bytes = encode({ type: "result", id: message.id, value }, agent.limits.frameBytes);
+                } catch (error) {
+                  bytes = encode({ type: "error", id: message.id, error: diagnostic(error) }, agent.limits.frameBytes);
+                }
+                await writer.write(bytes);
+                incoming.delete(message.id);
+              })().catch((error) => {
+                failure ??= error;
+                connection.abort(error);
+                if (!closing) {
+                  try {
+                    child.kill("SIGKILL");
+                  } catch (killError) {
+                    if (!(killError instanceof Deno.errors.NotFound)) console.error(killError);
+                  }
+                }
+              });
+              continue;
+            }
             const response = pending.get(message.id);
             if (!response) throw new Error("Unexpected agent response identity");
             pending.delete(message.id);
@@ -127,6 +155,7 @@ export function openAgent(
         if (!(killError instanceof Deno.errors.NotFound)) throw killError;
       }
     } finally {
+      connection.abort(failure ?? new Error("Agent connection closed"));
       clearTimeout(timeout);
       const exit = await status;
       await logs;
@@ -143,7 +172,13 @@ export function openAgent(
     process: child,
     ready: ready.promise,
     closed,
-    async call(method: string, params: unknown, signal?: AbortSignal): Promise<unknown> {
+    async call(
+      caller: string,
+      method: string,
+      params: unknown,
+      imports?: Readonly<Record<string, string>>,
+      signal?: AbortSignal,
+    ): Promise<unknown> {
       await ready.promise;
       signal?.throwIfAborted();
       if (failure || closing) throw failure ?? new Error("Agent host is closing");
@@ -154,7 +189,7 @@ export function openAgent(
       using _cancellation = signal ? addAbortListener(signal, () => stopped.reject(signal.reason)) : undefined;
       const result = Promise.race([response.promise, stopped.promise]);
       try {
-        await writer.write(encode({ version: 1, type: "call", id, method, params }, agent.limits.frameBytes));
+        await writer.write(encode({ type: "call", id, caller, method, params, imports }, agent.limits.frameBytes));
       } catch (error) {
         pending.delete(id);
         response.reject(error);
@@ -164,6 +199,7 @@ export function openAgent(
     async close(milliseconds: number) {
       if (closing) return await closed;
       closing = true;
+      connection.abort(new Error("Agent host is closing"));
       const kill = setTimeout(() => {
         try {
           child.kill("SIGKILL");
