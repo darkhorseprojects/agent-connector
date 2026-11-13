@@ -42,17 +42,11 @@ async function main(): Promise<void> {
   }
   const definition = await readConfig(resolve(args[command === "incident" ? 1 : 0] ?? "."), true);
   await using imports = new Imports();
-  const { profiles } = await imports.open(definition);
-  const agent = profiles[definition.profile];
-  if (command === "init") {
-    if (!agent.initialize) throw new Error("application does not expose instance initialization");
-    await imports.call(agent, agent.initialize);
-    return;
-  }
+  const { profiles } = await imports.open(definition, command === "init");
+  if (command === "init") return;
   if (command === "check") return console.log(`${definition.handle}: ${definition.module}`);
   if (command === "incident") {
     const records = imports.state(definition).incident(args[0]);
-    records.push(...await imports.call(agent, "diagnostics", { request: args[0] }) as typeof records);
     records.sort((a, b) => a.created_at.localeCompare(b.created_at));
     if (Deno.args.includes("--json")) console.log(JSON.stringify(records, null, 2));
     else {for (const row of records) {

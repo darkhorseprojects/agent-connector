@@ -1,71 +1,74 @@
 # Agent Connector
 
-Connector owns Discord transport, routes, credentials, capability imports and live child connections. Zinc owns
-admission, queues, scheduling, execution, cancellation, memory and worlds. Portable Agents supplies framing, not another
-scheduler or service.
+Connector hosts Janet agents over Portable Agents. It owns process connections, Discord intake and delivery,
+credentials, and authorized external binding forwarding. Applications own execution, work identities, completion, memory
+and durability.
 
 ```text
-Discord ──► Connector ──PA connection──► Zinc source module
-                │                            │
-         Discord / Exa / TinyFish       work + memory + worlds
-                │                            │
-         Discord delivery ◄──committed presentation
+Discord ──► Connector ──PA──► Janet application
+                │                    │
+         external bindings     application-owned state
+                │                    │
+         Discord delivery ◄── committed generic output
 ```
 
-## Installation
+## Install and run
 
-Install Janet and JPM normally, and install PA's Janet library from the local checkout into JPM's configured system or
-user module directory. Install the complete Zinc repository into its agent directory, such as `~/.agents/zinc/`, not the
-Janet module directory. The installed agent is that checkout, with its repository layout unchanged. Build and run there;
-do not assemble a separate runtime distribution. Shared dependencies and Connector do not belong there. See
-[PA's filesystem conventions](https://github.com/darkhorseprojects/portable-agents#filesystem-conventions).
+Install Janet/JPM and PA's Janet library using their normal shared installation locations. Install an agent's complete
+repository into `~/.agents/NAME` (`%USERPROFILE%\.agents\NAME` on Windows), not into the Janet module directory. The
+checkout is the agent installation; another clone or worktree gets independent configuration and state. Connector and
+shared dependencies do not belong inside it.
 
-Connector starts `janet -t MODULE`. Configure `module: ./src/main.janet` for Zinc. `module` is an absolute or
-instance-relative source filename including its extension; Connector resolves it relative to `ac.yaml`, not the working
-repository. Set `JANET_PATH` to the configured module directory when it is not Janet's runtime default. No runtime
-searches adjacent checkouts or another application's dependency tree.
-
-Build from sibling `agent-connector` and `portable-agents` checkouts. `deno.json` imports the local PA SDK; compilation
-embeds it in the executable. The installed Connector does not require those checkouts. Third-party TypeScript
-dependencies use Deno's normal cache:
+Build from sibling `agent-connector` and `portable-agents` checkouts:
 
 ```sh
 deno task check
 deno task compile
 ```
 
-Install the compiled Connector with your normal OS tools. The executable is Connector, not an agent. Its process
-inherits the environment; `environment` can explicitly configure a child. Service environments must include Janet in
-`PATH`, any required module path and access to the same user's platform keyring. Linux Secret Service requires the
-user's session bus.
+Compilation embeds PA's TypeScript codec. The installed executable does not require those source checkouts. Install it
+with normal OS tools. `JANET_PATH`, the service user's keyring, trusted CA certificates and Janet must be available to
+the service environment. Existing systemd, launchd and Windows packaging examples configure normal host startup.
 
-Copy `examples/zinc.yaml` to the instance's `ac.yaml`, configure providers and routes, then run:
+An agent supplies its own `ac.yaml` example. Zinc's is `zinc/examples/ac.yaml`.
 
 ```sh
 agc init DIRECTORY
+agc check DIRECTORY
 agc connect DIRECTORY
 agc run DIRECTORY
 ```
 
-`agc check DIRECTORY` starts the source module and validates each profile without admitting work. `init` requires a
-fresh store and never erases an existing database. `connect` requires a configured YAML; it does not create an empty
-deployment. Use Git directly to create another agent checkout or worktree; each agent has its own configuration, handle
-and store. Connector needs no install modes or worktree factory. The agent checkout and working repository selected by
-`directory` are independent.
+`init` provisions a missing durable author handle and requests fresh application initialization. It never erases a
+store. `check` starts/configures the application without submitting work. An initialized application may resume durable
+work when opened, including for a check. `connect` registers Discord commands and saves its bot credential. `run` opens
+the gateway and observes output. `incident ID DIRECTORY [--json]` reads Connector delivery/intake diagnostics. `--debug`
+includes full diagnostics. Application inspection is exposed through discovered commands, not a Zinc-specific
+diagnostics method.
 
-## One agent, named profiles
+## Application contract
 
-Each `ac.yaml` owns one agent and one durable root `handle`. Owner startup generates and saves a UUIDv4 when absent;
-importers require the saved handle and never override it. Initial handle provisioning serializes the YAML document. A
-new agent needs a new handle. Preserve the existing handle when moving or renaming an instance.
+Connector always starts `janet -t MODULE`; agents are Janet programs, not arbitrary command executables. `module`
+resolves relative to the agent's `ac.yaml`, independently of its working `directory`. The PA environment supplies
+authoritative `PA_HANDLE` and `PA_FRAME_BYTES`. Stderr carries diagnostics; stdout carries bounded PA envelopes only.
 
-`config` contains shared application settings. `profiles.NAME` supplies shallow overrides. `profile` selects the default
-owner/peer profile. All profiles use the same child, identity and store; they are not agents. `${instance}` is the
-canonical directory containing `ac.yaml`; `${directory}` is the configured working repository. Keep writable history
-under `${instance}`, separate from source and assets. Zinc's agent-local instructions and assets require no per-repo
-copies; `instructions: "${directory}/zinc.md"` explicitly selects repository-owned instructions when desired.
+The [application interaction contract](https://github.com/darkhorseprojects/portable-agents/blob/main/interaction.md) is
+separate from PA framing. Connector calls `app/open`, passes opaque application settings, and reads each profile's
+input/option/command descriptions. It does not inject a nested inference profile, parse application work references,
+interpret branch/memory state, or compare output cursors numerically. Work recovery belongs to application startup, not
+observation or waiting.
 
-All membership, channel and guild assignments belong in `routes`:
+`config` contains shared opaque application settings; `profiles.NAME` supplies shallow overrides. `profile` selects the
+default. `${instance}` is the canonical agent installation directory; `${directory}` is its independent working
+repository. Only these host-owned variables are expanded. Application configuration changes require restarting
+Connector.
+
+One `ac.yaml` owns one handle. Owner startup can generate a UUIDv4 when absent; importers require the saved handle.
+Preserve it across moves or credential changes. A new agent gets a new handle. Names, locations, profiles, work
+references and deployment hashes are not author identities. Each host holds exclusive process ownership until the child
+closes.
+
+## Routes and Discord
 
 ```yaml
 routes:
@@ -75,120 +78,82 @@ routes:
     "222222222222222222":
       profile: assistant
       methods: [get-message, create-message]
-    "333333333333333333":
-      methods: [get-message]
   guilds: {}
 ```
 
 Selection precedence is channel, parent channel, member, then guild. Assigned channels accept messages automatically and
-open threads; member/guild routes require a mention in guild channels. Only member routes grant direct execution, and
-only while their profile matches the selected inquiry profile. `execute` names an inference-disabled profile; its `self`
-delegates through the routed inquiry profile. A channel without `profile` grants capability access without enabling
-automatic intake. A channel without `methods` grants no capability access. Method grants never inherit from a parent.
+open threads; other guild routes require a mention. A channel's method grants never inherit from its parent. Only an
+explicit member `execute` route permits standalone Janet blocks, and only while its profile matches the selected route.
+The application independently authorizes code input. Connector does not inspect an `inference` setting.
 
-`imports.discord` configures the Discord integration: `inspect`, `images` and an explicit list of exposed parameter
-names in `options`, such as `[chat, thinking, rounds, persist]`. There are no path selectors or wildcard option lists.
-Profiles share the application's command interface; registration uses the default profile's metadata. Each selected
-profile's parameter types and numeric ceilings are still enforced locally. `/agent` settings remain
-member/profile/channel-local RAM state; `/reset` restores YAML settings without deleting history.
+`imports.discord` enables Discord with optional `images` and explicit `options` names matching discovered submission
+parameters. `/agent` submits text/images or changes local RAM options. A standalone Janet block uses the direct profile.
+`/reset` clears option preferences, not application history. `/abort` requests cancellation of the selected opaque work.
+Application commands are registered from descriptors; Zinc's memory/world commands are not hardcoded in Connector.
+Queuing is an application boolean option, not another Connector scheduler or `/queue` protocol.
 
-## Imports
+Intake is serialized only while admitting messages in the same transport context. Applications retain all execution
+ordering. Missed channel messages are bounded source information, not additional prompts to run. Positions advance only
+after admission. Known delivery receipts prevent ingesting Connector's own output. Image downloads are restricted to
+Discord's HTTPS CDN, with byte and MIME limits.
 
-Discord, Exa, TinyFish and other agents are imports, not source wrappers. Connector supplies their documentation and
-dispatch over the same bidirectional PA connection. Imports are agent-wide; PA does not authenticate a profile on an
-outbound capability call. Zinc separately applies each profile's native binding selections and resource grants.
-Documentation grants no authority.
+## Imports and peers
+
+Connector supplies documentation and dispatches external bindings over the same bidirectional PA connection.
+Documentation is not authority. Web imports are `exa/search`, `exa/fetch`, `tinyfish/search`, and `tinyfish/fetch`.
+Provider validation, fixed endpoints, credentials, cancellation, response limits and timeouts remain in their respective
+implementations. Discord calls explicitly identify granted channels/resources. Use `agc login exa`,
+`agc login tinyfish`, or `agc login codex` to provision credentials. `agc credential codex` returns fresh request
+headers for a configured credential command.
+
+Peer imports forward configured exported bindings, not Zinc-shaped `self/status/wait` wrappers:
 
 ```yaml
 imports:
-  exa: true
-  tinyfish: true
-  discord:
-    images: true
-    options: [chat, thinking, persist]
   agents:
     research:
-      directory: ../research-instance
-      code: false
-      temporary: false
+      directory: ../research
+      bindings: [ask, read]
 ```
 
-`research` is a local binding alias, not a required name in the target YAML. The target is another single-agent instance
-using its own default profile. It must reciprocally grant the caller's canonical instance directory with the same
-persistence mode. Both sides must grant code for code input. `temporary: false` permits persistent requests;
-`temporary: true` permits RAM-only requests. Persistence is an explicit admission argument, not inherited implicitly.
+The target declares its own exports:
 
-Invoke `(research {:text "Review this" :persist true})`, not `research/self`. It returns a work handle;
-`research/status` and `research/wait` accept that handle and verify its authenticated author. Peers expose no memory,
-queue, cancellation, configuration or recovery interface. One live child is reused per durable handle; conflicting
-resolved definitions and overlapping execution hosts are rejected.
-
-Discord capability requests name resources explicitly:
-
-```janet
-(discord/add-reaction {:channel "222222222222222222" :message "444444444444444444" :emoji "👋"})
+```yaml
+exports:
+  ask:
+    method: app/submit
+    profile: assistant
+    callers: [AUTHORIZED_SOURCE_HANDLE]
+    documentation: "(research/ask request) submits input to the research application."
+  read:
+    method: app/read
+    profile: assistant
+    callers: [AUTHORIZED_SOURCE_HANDLE]
+    documentation: "(research/read request) reads research work."
 ```
 
-`routes.channels.CHANNEL.methods` grants operations. Discord's permissions also apply. Web imports provide `exa/search`,
-`exa/fetch`, `tinyfish/search` and `tinyfish/fetch`. Provider-specific request validation belongs to the provider;
-Connector enforces binding authorization, fixed endpoints, credentials, cancellation, response limits and timeouts.
+Both the source's import selection and target's export grant must permit the call. The target profile is fixed by its
+export; arguments and results remain otherwise opaque. Target applications authorize their own work references. Owner
+configuration and observation cannot be exported. Forwarding preserves the authenticated caller. Recursive `self` inside
+Zinc never uses peer forwarding or launches another configured agent.
 
-## Discord commands
+## Delivery and restart
 
-- `/agent`: invoke immediately or change local RAM settings.
-- `/head [point] [memory-range]`: select the next continuation's event and optional inclusive `start:end` history range.
-  With no arguments, show the selection. Selecting a point without a range includes all history through it; point `0`
-  selects empty history. Zinc validates the event on admission. The command only updates AGC navigation state; it does
-  not invoke inference, rewind worlds, or cancel execution.
-- `/queue add`, `/queue list`, `/queue abort`, `/abort`: manage Zinc-owned work.
-- `/reset`: restore YAML settings, not history or worlds.
-- Standalone Janet blocks: direct execution under the member route's execution profile.
-- `/world view`, `/world rewind`, `/views`, `/render`: world and prompt inspection.
-- `/memory summarize [start] [end] [text]`: inclusive source range; supplied text is the summary itself, unchanged.
-- `/memory expand [point]`: original source records as JSON, without paraphrasing.
-- `/memory invalidate [point]`: invalidate the selected summary; omitted point selects the latest applicable summary.
+`.agc/discord.json` retains opaque application navigation, routing tickets, observation cursors, transport positions,
+delivery attempts/receipts and incidents. Profiles declaring non-retained metadata keep their
+sessions/tickets/deliveries in RAM. Connector is not the execution ledger.
 
-Memory commands require inspection permission. Rewind requires direct execution. Queue capacity and execution
-concurrency belong to Zinc, not Connector. Immediate inquiries replace eligible work in their member/profile/channel
-lane; queued inquiries and direct scripts retain their distinct behavior.
+Connector issues an opaque ticket before submitting an interaction. The ticket owns destination, authenticated member,
+profile, deployment and expiry locally. Applications echo it on output. Before delivery, Connector checks current
+routes, expiry and bot application identity without querying application execution state. Only output matching the
+admission's opaque work may update its selected navigation; child output cannot silently switch the selected session.
 
-## Delivery, restart and existing installations
+Output IDs deduplicate staging. Cursors advance only after output is staged. Channel-local drains preserve order;
+channels can deliver concurrently. Attempts are saved before dispatch. Attempted-without-receipt records are uncertain
+and never automatically resent. Stopping observation or reaching a timeout does not cancel work. Process shutdown closes
+stdin, waits `stop_ms`, then kills an unresponsive child; unresolved PA calls fail without replay.
 
-`.agc/discord.json` retains persistent transport positions, selected heads, threads, delivery attempts/receipts and
-incidents. Heads are scoped by application, policy, member, channel and persistence. An admitted request advances its
-selected head as its responses arrive; an older request cannot overwrite an explicit head selection or a newer request's
-head. Explicit memory ranges remain selected until the head command changes them. Temporary heads disappear with the
-host. Zinc remains the execution ledger; Connector does not duplicate execution presentation metadata in receipts. Known
-delivered message IDs prevent catch-up from ingesting Connector's own output. Temporary state remains in RAM.
-
-Footers use `#inquiry (↻loop) → #event`, with exceptional status and temporary persistence only when relevant. The event
-number is always the rendered response's actual ID. Script and effect responses retain their originating loop and reply
-to their source message when a delivery receipt exists. Structured results are rendered without provider-specific
-summaries; large JSON responses are attached as `event-id.json` instead of being split into dozens of messages. A model
-loop is presented once; successful script settlement does not repeat its root return.
-
-Catch-up scans a finite interval after this connection's initial position, bounded by `history-records`. Missed messages
-are information, never new requests. Positions advance only after admission. Channel-local drains preserve delivery
-order, while channels deliver concurrently. Attempts are saved before dispatch; an attempt without a receipt is
-uncertain, not automatically resent. Root completion does not imply delivery completion.
-
-`agc incident ID DIRECTORY [--json]` combines Connector and Zinc diagnostics. `--debug` includes full diagnostic detail.
-Shutdown closes stdin, waits `stop_ms`, then kills an unresponsive child. Disconnected calls fail; neither RPCs nor
-ambiguous external effects are automatically replayed. Cancelling work cannot undo a dispatched external action.
-
-Discord credentials are keyed by the durable agent handle, not its path. Existing path-keyed installations must run
-`agc connect` once after this update. Moving an instance then retains credential lookup, but does not promise permission
-continuity: paths, deployment definitions and Zinc's native image ABI still constrain existing work.
-
-Finish or explicitly cancel old work and drain deliveries before updating all three projects. For an upgrade retaining
-history, preserve the database and handle. For an explicit fresh-history reset, archive the stopped agent's entire
-directory, install into a fresh directory and port only `ac.yaml`. Retain the handle for the same author, initialize a
-new store, and do not copy old history or `.agc` state. Existing handle-keyed credentials remain usable.
-
-Convert the old multi-agent YAML to one agent per file and explicit profiles/routes; no compatibility reader is
-provided. Old in-flight execution snapshots do not have named-profile authority and must not be silently resumed.
-
-For installations predating `discord.json`, export persistent positions, known delivery receipts and incidents from the
-old Connector ledger first. Preserve attempted-without-receipt records as attempted, and map ownership only from
-verified handles. Startup refuses an unconverted `.agc/requests.db`; it never erases retained state. No release or
-database schema number is changed.
+Before this rewrite, stop old work and archive old application/Connector state. The new interaction contract
+deliberately has no compatibility reader for old Zinc handles, event ranges, nested profiles or presentation frames.
+Initialize fresh state; do not copy old `.agc/discord.json` into it. Existing author-handle-keyed credentials remain
+usable. No version or schema number is bumped, and no historical identity or uncertain action is silently rewritten.

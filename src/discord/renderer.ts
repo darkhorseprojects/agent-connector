@@ -1,55 +1,41 @@
 import { z } from "zod";
 import { splitDiscordMessages } from "./format.ts";
-import { DiagnosticSchema } from "../runtime/agent.ts";
 import type { Delivery } from "./state.ts";
 
-const Id = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
-const Frame = z.strictObject({
-  root: Id,
-  store: z.string().min(1),
-  agent: z.string().min(1),
-  request: z.string().min(1),
-  inquiry: Id.nullable(),
-  loop: Id.nullable(),
-  reply: Id.nullable(),
-  status: z.string(),
-  persist: z.boolean(),
-  sequence: Id,
-  body: z.string(),
-  language: z.enum(["clojure", "json", "text"]).nullable(),
-  diagnostic: DiagnosticSchema.nullish(),
+const Output = z.strictObject({
+  stream: z.string().min(1),
+  cursor: z.string().min(1),
+  context: z.string().nullish(),
+  work: z.unknown(),
+  state: z.unknown().optional(),
+  retain: z.boolean(),
+  output: z.strictObject({
+    id: z.string().min(1),
+    reply: z.string().optional(),
+    text: z.string(),
+    language: z.string().nullish(),
+    footer: z.string().optional(),
+  }),
 });
-
-export function render(value: unknown): { frame: z.infer<typeof Frame>; messages: Delivery[] } {
-  const frame = Frame.parse(value);
-  if (!frame.body.trim()) return { frame, messages: [] };
-  const footer = "-# " + [
-    frame.inquiry !== null && `#${frame.inquiry}${frame.loop === null ? "" : ` (↻${frame.loop})`} →`,
-    `#${frame.sequence}`,
-    !["accepted", "done", "complete", "tools", "continue"].includes(frame.status) && `· ${frame.status}`,
-    !frame.persist && "· temporary",
-  ].filter(Boolean).join(" ");
-  const body = frame.language === "json" ? JSON.stringify(JSON.parse(frame.body), null, 2) : frame.body;
-  const key = `${frame.store}/${frame.sequence}/0`;
-  const reply = frame.reply === null ? undefined : `${frame.store}/${frame.reply}/0`;
-  if (frame.language === "json" && body.length > 2000 - footer.length - 1) {
-    return {
-      frame,
-      messages: [{
-        content: footer,
-        key,
-        reply,
-        file: { name: `${frame.sequence}.json`, text: body },
-      }],
-    };
+export function render(value: unknown) {
+  const event = Output.parse(value);
+  const { id, reply, text, language, footer = "" } = event.output;
+  const suffix = footer ? `-# ${footer.slice(0, 1000)}` : "";
+  const body = language === "json" ? JSON.stringify(JSON.parse(text), null, 2) : text;
+  let messages: Delivery[] = [];
+  if (body.trim()) {
+    messages = language === "json" && body.length > 2000 - suffix.length - 1
+      ? [{
+        key: `${id}/0`,
+        reply: reply ? `${reply}/0` : undefined,
+        content: suffix,
+        file: { name: "output.json", text: body },
+      }]
+      : splitDiscordMessages(body, 2000 - suffix.length - 1, language ?? undefined).map((part, index, parts) => ({
+        key: `${id}/${index}`,
+        reply: index === 0 && reply ? `${reply}/0` : undefined,
+        content: [part.content.trimEnd(), index === parts.length - 1 ? suffix : ""].filter(Boolean).join("\n"),
+      }));
   }
-  const parts = splitDiscordMessages(body, 2000 - footer.length - 1, frame.language ?? undefined);
-  return {
-    frame,
-    messages: parts.map((part, index) => ({
-      content: [part.content.trimEnd(), index === parts.length - 1 ? footer : ""].filter(Boolean).join("\n"),
-      key: `${frame.store}/${frame.sequence}/${index}`,
-      reply: index === 0 ? reply : undefined,
-    })),
-  };
+  return { event, messages };
 }

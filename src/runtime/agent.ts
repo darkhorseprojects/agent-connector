@@ -11,12 +11,6 @@ export const DiagnosticSchema = z.object({
   detail: z.string().optional(),
   context: z.record(z.string(), z.unknown()).optional(),
 });
-export const Handle = z.object({
-  script: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
-  store: z.string().min(1),
-  request: z.string().min(1),
-  persist: z.boolean(),
-});
 
 export class AgentError extends Error {
   constructor(
