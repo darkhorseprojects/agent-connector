@@ -1,5 +1,5 @@
 version: 1
-module: zinc/main
+module: ./main.janet
 directory: .
 transport: { frame-bytes: 16777216, admission-seconds: 10 }
 limits:

@@ -140,6 +140,7 @@ export async function readConfig(instance: string, initialize = false) {
   }
   const definition = {
     ...root,
+    module: resolve(instance, root.module),
     handle: root.handle,
     instance,
     directory,

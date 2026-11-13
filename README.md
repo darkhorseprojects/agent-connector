@@ -14,13 +14,20 @@ Discord ──► Connector ──PA connection──► Zinc source module
 
 ## Installation
 
-Install Janet, JPM, PA and Zinc independently into the configured system or user module prefix. Zinc installs source,
-SQL, instructions and retrieval assets; it is not an executable. Connector starts `janet -t MODULE`, with
-`module:
-zinc/main` for the installed Zinc package. Set `JANET_PATH` to the configured module prefix when it is not
-Janet's runtime default. No runtime searches adjacent checkouts or another application's dependency tree.
+Install Janet and JPM normally, and install PA's Janet library from the local checkout into JPM's configured system or
+user module directory. Install Zinc's runtime files into its agent directory, such as `~/.agents/zinc/`, not the Janet
+module directory. Agent directories contain source, SQL, instructions, retrieval assets, configuration and instance
+state; shared dependencies and Connector do not belong there. See
+[PA's filesystem conventions](https://github.com/darkhorseprojects/portable-agents#filesystem-conventions).
 
-Connector's TypeScript dependencies use Deno's normal cache:
+Connector starts `janet -t MODULE`. Configure `module: ./main.janet` for an installed Zinc agent. `module` is an
+absolute or instance-relative source filename including its extension; Connector resolves it relative to `ac.yaml`, not
+the working repository. Set `JANET_PATH` to the configured module directory when it is not Janet's runtime default. No
+runtime searches adjacent checkouts or another application's dependency tree.
+
+Build from sibling `agent-connector` and `portable-agents` checkouts. `deno.json` imports the local PA SDK; compilation
+embeds it in the executable. The installed Connector does not require those checkouts. Third-party TypeScript
+dependencies use Deno's normal cache:
 
 ```sh
 deno task check
@@ -32,13 +39,6 @@ inherits the environment; `environment` can explicitly configure a child. Servic
 `PATH`, any required module path and access to the same user's platform keyring. Linux Secret Service requires the
 user's session bus.
 
-**Publication prerequisite:** the PA commit pinned in `deno.json` and Zinc's `project.janet` must be published before a
-fresh remote installation. The current pin is `af081d778037aee40332d4db4f5933c63cfda0fe`. Coordinated local development
-can use a standard Deno import map containing all `deno.json` imports, replacing only the PA specifier with the local
-`sdk/mod.ts`. A command-line import map replaces the config's map; it does not merge it. Install local PA with JPM into
-the configured prefix before installing Zinc. Do not substitute the older remote protocol or copy SDKs into
-applications.
-
 Copy `examples/zinc.yaml` to the instance's `ac.yaml`, configure providers and routes, then run:
 
 ```sh
@@ -49,8 +49,7 @@ agc run DIRECTORY
 
 `agc check DIRECTORY` starts the source module and validates each profile without admitting work. `init` requires a
 fresh store and never erases an existing database. `connect` requires a configured YAML; it does not create an empty
-deployment. There is no Git-worktree instance factory. Use ordinary directories and the same installed source package
-across repos.
+deployment. There is no Git-worktree instance factory. The agent installation and working repository are independent.
 
 ## One agent, named profiles
 
@@ -61,8 +60,8 @@ new agent needs a new handle. Preserve the existing handle when moving or renami
 `config` contains shared application settings. `profiles.NAME` supplies shallow overrides. `profile` selects the default
 owner/peer profile. All profiles use the same child, identity and store; they are not agents. `${instance}` is the
 canonical directory containing `ac.yaml`; `${directory}` is the configured working repository. Keep writable history
-under `${instance}`, separate from installed source and assets. Zinc's installed instructions and assets require no
-per-repo copies; `instructions: "${directory}/zinc.md"` explicitly selects repository-owned instructions when desired.
+under `${instance}`, separate from source and assets. Zinc's agent-local instructions and assets require no per-repo
+copies; `instructions: "${directory}/zinc.md"` explicitly selects repository-owned instructions when desired.
 
 All membership, channel and guild assignments belong in `routes`:
 
@@ -166,8 +165,12 @@ Discord credentials are keyed by the durable agent handle, not its path. Existin
 `agc connect` once after this update. Moving an instance then retains credential lookup, but does not promise permission
 continuity: paths, deployment definitions and Zinc's native image ABI still constrain existing work.
 
-Finish or explicitly cancel old work and drain deliveries before updating all three projects. Preserve the database and
-handle. Convert the old multi-agent YAML to one agent per file and explicit profiles/routes; no compatibility reader is
+Finish or explicitly cancel old work and drain deliveries before updating all three projects. For an upgrade retaining
+history, preserve the database and handle. For an explicit fresh-history reset, archive the stopped agent's entire
+directory, install into a fresh directory and port only `ac.yaml`. Retain the handle for the same author, initialize a
+new store, and do not copy old history or `.agc` state. Existing handle-keyed credentials remain usable.
+
+Convert the old multi-agent YAML to one agent per file and explicit profiles/routes; no compatibility reader is
 provided. Old in-flight execution snapshots do not have named-profile authority and must not be silently resumed.
 
 For installations predating `discord.json`, export persistent positions, known delivery receipts and incidents from the
