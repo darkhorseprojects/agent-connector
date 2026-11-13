@@ -15,15 +15,15 @@ Discord ──► Connector ──PA connection──► Zinc source module
 ## Installation
 
 Install Janet and JPM normally, and install PA's Janet library from the local checkout into JPM's configured system or
-user module directory. Install Zinc's runtime files into its agent directory, such as `~/.agents/zinc/`, not the Janet
-module directory. Agent directories contain source, SQL, instructions, retrieval assets, configuration and instance
-state; shared dependencies and Connector do not belong there. See
+user module directory. Install the complete Zinc repository into its agent directory, such as `~/.agents/zinc/`, not the
+Janet module directory. The installed agent is that checkout, with its repository layout unchanged. Build and run there;
+do not assemble a separate runtime distribution. Shared dependencies and Connector do not belong there. See
 [PA's filesystem conventions](https://github.com/darkhorseprojects/portable-agents#filesystem-conventions).
 
-Connector starts `janet -t MODULE`. Configure `module: ./main.janet` for an installed Zinc agent. `module` is an
-absolute or instance-relative source filename including its extension; Connector resolves it relative to `ac.yaml`, not
-the working repository. Set `JANET_PATH` to the configured module directory when it is not Janet's runtime default. No
-runtime searches adjacent checkouts or another application's dependency tree.
+Connector starts `janet -t MODULE`. Configure `module: ./src/main.janet` for Zinc. `module` is an absolute or
+instance-relative source filename including its extension; Connector resolves it relative to `ac.yaml`, not the working
+repository. Set `JANET_PATH` to the configured module directory when it is not Janet's runtime default. No runtime
+searches adjacent checkouts or another application's dependency tree.
 
 Build from sibling `agent-connector` and `portable-agents` checkouts. `deno.json` imports the local PA SDK; compilation
 embeds it in the executable. The installed Connector does not require those checkouts. Third-party TypeScript
@@ -49,7 +49,9 @@ agc run DIRECTORY
 
 `agc check DIRECTORY` starts the source module and validates each profile without admitting work. `init` requires a
 fresh store and never erases an existing database. `connect` requires a configured YAML; it does not create an empty
-deployment. There is no Git-worktree instance factory. The agent installation and working repository are independent.
+deployment. Use Git directly to create another agent checkout or worktree; each agent has its own configuration, handle
+and store. Connector needs no install modes or worktree factory. The agent checkout and working repository selected by
+`directory` are independent.
 
 ## One agent, named profiles
 
