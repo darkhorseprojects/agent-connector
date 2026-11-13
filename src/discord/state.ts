@@ -14,6 +14,14 @@ export type Delivery = {
   key: string;
   content: string;
   mentions?: boolean;
+  reply?: string;
+  file?: { name: string; text: string };
+};
+type Head = {
+  point?: number;
+  memory_range?: { start: number; end: number };
+  store?: string;
+  request?: string;
 };
 type Receipt = Delivery & {
   owner: Owner;
@@ -76,6 +84,16 @@ export class DiscordState {
     return (persistent ? this.#positions : this.#temporary)[key];
   }
 
+  head(context: InvocationContext, persistent: boolean, value?: Head): Head | undefined {
+    const key = `head:${JSON.stringify([context.application, context.policy, context.member, context.channel])}`;
+    const positions = persistent ? this.#positions : this.#temporary;
+    if (value !== undefined) {
+      positions[key] = JSON.stringify(value);
+      if (persistent) this.#save();
+    }
+    return positions[key] ? JSON.parse(positions[key]) : undefined;
+  }
+
   advance(key: string, value: string, persistent: boolean) {
     const positions = persistent ? this.#positions : this.#temporary;
     const previous = positions[key];
@@ -108,12 +126,20 @@ export class DiscordState {
     );
   }
 
-  stage(owner: Owner, channel: string, messages: readonly Delivery[], persistent: boolean, sequence?: number) {
+  stage(
+    owner: Owner,
+    channel: string,
+    messages: readonly Delivery[],
+    persistent: boolean,
+    sequence?: number,
+    advanceHead = false,
+  ) {
     for (const message of messages) {
       const previous = this.#deliveries.get(message.key);
       if (previous) {
         if (
-          previous.content !== message.content || previous.channel !== channel ||
+          previous.content !== message.content || previous.reply !== message.reply ||
+          JSON.stringify(previous.file) !== JSON.stringify(message.file) || previous.channel !== channel ||
           previous.owner.handle !== owner.handle || previous.owner.store !== owner.store ||
           previous.owner.request !== owner.request
         ) {
@@ -128,6 +154,15 @@ export class DiscordState {
         throw new Error("Output message limit exhausted");
       }
       this.#deliveries.set(message.key, { ...message, owner, channel, persistent });
+    }
+    if (advanceHead && sequence !== undefined) {
+      const head = this.head(owner.context, persistent);
+      if (head?.request === owner.request && sequence > (head.point ?? 0)) {
+        const { application, policy, member, channel } = owner.context;
+        (persistent ? this.#positions : this.#temporary)[
+          `head:${JSON.stringify([application, policy, member, channel])}`
+        ] = JSON.stringify({ ...head, point: sequence, store: owner.store });
+      }
     }
     if (persistent) {
       const key = `observe:${owner.handle}:${owner.store}`;
@@ -189,8 +224,19 @@ export class DiscordState {
               await authorize(record.owner);
               record.attempted = new Date().toISOString();
               if (record.persistent) this.#save();
+              const referenced = record.reply ? this.#deliveries.get(record.reply) : undefined;
               record.message = (await api.channels.createMessage(channel, {
                 content: record.content,
+                message_reference: referenced?.message && referenced.channel === channel
+                  ? { message_id: referenced.message, fail_if_not_exists: false }
+                  : undefined,
+                files: record.file
+                  ? [{
+                    name: record.file.name,
+                    data: new TextEncoder().encode(record.file.text),
+                    contentType: "application/json",
+                  }]
+                  : undefined,
                 allowed_mentions: { parse: record.mentions ? [AllowedMentionsTypes.User] : [], replied_user: false },
               }, { signal: this.signal })).id;
             } catch (error) {

@@ -79,6 +79,14 @@ export async function registerCommand(
     { name: "agent", description: "Run the agent or change your settings", options },
     { name: "reset", description: "Restore ac.yaml settings for your messages here" },
     {
+      name: "head",
+      description: "Show or select the event to continue from",
+      options: [
+        { type: 4, name: "point", description: "Event ID; 0 selects empty history", min_value: 0 },
+        { type: 3, name: "memory-range", description: "Inclusive start:end; defaults to all history through the head" },
+      ],
+    },
+    {
       name: "queue",
       description: "Queue an inquiry or manage requests",
       options: [

@@ -136,6 +136,10 @@ Connector enforces binding authorization, fixed endpoints, credentials, cancella
 ## Discord commands
 
 - `/agent`: invoke immediately or change local RAM settings.
+- `/head [point] [memory-range]`: select the next continuation's event and optional inclusive `start:end` history range.
+  With no arguments, show the selection. Selecting a point without a range includes all history through it; point `0`
+  selects empty history. Zinc validates the event on admission. The command only updates AGC navigation state; it does
+  not invoke inference, rewind worlds, or cancel execution.
 - `/queue add`, `/queue list`, `/queue abort`, `/abort`: manage Zinc-owned work.
 - `/reset`: restore YAML settings, not history or worlds.
 - Standalone Janet blocks: direct execution under the member route's execution profile.
@@ -150,9 +154,18 @@ lane; queued inquiries and direct scripts retain their distinct behavior.
 
 ## Delivery, restart and existing installations
 
-`.agc/discord.json` retains persistent transport positions, threads, delivery attempts/receipts and incidents. Zinc
-remains the execution ledger; Connector does not duplicate execution presentation metadata in receipts. Known delivered
-message IDs prevent catch-up from ingesting Connector's own output. Temporary state remains in RAM.
+`.agc/discord.json` retains persistent transport positions, selected heads, threads, delivery attempts/receipts and
+incidents. Heads are scoped by application, policy, member, channel and persistence. An admitted request advances its
+selected head as its responses arrive; an older request cannot overwrite an explicit head selection or a newer request's
+head. Explicit memory ranges remain selected until the head command changes them. Temporary heads disappear with the
+host. Zinc remains the execution ledger; Connector does not duplicate execution presentation metadata in receipts. Known
+delivered message IDs prevent catch-up from ingesting Connector's own output. Temporary state remains in RAM.
+
+Footers use `#inquiry (↻loop) → #event`, with exceptional status and temporary persistence only when relevant. The event
+number is always the rendered response's actual ID. Script and effect responses retain their originating loop and reply
+to their source message when a delivery receipt exists. Structured results are rendered without provider-specific
+summaries; large JSON responses are attached as `event-id.json` instead of being split into dozens of messages. A model
+loop is presented once; successful script settlement does not repeat its root return.
 
 Catch-up scans a finite interval after this connection's initial position, bounded by `history-records`. Missed messages
 are information, never new requests. Positions advance only after admission. Channel-local drains preserve delivery

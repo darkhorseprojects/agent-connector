@@ -77,7 +77,14 @@ export class Imports {
           request: frame.request,
           context: origin.context,
         };
-        this.state(definition).stage(owner, origin.context.channel, messages, frame.persist, frame.sequence);
+        this.state(definition).stage(
+          owner,
+          origin.context.channel,
+          messages,
+          frame.persist,
+          frame.sequence,
+          frame.inquiry === null || frame.inquiry === frame.root,
+        );
         void this.flush(definition).catch((error) => console.error(formatDiagnostic(diagnostic(error))));
         if (frame.diagnostic) console.error(formatDiagnostic(frame.diagnostic, frame.request));
       }, (call, signal) => this.#invoke(definition, call, AbortSignal.any([this.signal, signal])));
@@ -179,7 +186,7 @@ export class Imports {
       input = { ...input, after: this.state(definition).observations(definition.handle) };
     }
     if (
-      ["init", "self", "queue", "resume", "append", "cancel", "resolve", "memory/summarize", "memory/invalidate"]
+      ["init", "self", "queue", "resume", "append", "cancel", "memory/summarize", "memory/invalidate"]
         .includes(entry) || entry === "world" && input.action === "rewind"
     ) {
       host.ownership ??= (async () => {

@@ -247,6 +247,31 @@ export async function runConnector({ token, config, commands, imports }: {
     }
     const session = JSON.stringify([context.application, context.policy, member, context.channel]);
     const lane = JSON.stringify([context.policy, member, context.channel]);
+    if (action === "head") {
+      const persistent = invocationConfig(policy, {}, imports.sessions.get(session), "input").persist !== false;
+      let head = state.head(context, persistent);
+      if (args.point !== undefined || args["memory-range"] !== undefined) {
+        const point = args.point === undefined ? head?.point : args.point === 0 ? 0 : Id.parse(args.point);
+        if (point === undefined) throw new Error("Select a point before setting a memory range.");
+        let memory_range: { start: number; end: number } | undefined;
+        if (args["memory-range"] !== undefined) {
+          const range = /^(\d+):(\d+)$/.exec(String(args["memory-range"]).trim());
+          if (!range) throw new Error("Memory range must be start:end, for example 20:100.");
+          const start = Number(range[1]);
+          const end = Number(range[2]);
+          if (
+            !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start > end || end > point ||
+            (start === 0) !== (end === 0)
+          ) throw new Error("Memory range must be inclusive and within the head; empty history is 0:0.");
+          memory_range = { start, end };
+        }
+        head = state.head(context, persistent, { point, memory_range, store: head?.store });
+      }
+      if (head?.point === undefined) return "Head automatic · memory all";
+      return `Head #${head.point} · memory [${head.memory_range?.start ?? (head.point === 0 ? 0 : 1)},${
+        head.memory_range?.end ?? head.point
+      }]`;
+    }
     if (action === "abort" || action === "queue" && subcommand !== "add") {
       const requests = z.array(Handle.extend({ state: z.string(), replace: z.boolean().optional() })).parse(
         await imports.call(policy, "work", { lane }, { context }),
@@ -308,7 +333,11 @@ export async function runConnector({ token, config, commands, imports }: {
       if (request.attachments.length) throw new Error("Direct execution does not accept images.");
     }
     const persistent = inputOptions.persist !== false;
+    const head = state.head(context, persistent);
     const input: Record<string, unknown> = {
+      parent: head?.point,
+      memory_range: head?.memory_range,
+      store: head?.store,
       ...inputOptions,
       ...(view === "user" ? { code } : {
         text: request.input || "Describe each attached image.",
@@ -342,7 +371,9 @@ export async function runConnector({ token, config, commands, imports }: {
         state.thread(requestId, persistent, context.channel);
         context.parent = original.channel_id;
         imports.sessions.set(JSON.stringify([context.application, context.policy, member, context.channel]), overrides);
+        if (head) state.head(context, persistent, head);
       }
+      input.session = JSON.stringify([context.application, context.policy, member, context.channel]);
       const position = JSON.stringify([context.policy, member, context.channel]);
       const lower = state.cursor(position, persistent);
       const after = lower && BigInt(lower) > BigInt(connectedAt) ? lower : connectedAt;
@@ -378,20 +409,26 @@ export async function runConnector({ token, config, commands, imports }: {
           cursor = page.at(-1)!.id;
         }
       }
-      if (records.length) {
-        const receipt = z.object({ store: z.string() }).parse(
-          await imports.call(policy, "append", { records, persist: persistent }, { context, override: overrides }),
-        );
-        if (!persistent) input.store = receipt.store;
+      if (JSON.stringify(state.head(context, persistent)) === JSON.stringify(head)) {
+        state.head(context, persistent, { ...head, request: requestId });
       }
       const admitted = Handle.parse(
         await imports.call(policy, action === "queue" ? "queue" : "self", {
           ...input,
+          records,
           request: requestId,
           lane: JSON.stringify([context.policy, member, context.channel]),
           replace: action !== "queue" && view === "agent",
         }, { context, override: overrides, view }),
       );
+      const selectedHead = state.head(context, persistent);
+      if (selectedHead?.request === requestId) {
+        state.head(context, persistent, {
+          ...selectedHead,
+          point: Math.max(selectedHead.point ?? 0, admitted.script),
+          store: admitted.store,
+        });
+      }
       if (upper) state.advance(position, upper, persistent);
       if (command) return `${action === "queue" ? "Queued" : "Accepted"} ${admitted.request}. Results are posted here.`;
     } catch (error) {
