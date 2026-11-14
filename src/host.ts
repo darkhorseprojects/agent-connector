@@ -1,7 +1,6 @@
 import { API } from "@discordjs/core/http-only";
 import { REST } from "@discordjs/rest";
 import type { Message } from "@darkhorseprojects/portable-agents";
-import { join } from "node:path";
 import { z } from "zod";
 import { diagnostic, formatDiagnostic, type LiveAgent, openAgent } from "./process.ts";
 import {
@@ -23,7 +22,6 @@ import { DiscordState, type RouteTicket } from "./discord/state.ts";
 
 type Hosted = { definition: Deployment; profiles: Record<string, Agent>; client: LiveAgent };
 export class Host {
-  readonly sessions = new Map<string, Record<string, unknown>>();
   readonly #agents = new Map<string, Promise<Hosted>>();
   readonly #states = new Map<string, DiscordState>();
   readonly #apis = new Map<string, API>();
@@ -34,7 +32,7 @@ export class Host {
   state({ instance, limits }: Deployment) {
     let state = this.#states.get(instance);
     if (!state) {
-      state = new DiscordState(instance, limits.output_messages, limits.rpc_bytes, this.signal);
+      state = new DiscordState(limits.output_messages, limits.rpc_bytes, this.signal);
       this.#states.set(instance, state);
     }
     return state;
@@ -51,16 +49,6 @@ export class Host {
       });
     }
     const opening = (async () => {
-      await Deno.mkdir(join(definition.instance, ".agc"), { recursive: true, mode: 0o700 });
-      const ownership = await Deno.open(join(definition.instance, ".agc", "agent.lock"), {
-        create: true,
-        write: true,
-        mode: 0o600,
-      });
-      if (!await ownership.tryLock(true)) {
-        ownership.close();
-        throw new Error("Agent already has a Connector host");
-      }
       let client: LiveAgent | undefined;
       try {
         client = openAgent(definition, (value) => {
@@ -99,11 +87,9 @@ export class Host {
         return { definition, profiles, client };
       } catch (error) {
         if (client) await client.close(definition.limits.stop_ms);
-        else ownership.close();
         throw error;
       } finally {
         void client?.closed.finally(() => {
-          ownership.close();
           this.#agents.delete(definition.handle);
         });
       }
@@ -134,22 +120,25 @@ export class Host {
     let ticket: { id: string; route: RouteTicket } | undefined;
     if (options.context) {
       const state = this.state(definition);
-      const request = String(params.request ?? `${method}:${options.context.application}:${options.context.message}`);
-      ticket = state.issue(
-        definition,
-        options.context,
-        execution.name,
-        request,
-        execution.retain,
-        JSON.stringify([method, params, options.override]),
-      );
-      if (ticket.route.admission && method === "app/submit") return ticket.route.admission;
+      const selected = state.session(options.context);
       params = {
         ...params,
-        options: invocationOptions(execution, options.override),
-        state: ticket.route.state,
-        context: ticket.id,
+        options: invocationOptions(execution, options.override ?? selected.options),
+        state: selected.state,
       };
+      if (method === "app/submit") {
+        const request = String(params.request ?? `message:${options.context.application}:${options.context.message}`);
+        ticket = state.issue(
+          definition,
+          options.context,
+          execution.name,
+          request,
+          JSON.stringify([method, source, params.options]),
+        );
+        if (ticket.route.admission) return ticket.route.admission;
+        params.state = ticket.route.state;
+        params.context = ticket.id;
+      }
     }
     const value = await host.client.call(
       options.caller ?? options.context?.member ?? definition.handle,
@@ -158,17 +147,23 @@ export class Host {
       undefined,
       options.signal,
     );
-    if (ticket && (method === "app/submit" || method === "app/command")) {
-      const admission = z.object({ work: z.unknown().optional(), state: z.unknown().optional() }).passthrough().parse(
-        value,
-      );
+    if (ticket) {
+      const admission = z.object({ work: z.unknown(), state: z.unknown().optional() }).parse(value);
       this.state(definition).admitted(ticket.id, admission);
+    } else if (options.context && method === "app/command") {
+      const result = z.object({ state: z.unknown().optional() }).parse(value);
+      if (result.state !== undefined) {
+        const selected = this.state(definition).session(options.context);
+        selected.state = result.state;
+        selected.ticket = undefined;
+      }
     }
     return value;
   }
   async observe(definition: Deployment) {
     const host = await this.open(definition);
-    return await host.client.call(definition.handle, "app/observe", { cursors: this.state(definition).observations() });
+    const cursors = this.state(definition).observations();
+    return await host.client.call(definition.handle, "app/observe", Object.keys(cursors).length ? { cursors } : {});
   }
   async authorize(definition: Deployment, ticket: RouteTicket) {
     const current = await readConfig(definition.instance);

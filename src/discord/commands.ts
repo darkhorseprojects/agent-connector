@@ -10,7 +10,13 @@ export async function registerCommand(
   const settings = definition.imports.discord!;
   const parameters = Object.values(profiles[definition.profile].parameters).map((field) => field.option);
   const options = [
-    { type: 3, name: "prompt", description: "Prompt or standalone Janet block", required: false, max_length: 6000 },
+    {
+      type: 3,
+      name: "prompt",
+      description: "Prompt or standalone Janet/Clojure-labelled Janet block",
+      required: false,
+      max_length: 6000,
+    },
     ...(settings.images ? [{ type: 11, name: "image", description: "Image for the agent", required: false }] : []),
     ...parameters,
   ];
@@ -18,7 +24,7 @@ export async function registerCommand(
   const discovered = new Map<string, { name: string; description: string; options: unknown[] }>();
   for (const agent of Object.values(profiles)) {
     for (const command of Object.values(agent.commands)) {
-      if (["agent", "reset", "abort"].includes(command.name)) {
+      if (["agent", "reset"].includes(command.name)) {
         throw new Error("Application command collides with Connector command");
       }
       const value = {
@@ -36,8 +42,7 @@ export async function registerCommand(
   }
   const body = [
     { name: "agent", description: "Submit input or change your local options", options },
-    { name: "reset", description: "Restore configured options without deleting history" },
-    { name: "abort", description: "Cancel your most recently selected work; performed actions are not undone" },
+    { name: "reset", description: "Discard the RAM overlay and restore configured defaults" },
     ...discovered.values(),
   ];
   await new REST({ version: "10", retries: 0 }).setToken(token).put(`/applications/${application}/commands`, { body });

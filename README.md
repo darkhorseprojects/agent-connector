@@ -1,12 +1,12 @@
 # Agent Connector
 
-Hosts Janet applications over [Portable Agents](https://github.com/darkhorseprojects/portable-agents). Owns process
-connections, Discord intake/delivery, credentials, and authorized imports. Applications own execution, work, and
-recovery.
+Runs Janet applications and connects them to Discord. Applications own durable work. Connector keeps options,
+navigation, routing, and delivery buffers in RAM; only configuration and credentials persist.
 
-## Build and run
+## Run
 
-Requires Deno, Janet, PA's installed Janet library, and a platform keyring. Build with sibling source checkouts:
+Requires Deno, Janet with the `pa` module installed, and a platform keyring. Build with configured source imports
+available:
 
 ```sh
 deno task check
@@ -17,26 +17,17 @@ agc connect DIRECTORY
 agc run DIRECTORY
 ```
 
-The executable embeds PA's TypeScript codec. Install it outside agent checkouts; service environments need `JANET_PATH`,
-CA certificates, and keyring access. Startup examples are in `packaging/`.
+Only `init` provisions a missing handle and requests fresh initialization. It does not erase stores. `check` opens the
+application and may recover work. `connect` saves credentials and registers commands. `run` observes new output. Use
+`--debug` for full diagnostics. Service examples are in `packaging/`.
 
-`init` provisions a missing author handle and requests fresh initialization without erasing stores. `check` opens the
-application and may recover work. `connect` saves a bot credential and registers commands. `run` observes output.
-`incident ID DIRECTORY [--json]` reads diagnostics without starting the application; `--debug` includes full errors.
+`ac.yaml` selects the module, directory, transport limits, opaque application config/profiles, imports, exports, and
+routes. Paths are relative to the configuration; `${instance}` and `${directory}` expand to canonical directories.
+Preserve handles across moves and restart after application configuration changes. Applications or service managers
+prevent conflicting execution owners. Connector launches `janet -t MODULE` with `PA_HANDLE`/`PA_FRAME_BYTES`, discovers
+the application through `app/open`, and treats work/navigation/cursors as opaque. Stdout is protocol-only.
 
-## Application contract
-
-Agents implement PA's
-[interaction contract](https://github.com/darkhorseprojects/portable-agents/blob/main/interaction.md). Connector starts
-`janet -t MODULE`, supplies `PA_HANDLE`/`PA_FRAME_BYTES`, discovers profiles/options/commands, and treats work,
-navigation, and cursors as opaque. Stdout is PA only; diagnostics use stderr.
-
-`ac.yaml` selects `module`, working `directory`, `transport`, `limits`, `profile`, opaque `config`/`profiles`,
-`imports`, `exports`, and `routes`. Module paths are relative to the configuration. `${instance}` is the canonical
-installation; `${directory}` is its working repository. Preserve an agent's handle across moves; new agents need new
-handles. Restart Connector after application configuration changes. Each process has one exclusive owner.
-
-## Discord routes
+## Discord
 
 ```yaml
 routes:
@@ -47,34 +38,28 @@ routes:
   guilds: {}
 ```
 
-Selection is channel, parent channel, member, then guild. Assigned channels accept messages and open threads; other
-guild routes require a mention. Channel method grants do not inherit. Only an explicit member `execute` grant permits
-standalone Janet input. Applications independently validate it. `imports.discord` enables images and named discovered
-options.
+Route priority is channel, parent channel, member, then guild. Assigned channels open threads; other guild routes
+require a mention. Channel method grants do not inherit. Direct Janet execution requires a member `execute` grant and
+application authorization. Standalone `janet` and `clojure` fences both contain Janet source; Clojure is only the
+display highlighter.
 
-`/agent` submits input or changes local options; `/reset` clears those options; `/abort` requests cancellation of
-selected work. Other commands come from the application. Catch-up messages are bounded evidence, not additional prompts.
+`imports.discord.options` chooses discovered `/agent` fields. Without a prompt, `/agent` merges them into the RAM
+overlay and executes nothing. Inquiries use defaults, then that overlay, then inquiry-specific fields. Only prompt-free
+changes persist. Images require a prompt. `/reset` clears the overlay and navigation, not history or running work.
+Application commands read data or update RAM navigation; they cannot admit work. Catch-up messages are bounded evidence.
 
-## Imports
+## Imports and delivery
 
-`exa/search`, `exa/fetch`, `tinyfish/search`, `tinyfish/fetch`, and granted `discord/*` operations use explicit host
-grants. `agc login exa|tinyfish|codex` stores credentials; `agc credential codex` returns fresh request headers.
+Explicit grants enable `exa/*`, `tinyfish/*`, and `discord/*`. `agc login exa|tinyfish|codex` saves keyring credentials;
+`agc credential codex` returns request headers. Peer imports use `ALIAS: {directory: ../peer, bindings: [ask]}` under
+`imports.agents`. Exports declare `method`, `profile`, `callers`, and `documentation`. Both sides authorize forwarding;
+the original caller is preserved. Owner methods cannot be exported.
 
-`imports.agents.ALIAS: {directory: ../peer, bindings: [ask]}` selects peer exports. A target export declares `method`,
-`profile`, `callers`, and `documentation`. Both sides must authorize forwarding; the original authenticated caller is
-preserved. Owner-only methods cannot be exported. Arguments and results stay opaque.
+Output and command replies share a formatter. Sends occur at completion or required 2,000-character splits; indivisible
+oversized content becomes an attachment. Channel drains preserve order and recheck authority. Applications supply
+footers.
 
-## Streaming and delivery
-
-Deltas accumulate without Discord edits. Send only on explicit message/loop completion or a split required by the
-2,000-character rendered limit. No timers or paragraph-triggered sends. Formats are Markdown, quotes, code, and JSON;
-footers are application-authored. Unfinished or indivisible markup is retained or attached rather than broken.
-
-`.agc/discord.json` retains tickets, navigation, partial messages, cursors, outbox receipts, and incidents. Buffers and
-cursors persist together when parts are staged; unsaved deltas replay after restart. Non-retained profiles stay in RAM.
-Channel drains preserve order and recheck destination authority. Attempts persist before dispatch; uncertain attempts
-are never automatically repeated. Observation timeout does not cancel work. Shutdown closes stdin, waits `stop_ms`, then
-kills an unresponsive process.
-
-Archive old Connector state before this output-contract cutover. No compatibility reader, version bump, or schema-number
-change is supplied. Existing handle-keyed credentials remain usable.
+Restart loses overlays, partial output, cursors, and delivery tracking. Fresh observation starts live; unknown tickets
+are not delivered and historical delivery is not replayed. Attempts without receipts are not resent within the process.
+There is no `.agc` execution state or incident store. Credentials use separate refresh locking. Observation timeout does
+not cancel work. Shutdown closes stdin, waits `stop_ms`, then kills an unresponsive child.

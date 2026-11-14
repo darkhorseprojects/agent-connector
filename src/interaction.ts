@@ -13,11 +13,10 @@ const Content = z.strictObject({
 });
 export const OutputEvent = z.strictObject({
   stream: Text.min(1),
-  cursor: Text.min(1),
+  cursor: z.unknown(),
   context: Text.min(1).nullish(),
   work: z.unknown(),
   state: z.unknown().optional(),
-  retain: z.boolean(),
   output: z.union([
     Content,
     z.strictObject({ ...Identity, type: z.literal("metadata"), text: Text.max(1000).regex(/^[^\r\n]*$/) }),
@@ -27,7 +26,6 @@ export type OutputEvent = z.infer<typeof OutputEvent>;
 export type PendingOutput = z.infer<typeof Content> & {
   context: string;
   work: unknown;
-  retain: boolean;
   footer: string;
   next: number;
   bytes: number;

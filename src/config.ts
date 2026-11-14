@@ -85,7 +85,6 @@ export const Parameter = z.strictObject({
 });
 const Description = z.strictObject({
   history: Positive,
-  retain: z.boolean(),
   inputs: z.array(z.enum(["text", "code"])),
   parameters: z.array(Parameter),
   commands: z.array(z.strictObject({ name: Name, description: Text.max(100), parameters: z.array(Parameter) })),

@@ -14,10 +14,9 @@ import {
 } from "discord-api-types/v10";
 import { ByteSliceStream } from "@std/streams/byte-slice-stream";
 import { z } from "zod";
-import { join } from "node:path";
 import { diagnostic, formatDiagnostic } from "../process.ts";
 import { type ConnectorConfig, invocationOptions } from "../config.ts";
-import { deriveThreadTitle } from "./format.ts";
+import { deriveThreadTitle, splitDiscordMessages } from "./format.ts";
 import { route, selectPolicy } from "./routes.ts";
 import { Host } from "../host.ts";
 
@@ -54,13 +53,6 @@ export async function runConnector({ token, config, commands, host }: {
   const settings = definition.imports.discord!;
   const api = await host.api(definition.handle);
   const state = host.state(definition);
-  await Deno.mkdir(join(definition.instance, ".agc"), { recursive: true, mode: 0o700 });
-  using lock = await Deno.open(join(definition.instance, ".agc", "connector.lock"), {
-    create: true,
-    write: true,
-    mode: 0o600,
-  });
-  if (!await lock.tryLock(true)) throw new Error("Connector is already running");
   const connectedAt = DiscordSnowflake.generate().toString();
   const gateway = new WebSocketManager({
     token,
@@ -161,19 +153,12 @@ export async function runConnector({ token, config, commands, host }: {
       }
       : route(config, source, selected, parent);
     if (!request) return;
-    const session = JSON.stringify([context.application, context.policy, member, channel]);
     if (action === "reset") {
-      host.sessions.delete(session);
-      return "Restored configured options. History is unchanged.";
-    }
-    if (action === "abort") {
-      const work = state.session(context)?.work;
-      if (work === undefined) return "No selected work.";
-      await host.call(policy, "app/cancel", { work }, { context, signal });
-      return "Cancellation requested. Performed actions are not undone.";
+      state.reset(context);
+      return "Discarded the RAM overlay. Configured defaults restored; history and running work are unchanged.";
     }
     if (command && action !== "agent") {
-      const direct = !policy.commands[action] && selected.execute ? config.profiles[selected.execute] : undefined;
+      const direct = selected.execute ? config.profiles[selected.execute] : undefined;
       const declaration = (direct ?? policy).commands[action];
       if (!declaration) throw new Error("Application command is not granted here");
       const parameters = Object.fromEntries(
@@ -183,39 +168,66 @@ export async function runConnector({ token, config, commands, host }: {
           return [name, field.schema.parse(value)];
         }),
       );
-      const result = z.object({ value: z.unknown().optional(), work: z.unknown().optional() }).passthrough().parse(
+      const result = z.strictObject({
+        value: z.unknown().optional(),
+        state: z.unknown().optional(),
+        format: z.enum(["markdown", "quote", "code", "json"]).default("json"),
+        language: z.string().regex(/^[a-z0-9_+-]{1,32}$/i).optional(),
+      }).parse(
         await host.call(policy, "app/command", { command: action, arguments: parameters }, {
           context,
           signal,
           view: direct ? "user" : "agent",
         }),
       );
-      const text = JSON.stringify(result.value ?? result.work ?? result, null, 2);
+      const text = result.format === "json"
+        ? JSON.stringify(result.value ?? result.state ?? null)
+        : z.string().parse(result.value);
       if (new TextEncoder().encode(text).length > definition.limits.rpc_bytes) {
         throw new Error("Command output exceeds rpc_bytes");
       }
-      if (text.length <= 1800) return text;
-      await api.interactions.editReply(source.application_id, source.token, {
-        content: "Application output.",
-        files: [{ name: "output.json", data: new TextEncoder().encode(text), contentType: "application/json" }],
-        allowed_mentions: { parse: [] },
-      });
+      const { parts, file } = splitDiscordMessages(text, 2000, result.format, result.language, true);
+      if (!parts.length && !file) return "No output.";
+      const messages = parts.map((content) => ({ content, file: undefined as typeof file }));
+      if (file) messages.push({ content: "", file });
+      if (definition.limits.output_messages && messages.length > definition.limits.output_messages) {
+        throw new Error("Output message limit exhausted");
+      }
+      for (const [index, message] of messages.entries()) {
+        const body = {
+          content: message.content,
+          files: message.file
+            ? [{ name: message.file.name, data: new TextEncoder().encode(message.file.text) }]
+            : undefined,
+          allowed_mentions: { parse: [] },
+        };
+        if (index === 0) {
+          await api.interactions.editReply(source.application_id, source.token, body);
+        } else {
+          await api.interactions.followUp(source.application_id, source.token, {
+            ...body,
+            flags: MessageFlags.Ephemeral,
+          });
+        }
+      }
       return;
     }
     const values = command
       ? Object.fromEntries(Object.entries(args).filter(([name]) => !["prompt", "image"].includes(name)))
       : {};
-    const overrides = { ...host.sessions.get(session), ...values };
-    invocationOptions(policy, overrides);
-    if (command && !request.input && !request.attachments.length) {
-      host.sessions.set(session, overrides);
+    const selection = state.session(context);
+    const overrides = invocationOptions(policy, { ...selection.options, ...values });
+    if (command && !request.input) {
+      if (request.attachments.length) throw new Error("Supply a prompt with an image");
+      selection.options = overrides;
+      selection.ticket = undefined;
       return Object.values(policy.parameters).map((field) =>
         `${field.name}: ${String(overrides[field.name] ?? field.default)}`
       ).join("\n");
     }
     if (request.attachments.length && !settings.images) throw new Error("Images are not enabled");
     let code: string | undefined;
-    const opening = /^(`{3,})janet[ \t]*(?:\r?\n|$)/.exec(request.input);
+    const opening = /^(`{3,})(?:janet|clojure)[ \t]*(?:\r?\n|$)/.exec(request.input);
     if (opening) {
       const body = request.input.slice(opening[0].length);
       const closing = new RegExp("^[ \\t]*`{" + opening[1].length + ",}[ \\t]*(?:\\r?\\n|$)", "m").exec(body);
@@ -269,10 +281,9 @@ export async function runConnector({ token, config, commands, host }: {
         if (!page.length) break;
         scanned += page.length;
         if (scanned > policy.history) throw new Error("Catch-up exceeds the application's history limit");
-        const known = state.provenance(page.map((message) => message.id));
         for (const message of page) {
           if (
-            message.id === context.message || message.author.id === config.identity.bot || known.has(message.id) ||
+            message.id === context.message || message.author.id === config.identity.bot ||
             !message.content
           ) continue;
           records.push({
@@ -292,9 +303,6 @@ export async function runConnector({ token, config, commands, host }: {
       });
       if (upper) state.advance(key, upper);
       if (command) return `Accepted ${JSON.stringify(admitted)}. Results are posted here.`.slice(0, 2000);
-    } catch (error) {
-      state.record(requestId, error);
-      throw error;
     } finally {
       release();
       if (intake.get(key) === done) intake.delete(key);

@@ -1,16 +1,15 @@
 import manifest from "../deno.json" with { type: "json" };
 import { diagnostic, formatDiagnostic } from "./process.ts";
 import { join, resolve } from "node:path";
-import { stripVTControlCharacters } from "node:util";
 import { keyring, readSecret } from "./credentials/keyring.ts";
 import { Host } from "./host.ts";
 import { readConfig } from "./config.ts";
 
 async function main(): Promise<void> {
-  const [command, ...args] = Deno.args.filter((value) => !["--debug", "--json"].includes(value));
+  const [command, ...args] = Deno.args.filter((value) => value !== "--debug");
   if (!command || ["help", "--help", "-h"].includes(command)) {
     console.log(
-      "Usage: agc login codex|exa|tinyfish\n       agc connect|init|check|run [DIRECTORY]\n       agc incident ID [DIRECTORY] [--json]\nOptions: --debug prints full diagnostics",
+      "Usage: agc login codex|exa|tinyfish\n       agc connect|init|check|run [DIRECTORY]\nOptions: --debug prints full diagnostics",
     );
     return;
   }
@@ -34,27 +33,11 @@ async function main(): Promise<void> {
     );
     return;
   }
-  if (
-    !["connect", "init", "check", "run", "incident"].includes(command) ||
-    args.length > (command === "incident" ? 2 : 1) || command === "incident" && !args.length
-  ) {
-    throw new Error("usage: agc connect|init|check|run [DIRECTORY], or agc incident ID [DIRECTORY]");
+  if (!["connect", "init", "check", "run"].includes(command) || args.length > 1) {
+    throw new Error("usage: agc connect|init|check|run [DIRECTORY]");
   }
-  const definition = await readConfig(resolve(args[command === "incident" ? 1 : 0] ?? "."), command !== "incident");
+  const definition = await readConfig(resolve(args[0] ?? "."), command === "init");
   await using host = new Host();
-  if (command === "incident") {
-    const records = host.state(definition).incident(args[0]);
-    records.sort((a, b) => a.created_at.localeCompare(b.created_at));
-    if (Deno.args.includes("--json")) console.log(JSON.stringify(records, null, 2));
-    else {for (const row of records) {
-        console.log(stripVTControlCharacters(
-          `${row.created_at} · ${row.source} #${row.id} · ${row.kind}\n${
-            Deno.args.includes("--debug") ? JSON.stringify(row.data, null, 2) : formatDiagnostic(row.data)
-          }`,
-        ));
-      }}
-    return;
-  }
   const { profiles } = await host.open(definition, command === "init");
   if (command === "init") return;
   if (command === "check") return console.log(`${definition.handle}: ${definition.module}`);

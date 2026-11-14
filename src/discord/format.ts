@@ -17,12 +17,9 @@ export function splitDiscordMessages(
   done: boolean,
 ) {
   const parts: string[] = [];
+  const label = language === "janet" ? "clojure" : language ?? "text";
   const wrap = (body: string) =>
-    format === "code"
-      ? `\`\`\`${language ?? "text"}\n${body}\n\`\`\``
-      : format === "quote"
-      ? body.replace(/^/gm, "> ")
-      : body;
+    format === "code" ? `\`\`\`${label}\n${body}\n\`\`\`` : format === "quote" ? body.replace(/^/gm, "> ") : body;
   if (format === "json") {
     if (!done) return { parts, rest: text };
     text = JSON.stringify(JSON.parse(text), null, 2);
@@ -136,7 +133,7 @@ export function render(event: OutputEvent, previous: PendingOutput | undefined, 
   if (update.revision !== (previous ? previous.revision + 1 : 0)) throw new Error("Output revision gap");
   if (previous?.done) throw new Error("Output is already complete");
   if (
-    previous && (previous.context !== event.context || previous.retain !== event.retain ||
+    previous && (previous.context !== event.context ||
       !isDeepStrictEqual(previous.work, event.work))
   ) throw new Error("Output ownership changed");
   if (update.type === "metadata") {
@@ -152,7 +149,6 @@ export function render(event: OutputEvent, previous: PendingOutput | undefined, 
     ...update,
     context: event.context!,
     work: event.work,
-    retain: event.retain,
     text: (previous?.text ?? "") + update.text,
     footer: previous?.footer ?? "",
     next: previous?.next ?? 0,
