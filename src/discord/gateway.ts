@@ -186,7 +186,7 @@ export async function runConnector({ token, config, commands, host }: {
       if (new TextEncoder().encode(text).length > definition.limits.rpc_bytes) {
         throw new Error("Command output exceeds rpc_bytes");
       }
-      const { parts, file } = splitDiscordMessages(text, 2000, result.format, result.language, true);
+      const { parts, file } = splitDiscordMessages(text, 2000, result.format, result.language);
       if (!parts.length && !file) return "No output.";
       const messages = parts.map((content) => ({ content, file: undefined as typeof file }));
       if (file) messages.push({ content: "", file });

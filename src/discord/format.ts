@@ -1,6 +1,5 @@
 import { fromMarkdown } from "mdast-util-from-markdown";
-import { isDeepStrictEqual } from "node:util";
-import type { OutputEvent, PendingOutput } from "../interaction.ts";
+import type { OutputEvent } from "../interaction.ts";
 
 export type Delivery = { key: string; content: string; reply?: string; file?: { name: string; text: string } };
 type Node = {
@@ -12,31 +11,24 @@ type Node = {
 export function splitDiscordMessages(
   text: string,
   maximum: number,
-  format: PendingOutput["format"],
+  format: OutputEvent["output"]["format"],
   language: string | undefined,
-  done: boolean,
 ) {
   const parts: string[] = [];
   const label = language === "janet" ? "clojure" : language ?? "text";
   const wrap = (body: string) =>
     format === "code" ? `\`\`\`${label}\n${body}\n\`\`\`` : format === "quote" ? body.replace(/^/gm, "> ") : body;
   if (format === "json") {
-    if (!done) return { parts, rest: text };
     text = JSON.stringify(JSON.parse(text), null, 2);
     const content = `\`\`\`json\n${text}\n\`\`\``;
-    return content.length <= maximum
-      ? { parts: [content], rest: "" }
-      : { parts, rest: "", file: { name: "output.json", text } };
+    return content.length <= maximum ? { parts: [content] } : { parts, file: { name: "output.json", text } };
   }
   for (;;) {
     const content = wrap(text);
     if (format === "code" && text.includes("```")) break;
     if (content.length <= maximum) {
-      if (done) {
-        if (text.trim()) parts.push(content);
-        text = "";
-      }
-      return { parts, rest: text };
+      if (text.trim()) parts.push(content);
+      return { parts };
     }
     let selected: { end: number; before: string; content: string; rank: number; size: number } | undefined;
     const spans: { start: number; end: number; before: string; after: string }[] = [];
@@ -123,45 +115,18 @@ export function splitDiscordMessages(
     const tail = text.slice(selected.end);
     text = (tail.startsWith(selected.before) ? "" : selected.before) + tail;
   }
-  return done
-    ? { parts, rest: "", file: { name: format === "code" ? "output.txt" : "output.md", text } }
-    : { parts, rest: text };
+  return { parts, file: { name: format === "code" ? "output.txt" : "output.md", text } };
 }
 
-export function render(event: OutputEvent, previous: PendingOutput | undefined, maximumBytes: number) {
-  const update = event.output;
-  if (update.revision !== (previous ? previous.revision + 1 : 0)) throw new Error("Output revision gap");
-  if (previous?.done) throw new Error("Output is already complete");
-  if (
-    previous && (previous.context !== event.context ||
-      !isDeepStrictEqual(previous.work, event.work))
-  ) throw new Error("Output ownership changed");
-  if (update.type === "metadata") {
-    if (!previous) throw new Error("Metadata requires an open message");
-    return { output: { ...previous, revision: update.revision, footer: update.text }, messages: [] as Delivery[] };
-  }
-  if (previous) {
-    for (const field of ["type", "format", "language", "reply"] as const) {
-      if (previous[field] !== update[field]) throw new Error("Output format changed");
-    }
-  }
-  const output: PendingOutput = {
-    ...update,
-    context: event.context!,
-    work: event.work,
-    text: (previous?.text ?? "") + update.text,
-    footer: previous?.footer ?? "",
-    next: previous?.next ?? 0,
-    bytes: (previous?.bytes ?? 0) + new TextEncoder().encode(update.text).length,
-  };
-  if (output.bytes > maximumBytes) throw new Error("Output exceeds rpc_bytes");
-  const suffix = output.done && output.footer ? `-# ${output.footer}` : "";
-  const { parts, rest, file } = splitDiscordMessages(
+export function render(event: OutputEvent, maximumBytes: number): Delivery[] {
+  const output = event.output;
+  if (new TextEncoder().encode(output.text).length > maximumBytes) throw new Error("Output exceeds rpc_bytes");
+  const suffix = output.footer ? `-# ${output.footer}` : "";
+  const { parts, file } = splitDiscordMessages(
     output.text,
     2000 - (suffix ? suffix.length + 1 : 0),
     output.format,
     output.language,
-    output.done,
   );
   const messages: Delivery[] = parts.map((content) => ({ key: "", content }));
   if (file) messages.push({ key: "", content: "", file });
@@ -170,13 +135,11 @@ export function render(event: OutputEvent, previous: PendingOutput | undefined, 
     const last = messages.at(-1)!;
     last.content = [last.content, suffix].filter(Boolean).join("\n");
   }
-  for (const message of messages) {
-    message.key = JSON.stringify([event.stream, output.id, output.next]);
-    if (output.next === 0 && output.reply) message.reply = JSON.stringify([event.stream, output.reply, 0]);
-    output.next++;
+  for (const [index, message] of messages.entries()) {
+    message.key = JSON.stringify([event.stream, output.id, index]);
+    if (index === 0 && output.reply) message.reply = JSON.stringify([event.stream, output.reply, 0]);
   }
-  output.text = rest;
-  return { output, messages };
+  return messages;
 }
 
 export function deriveThreadTitle(request: string, maximum = 48): string {

@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { OutputEvent, type PendingOutput } from "../interaction.ts";
+import { OutputEvent } from "../interaction.ts";
 import { type Delivery, render } from "./format.ts";
 import { AllowedMentionsTypes } from "discord-api-types/v10";
 import type { API } from "@discordjs/core/http-only";
@@ -31,7 +31,7 @@ export class DiscordState {
   readonly #sessions = new Map<string, Selection>();
   readonly #tickets = new Map<string, RouteTicket>();
   readonly #deliveries = new Map<string, Receipt>();
-  readonly #outputs = new Map<string, PendingOutput>();
+  readonly #outputs = new Set<string>();
   readonly #channels = new Map<string, Promise<void>>();
   constructor(
     readonly maximum: number,
@@ -114,9 +114,8 @@ export class DiscordState {
       return false;
     }
     const key = JSON.stringify([event.stream, event.output.id]);
-    const previous = this.#outputs.get(key);
-    if (previous && event.output.revision <= previous.revision) return false;
-    const { output, messages } = render(event, previous, this.maximumBytes);
+    if (this.#outputs.has(key)) return false;
+    const messages = render(event, this.maximumBytes);
     if (
       this.maximum &&
       messages.length + [...this.#deliveries.values()].filter((item) => item.ticket === event.context).length >
@@ -126,7 +125,7 @@ export class DiscordState {
       if (this.#deliveries.has(message.key)) throw new Error("Output delivery identity reused");
       this.#deliveries.set(message.key, { ...message, ticket: event.context!, channel: route.context.channel });
     }
-    this.#outputs.set(key, output);
+    this.#outputs.add(key);
     const selected = this.session(route.context);
     if (
       selected.ticket === event.context && event.state !== undefined &&

@@ -50,16 +50,19 @@ Application commands read data or update RAM navigation; they cannot admit work.
 
 ## Imports and delivery
 
-Explicit grants enable `exa/*`, `tinyfish/*`, and `discord/*`. `agc login exa|tinyfish|codex` saves keyring credentials;
-`agc credential codex` returns request headers. Peer imports use `ALIAS: {directory: ../peer, bindings: [ask]}` under
-`imports.agents`. Exports declare `method`, `profile`, `callers`, and `documentation`. Both sides authorize forwarding;
-the original caller is preserved. Owner methods cannot be exported.
+Explicit grants enable `exa/*`, `tinyfish/*`, and `discord/*`. Discord tools require `imports.discord`, explicit
+channel-method grants, and application binding permission; image support alone grants no message operations.
+`agc login exa|tinyfish|codex` saves keyring credentials; `agc credential codex` returns request headers. Peer imports
+use `ALIAS: {directory: ../peer, bindings: [ask]}` under `imports.agents`. Exports declare `method`, `profile`,
+`callers`, and `documentation`. Both sides authorize forwarding; the original caller is preserved. Owner methods cannot
+be exported.
 
-Output and command replies share a formatter. Sends occur at completion or required 2,000-character splits; indivisible
-oversized content becomes an attachment. Channel drains preserve order and recheck authority. Applications supply
-footers.
+Output and command replies share a formatter. Each output event is a complete, immutable typed message with an optional
+application footer. Provider deltas are not output events. Messages split at safe 2,000-character boundaries;
+indivisible oversized content becomes an attachment. Channel drains preserve order and recheck authority. Applied
+message IDs are deduplicated without retaining their bodies as output buffers.
 
-Restart loses overlays, partial output, cursors, and delivery tracking. Fresh observation starts live; unknown tickets
-are not delivered and historical delivery is not replayed. Attempts without receipts are not resent within the process.
-There is no `.agc` execution state or incident store. Credentials use separate refresh locking. Observation timeout does
-not cancel work. Shutdown closes stdin, waits `stop_ms`, then kills an unresponsive child.
+Restart loses overlays, cursors, and delivery tracking. Fresh observation starts live; unknown tickets are not delivered
+and historical delivery is not replayed. Attempts without receipts are not resent within the process. There is no `.agc`
+execution state or incident store. Credentials use separate refresh locking. Observation timeout does not cancel work.
+Shutdown closes stdin, waits `stop_ms`, then kills an unresponsive child.
