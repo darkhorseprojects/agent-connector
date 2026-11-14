@@ -1,9 +1,9 @@
 import manifest from "../deno.json" with { type: "json" };
-import { diagnostic, formatDiagnostic } from "./runtime/agent.ts";
+import { diagnostic, formatDiagnostic } from "./process.ts";
 import { join, resolve } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { keyring, readSecret } from "./credentials/keyring.ts";
-import { Imports } from "./runtime/host.ts";
+import { Host } from "./host.ts";
 import { readConfig } from "./config.ts";
 
 async function main(): Promise<void> {
@@ -40,13 +40,10 @@ async function main(): Promise<void> {
   ) {
     throw new Error("usage: agc connect|init|check|run [DIRECTORY], or agc incident ID [DIRECTORY]");
   }
-  const definition = await readConfig(resolve(args[command === "incident" ? 1 : 0] ?? "."), true);
-  await using imports = new Imports();
-  const { profiles } = await imports.open(definition, command === "init");
-  if (command === "init") return;
-  if (command === "check") return console.log(`${definition.handle}: ${definition.module}`);
+  const definition = await readConfig(resolve(args[command === "incident" ? 1 : 0] ?? "."), command !== "incident");
+  await using host = new Host();
   if (command === "incident") {
-    const records = imports.state(definition).incident(args[0]);
+    const records = host.state(definition).incident(args[0]);
     records.sort((a, b) => a.created_at.localeCompare(b.created_at));
     if (Deno.args.includes("--json")) console.log(JSON.stringify(records, null, 2));
     else {for (const row of records) {
@@ -58,8 +55,11 @@ async function main(): Promise<void> {
       }}
     return;
   }
+  const { profiles } = await host.open(definition, command === "init");
+  if (command === "init") return;
+  if (command === "check") return console.log(`${definition.handle}: ${definition.module}`);
   if (!definition.imports.discord) throw new Error("Discord import is required for connect/run");
-  const { botInviteUrl, loadCredential, saveCredential, validateToken } = await import("./discord/credentials.ts");
+  const { botInviteUrl, loadCredential, saveCredential, validateToken } = await import("./credentials/discord.ts");
   const { registerCommand } = await import("./discord/commands.ts");
   if (command === "connect") {
     const token = await readSecret("Discord bot token");
@@ -78,7 +78,7 @@ async function main(): Promise<void> {
     await runConnector({
       token: credential.token,
       commands,
-      imports,
+      host,
       config: { definition, profiles, identity: { application: credential.application, bot: credential.bot } },
     });
   }

@@ -1,10 +1,12 @@
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { OutputEvent, type PendingOutput } from "../interaction.ts";
+import { type Delivery, render } from "./format.ts";
 import { AllowedMentionsTypes } from "discord-api-types/v10";
 import type { API } from "@discordjs/core/http-only";
-import { AgentError, type Diagnostic, diagnostic } from "../runtime/agent.ts";
+import { AgentError, type Diagnostic, diagnostic } from "../process.ts";
 import type { Deployment, InvocationContext } from "../config.ts";
 
-export type Delivery = { key: string; content: string; reply?: string; file?: { name: string; text: string } };
 export type RouteTicket = {
   context: InvocationContext;
   profile: string;
@@ -32,6 +34,7 @@ type State = {
   sessions: Record<string, Selection>;
   tickets: Record<string, RouteTicket>;
   deliveries: Record<string, Receipt>;
+  outputs: Record<string, PendingOutput>;
   incidents: Record<string, Incident[]>;
 };
 
@@ -39,12 +42,25 @@ export class DiscordState {
   readonly #path: string;
   readonly #data: State;
   readonly #channels = new Map<string, Promise<void>>();
-  constructor(readonly directory: string, readonly maximum: number, readonly signal: AbortSignal) {
+  constructor(
+    readonly directory: string,
+    readonly maximum: number,
+    readonly maximumBytes: number,
+    readonly signal: AbortSignal,
+  ) {
     this.#path = join(directory, ".agc", "discord.json");
-    let data: State = { positions: {}, cursors: {}, sessions: {}, tickets: {}, deliveries: {}, incidents: {} };
+    let data: State = {
+      positions: {},
+      cursors: {},
+      sessions: {},
+      tickets: {},
+      deliveries: {},
+      outputs: {},
+      incidents: {},
+    };
     try {
       data = JSON.parse(Deno.readTextFileSync(this.#path));
-      if (!data.tickets || !data.sessions || !data.cursors) {
+      if (!data.tickets || !data.sessions || !data.cursors || !data.outputs) {
         throw new Error("Connector state requires an explicit fresh-state cutover");
       }
     } catch (error) {
@@ -52,16 +68,19 @@ export class DiscordState {
     }
     this.#data = data;
   }
-  #save() {
+  #save(data = this.#data) {
     Deno.mkdirSync(join(this.directory, ".agc"), { recursive: true, mode: 0o700 });
     const next = this.#path + ".next";
     Deno.writeTextFileSync(
       next,
       JSON.stringify({
-        ...this.#data,
-        sessions: Object.fromEntries(Object.entries(this.#data.sessions).filter(([, value]) => value.retain)),
-        tickets: Object.fromEntries(Object.entries(this.#data.tickets).filter(([, value]) => value.retain)),
-        deliveries: Object.fromEntries(Object.entries(this.#data.deliveries).filter(([, value]) => value.retain)),
+        ...data,
+        sessions: Object.fromEntries(Object.entries(data.sessions).filter(([, value]) => value.retain)),
+        tickets: Object.fromEntries(Object.entries(data.tickets).filter(([, value]) => value.retain)),
+        deliveries: Object.fromEntries(Object.entries(data.deliveries).filter(([, value]) => value.retain)),
+        outputs: Object.fromEntries(
+          Object.entries(data.outputs).filter(([, value]) => value.retain && this.ticket(value.context)?.retain),
+        ),
       }),
       { mode: 0o600 },
     );
@@ -158,53 +177,52 @@ export class DiscordState {
     this.#data.positions[key] = id ?? "attempted";
     this.#save();
   }
-  stage(
-    event: { stream: string; cursor: string; context?: string | null; retain: boolean; work: unknown; state?: unknown },
-    messages: readonly Delivery[],
-  ) {
+  stage(value: unknown) {
+    const event = OutputEvent.parse(value);
     const route = event.context ? this.ticket(event.context) : undefined;
     if (event.context && !route) throw new Error("Output has an unknown routing ticket");
+    const data = { ...this.#data };
+    let staged = false;
     if (route) {
+      const key = JSON.stringify([event.stream, event.output.id]);
+      const previous = data.outputs[key];
+      if (previous && event.output.revision <= previous.revision) return false;
+      const { output, messages } = render(event, previous, this.maximumBytes);
+      if (
+        this.maximum &&
+        messages.length + Object.values(data.deliveries).filter((item) => item.ticket === event.context).length >
+          this.maximum
+      ) throw new Error("Output message limit exhausted");
+      data.outputs = { ...data.outputs, [key]: output };
+      data.deliveries = { ...data.deliveries };
       for (const message of messages) {
-        const previous = this.#data.deliveries[message.key];
-        const receipt: Receipt = {
+        if (data.deliveries[message.key]) throw new Error("Output delivery identity reused");
+        data.deliveries[message.key] = {
           ...message,
           ticket: event.context!,
           channel: route.context.channel,
           retain: event.retain && route.retain,
         };
-        if (previous) {
-          if (
-            previous.content !== receipt.content || previous.ticket !== receipt.ticket ||
-            previous.channel !== receipt.channel || previous.reply !== receipt.reply ||
-            JSON.stringify(previous.file) !== JSON.stringify(receipt.file)
-          ) throw new Error("Output identity reused with different content");
-          continue;
-        }
-        if (
-          this.maximum &&
-          Object.values(this.#data.deliveries).filter((item) => item.ticket === event.context).length >= this.maximum
-        ) throw new Error("Output message limit exhausted");
-        this.#data.deliveries[message.key] = receipt;
       }
+      staged = messages.length > 0;
       const selected = this.session(route.context);
       if (
         selected?.ticket === event.context && event.state !== undefined &&
-        JSON.stringify(route.admission?.work) === JSON.stringify(event.work)
+        isDeepStrictEqual(route.admission?.work, event.work)
       ) {
-        this.#data
-          .sessions[
-            JSON.stringify([
-              route.context.application,
-              route.context.policy,
-              route.context.member,
-              route.context.channel,
-            ])
-          ] = { ...selected, state: event.state };
+        const session = JSON.stringify([
+          route.context.application,
+          route.context.policy,
+          route.context.member,
+          route.context.channel,
+        ]);
+        data.sessions = { ...data.sessions, [session]: { ...selected, state: event.state } };
       }
     }
-    if (event.retain && (!route || route.retain)) this.#data.cursors[event.stream] = event.cursor;
-    this.#save();
+    if (event.retain && (!route || route.retain)) data.cursors = { ...data.cursors, [event.stream]: event.cursor };
+    if (staged || event.output.type !== "metadata" && event.output.done) this.#save(data);
+    Object.assign(this.#data, data);
+    return staged;
   }
   provenance(messages: readonly string[]) {
     return new Set(
@@ -246,39 +264,42 @@ export class DiscordState {
       Object.values(this.#data.deliveries).filter((item) => !item.attempted && !item.error).map((item) => item.channel),
     );
     await Promise.all([...channels].map((channel) => {
-      let active = this.#channels.get(channel);
-      if (!active) {
-        active = (async () => {
-          for (const record of Object.values(this.#data.deliveries)) {
-            if (record.channel !== channel || record.attempted || record.error) continue;
-            try {
-              this.signal.throwIfAborted();
-              await authorize(this.ticket(record.ticket));
-              record.attempted = new Date().toISOString();
-              this.#save();
-              const referenced = record.reply ? this.#data.deliveries[record.reply] : undefined;
-              record.message = (await api.channels.createMessage(channel, {
-                content: record.content,
-                message_reference: referenced?.message && referenced.channel === channel
-                  ? { message_id: referenced.message, fail_if_not_exists: false }
-                  : undefined,
-                files: record.file
-                  ? [{
-                    name: record.file.name,
-                    data: new TextEncoder().encode(record.file.text),
-                    contentType: "application/json",
-                  }]
-                  : undefined,
-                allowed_mentions: { parse: [] as AllowedMentionsTypes[], replied_user: false },
-              }, { signal: this.signal })).id;
-            } catch (error) {
-              record.error = diagnostic(error);
-            }
+      const previous = this.#channels.get(channel) ?? Promise.resolve();
+      const active = previous.then(async () => {
+        for (;;) {
+          const record = Object.values(this.#data.deliveries).find((item) =>
+            item.channel === channel && !item.attempted && !item.error
+          );
+          if (!record) break;
+          try {
+            this.signal.throwIfAborted();
+            await authorize(this.ticket(record.ticket));
+            record.attempted = new Date().toISOString();
             this.#save();
+            const referenced = record.reply ? this.#data.deliveries[record.reply] : undefined;
+            record.message = (await api.channels.createMessage(channel, {
+              content: record.content,
+              message_reference: referenced?.message && referenced.channel === channel
+                ? { message_id: referenced.message, fail_if_not_exists: false }
+                : undefined,
+              files: record.file
+                ? [{
+                  name: record.file.name,
+                  data: new TextEncoder().encode(record.file.text),
+                  contentType: record.file.name.endsWith(".json") ? "application/json" : "text/plain; charset=utf-8",
+                }]
+                : undefined,
+              allowed_mentions: { parse: [] as AllowedMentionsTypes[], replied_user: false },
+            }, { signal: this.signal })).id;
+          } catch (error) {
+            record.error = diagnostic(error);
           }
-        })().finally(() => this.#channels.delete(channel));
-        this.#channels.set(channel, active);
-      }
+          this.#save();
+        }
+      }).finally(() => {
+        if (this.#channels.get(channel) === active) this.#channels.delete(channel);
+      });
+      this.#channels.set(channel, active);
       return active;
     }));
   }

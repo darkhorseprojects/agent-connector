@@ -15,11 +15,11 @@ import {
 import { ByteSliceStream } from "@std/streams/byte-slice-stream";
 import { z } from "zod";
 import { join } from "node:path";
-import { diagnostic, formatDiagnostic } from "../runtime/agent.ts";
+import { diagnostic, formatDiagnostic } from "../process.ts";
 import { type ConnectorConfig, invocationOptions } from "../config.ts";
 import { deriveThreadTitle } from "./format.ts";
 import { route, selectPolicy } from "./routes.ts";
-import { Imports } from "../runtime/host.ts";
+import { Host } from "../host.ts";
 
 async function loadImages(attachments: readonly APIAttachment[], signal: AbortSignal) {
   if (attachments.length > 4) throw new Error("too many image attachments");
@@ -44,16 +44,16 @@ async function loadImages(attachments: readonly APIAttachment[], signal: AbortSi
   return images;
 }
 
-export async function runConnector({ token, config, commands, imports }: {
+export async function runConnector({ token, config, commands, host }: {
   token: string;
   config: ConnectorConfig;
   commands: ReadonlySet<string>;
-  imports: Imports;
+  host: Host;
 }) {
   const definition = config.definition;
   const settings = definition.imports.discord!;
-  const api = await imports.api(definition.handle);
-  const state = imports.state(definition);
+  const api = await host.api(definition.handle);
+  const state = host.state(definition);
   await Deno.mkdir(join(definition.instance, ".agc"), { recursive: true, mode: 0o700 });
   using lock = await Deno.open(join(definition.instance, ".agc", "connector.lock"), {
     create: true,
@@ -124,7 +124,7 @@ export async function runConnector({ token, config, commands, imports }: {
     const args = Object.fromEntries(fields.flatMap((item) => "value" in item ? [[item.name, item.value]] : []));
     const action = command ? source.data.name : "message";
     const signal = AbortSignal.any([
-      imports.signal,
+      host.signal,
       ...(definition.limits.observation_ms ? [AbortSignal.timeout(definition.limits.observation_ms)] : []),
     ]);
     if (command && source.type === InteractionType.ApplicationCommandAutocomplete) {
@@ -136,7 +136,7 @@ export async function runConnector({ token, config, commands, imports }: {
           const result = z.object({
             choices: z.array(z.object({ name: z.string().min(1).max(100), value: z.string().min(1).max(100) })),
           }).parse(
-            await imports.call(policy, "app/command", {
+            await host.call(policy, "app/command", {
               command: field.autocomplete,
               completion: true,
               arguments: { query: String(args[focused!.name] ?? "") },
@@ -163,13 +163,13 @@ export async function runConnector({ token, config, commands, imports }: {
     if (!request) return;
     const session = JSON.stringify([context.application, context.policy, member, channel]);
     if (action === "reset") {
-      imports.sessions.delete(session);
+      host.sessions.delete(session);
       return "Restored configured options. History is unchanged.";
     }
     if (action === "abort") {
       const work = state.session(context)?.work;
       if (work === undefined) return "No selected work.";
-      await imports.call(policy, "app/cancel", { work }, { context, signal });
+      await host.call(policy, "app/cancel", { work }, { context, signal });
       return "Cancellation requested. Performed actions are not undone.";
     }
     if (command && action !== "agent") {
@@ -184,7 +184,7 @@ export async function runConnector({ token, config, commands, imports }: {
         }),
       );
       const result = z.object({ value: z.unknown().optional(), work: z.unknown().optional() }).passthrough().parse(
-        await imports.call(policy, "app/command", { command: action, arguments: parameters }, {
+        await host.call(policy, "app/command", { command: action, arguments: parameters }, {
           context,
           signal,
           view: direct ? "user" : "agent",
@@ -205,10 +205,10 @@ export async function runConnector({ token, config, commands, imports }: {
     const values = command
       ? Object.fromEntries(Object.entries(args).filter(([name]) => !["prompt", "image"].includes(name)))
       : {};
-    const overrides = { ...imports.sessions.get(session), ...values };
+    const overrides = { ...host.sessions.get(session), ...values };
     invocationOptions(policy, overrides);
     if (command && !request.input && !request.attachments.length) {
-      imports.sessions.set(session, overrides);
+      host.sessions.set(session, overrides);
       return Object.values(policy.parameters).map((field) =>
         `${field.name}: ${String(overrides[field.name] ?? field.default)}`
       ).join("\n");
@@ -284,7 +284,7 @@ export async function runConnector({ token, config, commands, imports }: {
         }
         cursor = page.at(-1)!.id;
       }
-      const admitted = await imports.call(policy, "app/submit", { request: requestId, input: { ...input, records } }, {
+      const admitted = await host.call(policy, "app/submit", { request: requestId, input: { ...input, records } }, {
         context,
         override: overrides,
         view: code === undefined ? "agent" : "user",
@@ -359,8 +359,8 @@ export async function runConnector({ token, config, commands, imports }: {
   gateway.on(WebSocketShardEvents.Error, (error) => console.error(formatDiagnostic(diagnostic(error))));
   gateway.on(WebSocketShardEvents.Ready, (data) => {
     console.log(`Connected as ${data.user.username}`);
-    void imports.observe(definition).catch((error) => console.error(formatDiagnostic(diagnostic(error))));
-    void imports.flush(definition).catch((error) => console.error(formatDiagnostic(diagnostic(error))));
+    void host.observe(definition).catch((error) => console.error(formatDiagnostic(diagnostic(error))));
+    void host.flush(definition).catch((error) => console.error(formatDiagnostic(diagnostic(error))));
   });
   const stopped = Promise.withResolvers<void>();
   const shutdown = () => stopped.resolve();

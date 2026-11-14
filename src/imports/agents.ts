@@ -1,6 +1,6 @@
 import type { Message } from "@darkhorseprojects/portable-agents";
 import { type Deployment, readConfig } from "../config.ts";
-import type { Imports } from "../runtime/host.ts";
+import type { Host } from "../host.ts";
 
 export async function agentBindings(source: Deployment) {
   const bindings: Record<string, string> = Object.create(null);
@@ -17,7 +17,7 @@ export async function agentBindings(source: Deployment) {
   return bindings;
 }
 export async function invokeAgent(
-  host: Imports,
+  host: Host,
   source: Deployment,
   name: string,
   suffix: string,

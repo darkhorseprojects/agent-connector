@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { keyring } from "../credentials/keyring.ts";
+import { keyring } from "./keyring.ts";
 
 const Id = z.string().regex(/^\d{17,20}$/);
 const Credential = z.strictObject({ token: z.string().max(8192).regex(/^[^\s\0]+$/), application: Id, bot: Id });

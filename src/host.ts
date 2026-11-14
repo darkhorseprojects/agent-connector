@@ -3,7 +3,7 @@ import { REST } from "@discordjs/rest";
 import type { Message } from "@darkhorseprojects/portable-agents";
 import { join } from "node:path";
 import { z } from "zod";
-import { diagnostic, formatDiagnostic, type LiveAgent, openAgent } from "./agent.ts";
+import { diagnostic, formatDiagnostic, type LiveAgent, openAgent } from "./process.ts";
 import {
   type Agent,
   configureParameters,
@@ -13,17 +13,16 @@ import {
   invocationOptions,
   type Overrides,
   readConfig,
-} from "../config.ts";
-import { selectPolicy } from "../discord/routes.ts";
-import { webBindings, webRequest } from "../imports/web.ts";
-import { loadCredential } from "../discord/credentials.ts";
-import { discord, discordBindings } from "../imports/discord.ts";
-import { agentBindings, invokeAgent } from "../imports/agents.ts";
-import { render } from "../discord/renderer.ts";
-import { DiscordState, type RouteTicket } from "../discord/state.ts";
+} from "./config.ts";
+import { selectPolicy } from "./discord/routes.ts";
+import { webBindings, webRequest } from "./imports/web.ts";
+import { loadCredential } from "./credentials/discord.ts";
+import { discord, discordBindings } from "./imports/discord.ts";
+import { agentBindings, invokeAgent } from "./imports/agents.ts";
+import { DiscordState, type RouteTicket } from "./discord/state.ts";
 
 type Hosted = { definition: Deployment; profiles: Record<string, Agent>; client: LiveAgent };
-export class Imports {
+export class Host {
   readonly sessions = new Map<string, Record<string, unknown>>();
   readonly #agents = new Map<string, Promise<Hosted>>();
   readonly #states = new Map<string, DiscordState>();
@@ -35,7 +34,7 @@ export class Imports {
   state({ instance, limits }: Deployment) {
     let state = this.#states.get(instance);
     if (!state) {
-      state = new DiscordState(instance, limits.output_messages, this.signal);
+      state = new DiscordState(instance, limits.output_messages, limits.rpc_bytes, this.signal);
       this.#states.set(instance, state);
     }
     return state;
@@ -65,9 +64,8 @@ export class Imports {
       let client: LiveAgent | undefined;
       try {
         client = openAgent(definition, (value) => {
-          const { event, messages } = render(value);
-          this.state(definition).stage(event, messages);
-          if (event.context && definition.imports.discord) {
+          const staged = this.state(definition).stage(value);
+          if (staged && definition.imports.discord) {
             void this.flush(definition).catch((error) => console.error(formatDiagnostic(diagnostic(error))));
           }
         }, (call, signal) => this.#invoke(definition, call, AbortSignal.any([this.signal, signal])));

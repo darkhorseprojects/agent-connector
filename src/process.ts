@@ -1,17 +1,9 @@
 import { decode, encode, type Message } from "@darkhorseprojects/portable-agents";
 import { stripVTControlCharacters } from "node:util";
 import { addAbortListener } from "node:events";
-import { z } from "zod";
-import type { Deployment } from "../config.ts";
+import type { Deployment } from "./config.ts";
 
 export type Diagnostic = Extract<Message, { type: "error" }>["error"];
-export const DiagnosticSchema = z.object({
-  code: z.string(),
-  message: z.string(),
-  detail: z.string().optional(),
-  context: z.record(z.string(), z.unknown()).optional(),
-});
-
 export class AgentError extends Error {
   constructor(
     readonly code: string,
@@ -38,10 +30,10 @@ export function diagnostic(error: unknown): Diagnostic {
   };
 }
 
-export function formatDiagnostic(value: Diagnostic, request?: string, stage?: string): string {
+export function formatDiagnostic(value: Diagnostic): string {
   return stripVTControlCharacters(
     [
-      `${request ? `[${request}] ` : ""}${value.code}${stage ? ` · ${stage}` : ""}: ${value.message}`,
+      `${value.code}: ${value.message}`,
       Deno.args.includes("--debug") && value.detail,
       Deno.args.includes("--debug") && value.context && JSON.stringify(value.context, null, 2),
     ].filter(Boolean).join("\n"),
