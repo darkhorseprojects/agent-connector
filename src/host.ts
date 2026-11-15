@@ -1,13 +1,14 @@
 import { API } from "@discordjs/core/http-only";
 import { REST } from "@discordjs/rest";
 import type { Message } from "@darkhorseprojects/portable-agents";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { setTimeout } from "node:timers/promises";
 import { z } from "zod";
 import { diagnostic, formatDiagnostic, type LiveAgent, openAgent } from "./process.ts";
 import {
   type Agent,
   configureParameters,
   type Deployment,
-  expandTemplate,
   type InvocationContext,
   invocationOptions,
   type Overrides,
@@ -19,23 +20,38 @@ import { loadCredential } from "./credentials/discord.ts";
 import { discord, discordBindings } from "./imports/discord.ts";
 import { agentBindings, invokeAgent } from "./imports/agents.ts";
 import { DiscordState, type RouteTicket } from "./discord/state.ts";
+import { Notification } from "./interaction.ts";
 
 type Hosted = { definition: Deployment; profiles: Record<string, Agent>; client: LiveAgent };
 export class Host {
   readonly #agents = new Map<string, Promise<Hosted>>();
   readonly #states = new Map<string, DiscordState>();
   readonly #apis = new Map<string, API>();
+  readonly #typing = new Set<string>();
   readonly #stop = new AbortController();
   get signal() {
     return this.#stop.signal;
   }
-  state({ instance, limits }: Deployment) {
+  state({ instance }: Deployment) {
     let state = this.#states.get(instance);
     if (!state) {
-      state = new DiscordState(limits.output_messages, limits.rpc_bytes, this.signal);
+      state = new DiscordState(this.signal);
       this.#states.set(instance, state);
     }
     return state;
+  }
+  async scope(definition: Deployment, id: string) {
+    const [payload, signature, extra] = id.split(".");
+    if (!payload || !signature || extra !== undefined) throw new Error("Invalid invocation scope");
+    const credential = await loadCredential(definition.handle);
+    const expected = createHmac("sha256", credential.token).update(payload).digest();
+    const supplied = Buffer.from(signature, "base64url");
+    if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
+      throw new Error("Invalid scope signature");
+    }
+    const scope = JSON.parse(Buffer.from(payload, "base64url").toString()) as RouteTicket;
+    await this.authorize(definition, scope);
+    return scope;
   }
   open(definition: Deployment, initialize = false): Promise<Hosted> {
     this.signal.throwIfAborted();
@@ -50,37 +66,74 @@ export class Host {
     }
     const opening = (async () => {
       let client: LiveAgent | undefined;
+      let observed = Promise.resolve();
       try {
         client = openAgent(definition, (value) => {
-          const staged = this.state(definition).stage(value);
-          if (staged && definition.imports.discord) {
-            void this.flush(definition).catch((error) => console.error(formatDiagnostic(diagnostic(error))));
-          }
+          observed = observed.then(async () => {
+            const event = Notification.parse(value);
+            const state = this.state(definition);
+            if (event.context && !state.scope(event.context)) {
+              state.restore(event.context, await this.scope(definition, event.context));
+            }
+            const profile = event.context ? state.scope(event.context)!.profile : definition.profile;
+            const staged = state.stage(event, definition.policies[profile].limits);
+            if (event.kind === "busy" && event.value && event.context) {
+              const scope = state.scope(event.context)!;
+              const channel = scope.context.channel;
+              const key = `${definition.instance}:${channel}`;
+              if (!this.#typing.has(key)) {
+                this.#typing.add(key);
+                void (async () => {
+                  try {
+                    const api = await this.api(definition.handle);
+                    while (!this.signal.aborted && state.busy(channel)) {
+                      await this.authorize(definition, scope);
+                      await api.channels.showTyping(channel, { signal: this.signal });
+                      await setTimeout(8000, undefined, { signal: this.signal });
+                    }
+                  } catch (error) {
+                    if (!this.signal.aborted) console.error(formatDiagnostic(diagnostic(error)));
+                  } finally {
+                    this.#typing.delete(key);
+                  }
+                })();
+              }
+            }
+            if (staged) {
+              void this.flush(definition).catch((error) => console.error(formatDiagnostic(diagnostic(error))));
+            }
+          }).catch((error) => console.error(formatDiagnostic(diagnostic(error))));
         }, (call, signal) => this.#invoke(definition, call, AbortSignal.any([this.signal, signal])));
         await client.ready;
-        const imports: Record<string, string> = await agentBindings(definition);
-        if (definition.imports.discord) {
-          for (const [name, documentation] of Object.entries(discordBindings)) {
+        const imports: Record<string, Record<string, string>> = {};
+        for (const [name, policy] of Object.entries(definition.policies)) {
+          const bindings = await agentBindings(definition, name);
+          for (const [binding, documentation] of Object.entries(discordBindings)) {
             if (
-              Object.values(definition.routes.channels).some((route) =>
-                route.methods.includes(name.slice(8) as typeof route.methods[number])
+              policy.imports.discord?.methods.includes(
+                binding.slice(8) as typeof policy.imports.discord.methods[number],
               )
-            ) imports[name] = documentation;
+            ) bindings[binding] = documentation;
           }
+          for (const provider of ["exa", "tinyfish"] as const) {
+            if (policy.imports[provider]) Object.assign(bindings, webBindings[provider]);
+          }
+          imports[name] = bindings;
         }
-        for (const provider of ["exa", "tinyfish"] as const) {
-          if (definition.imports[provider]) Object.assign(imports, webBindings[provider]);
-        }
-        const settings = expandTemplate({
-          config: definition.config,
-          profiles: definition.profiles,
-          profile: definition.profile,
-        }, { directory: definition.directory, instance: definition.instance });
         const result = z.object({ profiles: z.record(z.string(), z.unknown()) }).parse(
-          await client.call(definition.handle, "app/open", { settings, initialize }, imports),
+          await client.call(definition.handle, "app/open", {
+            settings: {
+              profiles: Object.fromEntries(
+                Object.entries(definition.policies).map(([name, policy]) => [name, policy.config]),
+              ),
+              profile: definition.profile,
+              imports,
+            },
+            initialize,
+          }),
         );
         const profiles = Object.fromEntries(
-          Object.keys(definition.profiles).map((
+          Object.keys(definition.policies).map((
             name,
           ) => [name, configureParameters(definition, name, result.profiles[name])]),
         );
@@ -89,9 +142,7 @@ export class Host {
         if (client) await client.close(definition.limits.stop_ms);
         throw error;
       } finally {
-        void client?.closed.finally(() => {
-          this.#agents.delete(definition.handle);
-        });
+        void client?.closed.finally(() => this.#agents.delete(definition.handle));
       }
     })();
     this.#agents.set(definition.handle, opening);
@@ -100,40 +151,36 @@ export class Host {
   async call(agent: Agent, method: string, source: unknown = {}, options: {
     context?: InvocationContext;
     override?: Overrides;
-    view?: "agent" | "user";
     signal?: AbortSignal;
     caller?: string;
   } = {}) {
     const definition = agent.definition;
     const current = await readConfig(definition.instance);
     if (current.deployment !== definition.deployment) throw new Error("Deployment changed; restart Connector");
-    const selected = options.context && selectPolicy(current, options.context);
-    if (selected && (selected.policy !== agent.name || options.view === "user" && !selected.execute)) {
-      throw new Error("Route or direct-execution authority changed");
+    if (options.context && selectPolicy(current, options.context).policy !== agent.name) {
+      throw new Error("Route authority changed");
     }
     const host = await this.open(definition);
-    const execution = options.view === "user" ? host.profiles[selected!.execute!] : agent;
-    let params: Record<string, unknown> = {
-      ...z.record(z.string(), z.unknown()).parse(source),
-      profile: execution.name,
-    };
+    let params: Record<string, unknown> = { ...z.record(z.string(), z.unknown()).parse(source), profile: agent.name };
     let ticket: { id: string; route: RouteTicket } | undefined;
     if (options.context) {
       const state = this.state(definition);
       const selected = state.session(options.context);
       params = {
         ...params,
-        options: invocationOptions(execution, options.override ?? selected.options),
+        options: invocationOptions(agent, options.override ?? selected.options),
         state: selected.state,
       };
       if (method === "app/submit") {
         const request = String(params.request ?? `message:${options.context.application}:${options.context.message}`);
+        const credential = await loadCredential(definition.handle);
         ticket = state.issue(
           definition,
           options.context,
-          execution.name,
+          agent.name,
           request,
-          JSON.stringify([method, source, params.options]),
+          createHash("sha256").update(JSON.stringify([method, source, params.options])).digest("hex"),
+          credential.token,
         );
         if (ticket.route.admission) return ticket.route.admission;
         params.state = ticket.route.state;
@@ -148,8 +195,10 @@ export class Host {
       options.signal,
     );
     if (ticket) {
-      const admission = z.object({ work: z.unknown(), state: z.unknown().optional() }).parse(value);
-      this.state(definition).admitted(ticket.id, admission);
+      this.state(definition).admitted(
+        ticket.id,
+        z.object({ work: z.unknown(), state: z.unknown().optional() }).parse(value),
+      );
     } else if (options.context && method === "app/command") {
       const result = z.object({ state: z.unknown().optional() }).parse(value);
       if (result.state !== undefined) {
@@ -167,12 +216,10 @@ export class Host {
   }
   async authorize(definition: Deployment, ticket: RouteTicket) {
     const current = await readConfig(definition.instance);
-    const selected = selectPolicy(current, ticket.context);
     if (
-      current.deployment !== ticket.deployment || selected.policy !== ticket.context.policy ||
-      ticket.profile !== selected.policy && ticket.profile !== selected.execute ||
-      ticket.expires !== null && ticket.expires <= Date.now()
-    ) throw new Error("Delivery authority changed or expired");
+      current.deployment !== ticket.deployment || selectPolicy(current, ticket.context).policy !== ticket.profile ||
+      ticket.profile !== ticket.context.policy || ticket.expires !== null && ticket.expires <= Date.now()
+    ) throw new Error("Routing authority changed or expired");
     if ((await loadCredential(current.handle)).application !== ticket.context.application) {
       throw new Error("Delivery application changed");
     }
@@ -196,19 +243,30 @@ export class Host {
   async #invoke(definition: Deployment, call: Extract<Message, { type: "call" }>, signal: AbortSignal) {
     const current = await readConfig(definition.instance);
     if (current.deployment !== definition.deployment) throw new Error("Caller authority changed");
+    const scope = call.context ? await this.scope(current, call.context) : undefined;
+    if (!scope && Object.keys(current.policies).length !== 1) throw new Error("Invocation scope required");
+    const profile = scope?.profile ?? current.profile;
+    const policy = current.policies[profile];
     const [name, suffix, ...rest] = call.method.split("/");
     if (!suffix || rest.length) throw new Error("Unknown binding");
     if (name === "exa" || name === "tinyfish") {
-      if (!current.imports[name] || suffix !== "search" && suffix !== "fetch") {
+      if (!policy.imports[name] || suffix !== "search" && suffix !== "fetch") {
         throw new Error("Web binding is not granted");
       }
-      return await webRequest(name, suffix, call.params, current.limits, signal);
+      return await webRequest(name, suffix, call.params, policy.limits, signal);
     }
     if (name === "discord") {
-      if (!current.imports.discord) throw new Error("Discord import is not granted");
-      return await discord(await this.api(current.handle), suffix, call.params, current.routes.channels, signal);
+      if (!policy.imports.discord || !scope) throw new Error("Scoped Discord import required");
+      return await discord(
+        await this.api(current.handle),
+        suffix,
+        call.params,
+        policy.imports.discord,
+        scope.context,
+        signal,
+      );
     }
-    return await invokeAgent(this, current, name, suffix, call, signal);
+    return await invokeAgent(this, current, profile, name, suffix, call, signal);
   }
   async [Symbol.asyncDispose]() {
     this.#stop.abort();

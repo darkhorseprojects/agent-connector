@@ -16,7 +16,7 @@ import { ByteSliceStream } from "@std/streams/byte-slice-stream";
 import { z } from "zod";
 import { diagnostic, formatDiagnostic } from "../process.ts";
 import { type ConnectorConfig, invocationOptions } from "../config.ts";
-import { deriveThreadTitle, splitDiscordMessages } from "./format.ts";
+import { deriveThreadTitle, render } from "./format.ts";
 import { route, selectPolicy } from "./routes.ts";
 import { Host } from "../host.ts";
 
@@ -50,7 +50,6 @@ export async function runConnector({ token, config, commands, host }: {
   host: Host;
 }) {
   const definition = config.definition;
-  const settings = definition.imports.discord!;
   const api = await host.api(definition.handle);
   const state = host.state(definition);
   const connectedAt = DiscordSnowflake.generate().toString();
@@ -110,6 +109,8 @@ export async function runConnector({ token, config, commands, host }: {
     }
     context.policy = selected.policy;
     const policy = config.profiles[selected.policy];
+    const settings = policy.policy.imports.discord;
+    if (!settings) return;
     const fields = command
       ? (source.data.options ?? []).flatMap((item) => "options" in item ? item.options ?? [] : [item])
       : [];
@@ -117,7 +118,7 @@ export async function runConnector({ token, config, commands, host }: {
     const action = command ? source.data.name : "message";
     const signal = AbortSignal.any([
       host.signal,
-      ...(definition.limits.observation_ms ? [AbortSignal.timeout(definition.limits.observation_ms)] : []),
+      ...(policy.policy.limits.observation_ms ? [AbortSignal.timeout(policy.policy.limits.observation_ms)] : []),
     ]);
     if (command && source.type === InteractionType.ApplicationCommandAutocomplete) {
       let choices: { name: string; value: string }[] = [];
@@ -158,8 +159,7 @@ export async function runConnector({ token, config, commands, host }: {
       return "Discarded the RAM overlay. Configured defaults restored; history and running work are unchanged.";
     }
     if (command && action !== "agent") {
-      const direct = selected.execute ? config.profiles[selected.execute] : undefined;
-      const declaration = (direct ?? policy).commands[action];
+      const declaration = policy.commands[action];
       if (!declaration) throw new Error("Application command is not granted here");
       const parameters = Object.fromEntries(
         Object.entries(args).map(([name, value]) => {
@@ -173,11 +173,11 @@ export async function runConnector({ token, config, commands, host }: {
         state: z.unknown().optional(),
         format: z.enum(["markdown", "quote", "code", "json"]).default("json"),
         language: z.string().regex(/^[a-z0-9_+-]{1,32}$/i).optional(),
+        footer: z.string().max(1000).regex(/^[^\r\n]*$/).optional(),
       }).parse(
         await host.call(policy, "app/command", { command: action, arguments: parameters }, {
           context,
           signal,
-          view: direct ? "user" : "agent",
         }),
       );
       const text = result.format === "json"
@@ -186,10 +186,21 @@ export async function runConnector({ token, config, commands, host }: {
       if (new TextEncoder().encode(text).length > definition.limits.rpc_bytes) {
         throw new Error("Command output exceeds rpc_bytes");
       }
-      const { parts, file } = splitDiscordMessages(text, 2000, result.format, result.language);
-      if (!parts.length && !file) return "No output.";
-      const messages = parts.map((content) => ({ content, file: undefined as typeof file }));
-      if (file) messages.push({ content: "", file });
+      const messages = render({
+        kind: "message",
+        stream: "commands",
+        cursor: null,
+        work: null,
+        output: {
+          id: source.id,
+          type: "response",
+          format: result.format,
+          text,
+          language: result.language,
+          footer: result.footer,
+        },
+      }, policy.policy.limits.rpc_bytes);
+      if (!messages.length) return "No output.";
       if (definition.limits.output_messages && messages.length > definition.limits.output_messages) {
         throw new Error("Output message limit exhausted");
       }
@@ -234,7 +245,7 @@ export async function runConnector({ token, config, commands, host }: {
       if (!closing) throw new Error("Close the standalone Janet block");
       if (!body.slice(closing.index + closing[0].length).trim()) code = body.slice(0, closing.index);
     }
-    if (code !== undefined && (!selected.execute || request.attachments.length || !code.trim())) {
+    if (code !== undefined && (!policy.inputs.includes("code") || request.attachments.length || !code.trim())) {
       throw new Error("Direct execution is not granted or input is invalid");
     }
     const requestId = `${command ? "interaction" : "message"}:${context.application}:${source.id}`;
@@ -298,7 +309,6 @@ export async function runConnector({ token, config, commands, host }: {
       const admitted = await host.call(policy, "app/submit", { request: requestId, input: { ...input, records } }, {
         context,
         override: overrides,
-        view: code === undefined ? "agent" : "user",
         signal,
       });
       if (upper) state.advance(key, upper);

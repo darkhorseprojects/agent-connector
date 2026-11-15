@@ -41,7 +41,9 @@ async function main(): Promise<void> {
   const { profiles } = await host.open(definition, command === "init");
   if (command === "init") return;
   if (command === "check") return console.log(`${definition.handle}: ${definition.module}`);
-  if (!definition.imports.discord) throw new Error("Discord import is required for connect/run");
+  if (!Object.values(definition.policies).some((policy) => policy.imports.discord)) {
+    throw new Error("Discord import is required for connect/run");
+  }
   const { botInviteUrl, loadCredential, saveCredential, validateToken } = await import("./credentials/discord.ts");
   const { registerCommand } = await import("./discord/commands.ts");
   if (command === "connect") {

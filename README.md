@@ -1,12 +1,11 @@
 # Agent Connector
 
-Runs Janet applications and connects them to Discord. Applications own durable work. Connector keeps options,
-navigation, routing, and delivery buffers in RAM; only configuration and credentials persist.
+Runs Janet applications and connects them to Discord. Applications own durable execution. Options, navigation, previews,
+progress and delivery tracking stay in RAM; only configuration and credentials persist.
 
 ## Run
 
-Requires Deno, Janet with the `pa` module installed, and a platform keyring. Build with configured source imports
-available:
+Requires Deno, Janet with the `pa` module, and a platform keyring.
 
 ```sh
 deno task check
@@ -17,52 +16,53 @@ agc connect DIRECTORY
 agc run DIRECTORY
 ```
 
-Only `init` provisions a missing handle and requests fresh initialization. It does not erase stores. `check` opens the
-application and may recover work. `connect` saves credentials and registers commands. `run` observes new output. Use
-`--debug` for full diagnostics. Service examples are in `packaging/`.
+Only `init` provisions missing handles and requests fresh initialization; it never erases stores. `check` opens the
+application and may recover work. `connect` saves credentials and registers commands. `run` observes new output. Service
+examples are in `packaging/`. Stdout from the child is protocol-only; `--debug` enables full diagnostics.
 
-`ac.yaml` selects the module, directory, transport limits, opaque application config/profiles, imports, exports, and
-routes. Paths are relative to the configuration; `${instance}` and `${directory}` expand to canonical directories.
-Preserve handles across moves and restart after application configuration changes. Applications or service managers
-prevent conflicting execution owners. Connector launches `janet -t MODULE` with `PA_HANDLE`/`PA_FRAME_BYTES`, discovers
-the application through `app/open`, and treats work/navigation/cursors as opaque. Stdout is protocol-only.
+## Configuration
 
-## Discord
+`ac.yaml` contains `version: 1`, `policies`, and `routes`. Every policy owns its handle, module, directory, environment,
+transport limits, operational limits, opaque application `config`, imports and exports. No top-level config/profile
+inheritance. Policies in an installation select the same agent runtime and handle, sharing one process and store owner.
+Relative paths use the configuration directory; `${instance}` and `${directory}` expand to canonical directories.
+
+Routing contains only matches to policy names:
 
 ```yaml
 routes:
-  members:
-    "111111111111111111": { profile: assistant, execute: direct }
-  channels:
-    "222222222222222222": { profile: assistant, methods: [get-message, create-message] }
+  members: { "111111111111111111": assistant }
+  channels: { "222222222222222222": public }
   guilds: {}
 ```
 
-Route priority is channel, parent channel, member, then guild. Assigned channels open threads; other guild routes
-require a mention. Channel method grants do not inherit. Direct Janet execution requires a member `execute` grant and
-application authorization. Standalone `janet` and `clojure` fences both contain Janet source; Clojure is only the
-display highlighter.
+Priority is channel, parent channel, member, then guild. Assigned channels open threads; other guild routes require a
+mention. Direct Janet execution requires the selected application's discovered `code` input grant. Janet displays in
+Clojure fences; Clojure-labelled input still executes Janet.
 
-`imports.discord.options` chooses discovered `/agent` fields. Without a prompt, `/agent` merges them into the RAM
-overlay and executes nothing. Inquiries use defaults, then that overlay, then inquiry-specific fields. Only prompt-free
-changes persist. Images require a prompt. `/reset` clears the overlay and navigation, not history or running work.
-Application commands read data or update RAM navigation; they cannot admit work. Catch-up messages are bounded evidence.
+Each policy's `imports.discord` contains `images`, discovered `options`, allowed `methods`, and extra destination
+`channels`. Omitting a tool's channel selects the authenticated current conversation, including DMs. Other destinations
+require a channel grant. Image support grants no message operations. Current routing and scope expiry are rechecked
+before delivery or imports. Scopes are signed with the existing Discord credential and can accompany unfinished
+application work across host restart.
 
-## Imports and delivery
+Without a prompt, `/agent` updates only the RAM overlay. An inquiry uses defaults, overlay, then its own fields.
+`/reset` discards overrides/navigation without deleting history or cancelling work. Inspection replies share the output
+formatter. Catch-up messages are bounded evidence, not executable instructions.
 
-Explicit grants enable `exa/*`, `tinyfish/*`, and `discord/*`. Discord tools require `imports.discord`, explicit
-channel-method grants, and application binding permission; image support alone grants no message operations.
-`agc login exa|tinyfish|codex` saves keyring credentials; `agc credential codex` returns request headers. Peer imports
-use `ALIAS: {directory: ../peer, bindings: [ask]}` under `imports.agents`. Exports declare `method`, `profile`,
-`callers`, and `documentation`. Both sides authorize forwarding; the original caller is preserved. Owner methods cannot
-be exported.
+## Imports and output
 
-Output and command replies share a formatter. Each output event is a complete, immutable typed message with an optional
-application footer. Provider deltas are not output events. Messages split at safe 2,000-character boundaries;
-indivisible oversized content becomes an attachment. Channel drains preserve order and recheck authority. Applied
-message IDs are deduplicated without retaining their bodies as output buffers.
+Explicit policy grants enable `exa/*`, `tinyfish/*` and `discord/*`. `agc login exa|tinyfish|codex` saves provider
+credentials; `agc credential codex` returns headers. Peer aliases under `imports.agents` select directories and
+bindings. Policy exports contain `method`, `callers`, `documentation`; owner methods cannot be exported. Both sides
+authorize forwarding and preserve the original caller. Contextual imports in shared-policy runtimes require an
+authenticated invocation scope.
 
-Restart loses overlays, cursors, and delivery tracking. Fresh observation starts live; unknown tickets are not delivered
-and historical delivery is not replayed. Attempts without receipts are not resent within the process. There is no `.agc`
-execution state or incident store. Credentials use separate refresh locking. Observation timeout does not cancel work.
-Shutdown closes stdin, waits `stop_ms`, then kills an unresponsive child.
+Applications publish volatile deltas, activity, and committed completed messages. Activity drives typing. Content sends
+only at completion or safe 2,000-character overflow, never on a flush timer. Footers appear on final fragments;
+indivisible oversized content becomes an attachment. Previews are provisional. Completed IDs deduplicate replay; channel
+drains preserve order.
+
+Restart loses overlays, cursors and delivery attempts. Observation starts live; there is no delivery recovery or `.agc`
+ledger. Uncertain attempts are not resent. Signed scopes recover routing authority, not delivery receipts. Observation
+timeout does not cancel application work. Shutdown closes stdin, waits `stop_ms`, then kills an unresponsive child.

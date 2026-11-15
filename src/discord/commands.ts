@@ -7,8 +7,17 @@ export async function registerCommand(
   definition: Deployment,
   profiles: Readonly<Record<string, Agent>>,
 ) {
-  const settings = definition.imports.discord!;
-  const parameters = Object.values(profiles[definition.profile].parameters).map((field) => field.option);
+  const fields = new Map<string, Agent["parameters"][string]["option"]>();
+  for (const agent of Object.values(profiles)) {
+    for (const field of Object.values(agent.parameters)) {
+      const previous = fields.get(field.name);
+      if (previous && JSON.stringify(previous) !== JSON.stringify(field.option)) {
+        throw new Error("Parameter differs across policies");
+      }
+      fields.set(field.name, field.option);
+    }
+  }
+  const parameters = [...fields.values()];
   const options = [
     {
       type: 3,
@@ -17,7 +26,9 @@ export async function registerCommand(
       required: false,
       max_length: 6000,
     },
-    ...(settings.images ? [{ type: 11, name: "image", description: "Image for the agent", required: false }] : []),
+    ...(Object.values(definition.policies).some((policy) => policy.imports.discord?.images)
+      ? [{ type: 11, name: "image", description: "Image for the agent", required: false }]
+      : []),
     ...parameters,
   ];
   if (options.length > 25) throw new Error("Discord permits at most 25 command options");

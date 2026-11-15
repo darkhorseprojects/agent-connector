@@ -6,17 +6,13 @@ export function selectPolicy(
   { member, channel, parent, guild }: Pick<InvocationContext, "member" | "channel" | "guild" | "parent">,
 ) {
   const assigned = guild
-    ? config.routes.channels[channel]?.profile ?? (parent ? config.routes.channels[parent]?.profile : undefined)
+    ? config.routes.channels[channel] ?? (parent ? config.routes.channels[parent] : undefined)
     : undefined;
-  const membership = config.routes.members[member];
-  const policy = assigned ?? membership?.profile ?? (guild ? config.routes.guilds[guild] : undefined);
   return {
-    policy,
-    execute: membership?.profile === policy ? membership?.execute : undefined,
+    policy: assigned ?? config.routes.members[member] ?? (guild ? config.routes.guilds[guild] : undefined),
     channel: assigned !== undefined,
   };
 }
-
 export function route(
   config: ConnectorConfig,
   message: GatewayMessageCreateDispatchData,
@@ -29,7 +25,7 @@ export function route(
     (!message.mentions.some((user) => user.id === config.identity.bot) || !mention.test(message.content))
   ) return null;
   const input = message.content.replace(mention, "").trim();
-  const attachments = config.definition.imports.discord?.images
+  const attachments = selected.policy && config.profiles[selected.policy].policy.imports.discord?.images
     ? message.attachments.filter((attachment) => attachment.content_type?.startsWith("image/"))
     : [];
   return selected.policy && (input || attachments.length)
