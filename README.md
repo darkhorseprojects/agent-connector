@@ -11,21 +11,24 @@ Discord event -> authenticated facts -> OPA -> selected policy -> agent.invoke(i
 
 ## Install and run
 
-Use a native executable from the build artifacts, or build with Deno:
+Install from the source checkout with Deno:
 
 ```sh
-deno task check
-deno task compile
+deno task install
 ```
 
-Put `agc` on PATH. Runtime requires Janet with the agent's dependencies, OPA, and a platform keyring. Reuse an installed
-OPA executable; AGC does not build OPA or install agents. Agents supply their own setup and initialization workflow.
+Deno installs `agc` into its standard executable directory. `DENO_INSTALL` selects another root; for example,
+`DENO_INSTALL="$HOME/.local" deno task install` installs into `~/.local/bin`. Keep the source checkouts in place for
+this installation. Alternatively, put a native executable from the build artifacts on PATH. `deno task compile` produces
+native artifacts; it is not an additional source-installation step.
+
+Runtime requires Janet with the agent's dependencies, OPA, and a platform keyring. Reuse an installed OPA executable;
+AGC does not build OPA or install agents. Agents own their configuration and initialization.
 
 Each agent directory owns `ac.json` and its deployment Rego, conventionally `ac.rego`. A deployment document contains
 `opa` (the HTTP/HTTPS OPA endpoint), `revision`, `policies`, and `routes` (`members`, `channels`, `guilds`). Every
 policy in one directory identifies the same stable agent handle. Multiple policies are optional, not initialization
-modes. Runtime paths are canonical absolute paths supplied by the agent's setup. Configuration files are never rewritten
-by AGC.
+modes. Runtime paths are canonical absolute paths. Configuration files are never rewritten by AGC.
 
 Start OPA with the agent's Rego and JSON, then run the connector:
 
@@ -40,9 +43,9 @@ install the agent. Keep the handle across renames, moves and credential changes.
 OPA endpoint. There is no public invocation CLI or agent package manager. `--debug` adds diagnostic details to logs,
 never Discord. Child stderr is always forwarded to logs.
 
-Keep the OPA API private: anyone allowed to change its policy/data can configure executable agents and capabilities.
-Service examples are in `packaging/`; the deployment owns OPA and any model-server services. Foreground processes use
-stderr for diagnostics; agent child stdout is protocol-only.
+Keep the OPA API private: anyone allowed to change its policy/data can configure executable agents and capabilities. Run
+OPA, any model server, and AGC independently. AGC does not generate or manage OS services. Diagnostics use stderr; agent
+child stdout is protocol-only.
 
 ## Policies and routing
 
