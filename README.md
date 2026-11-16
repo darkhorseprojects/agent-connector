@@ -27,9 +27,9 @@ Runtime requires Janet with the agent's dependencies, OPA, and a platform keyrin
 AGC does not build OPA or install agents. Agents own their configuration and initialization.
 
 Each agent directory owns `ac.json` and its deployment Rego, conventionally `ac.rego`. A deployment document contains
-`opa` (the HTTP/HTTPS OPA endpoint), `revision`, `policies`, and `routes` (`members`, `channels`, `guilds`). Every
-policy in one directory identifies the same stable agent handle. Multiple policies are optional, not initialization
-modes. Runtime paths are canonical absolute paths. Configuration files are never rewritten by AGC.
+`opa` (the HTTP/HTTPS OPA endpoint), `revision`, `commands`, `policies`, and `routes` (`members`, `channels`, `guilds`).
+Every policy in one directory identifies the same stable agent handle. Multiple policies are optional, not
+initialization modes. Runtime paths are canonical absolute paths. Configuration files are never rewritten by AGC.
 
 Start OPA with the agent's Rego and JSON, then run the connector:
 
@@ -39,10 +39,13 @@ agc connect /path/to/agent
 agc run /path/to/agent
 ```
 
-`connect` stores the Discord bot credential by handle and registers `/agent prompt [policy]`. It does not initialize or
-install the agent. Keep the handle across renames, moves and credential changes. `run` prints the configuration path and
-OPA endpoint. There is no public invocation CLI or agent package manager. `--debug` adds diagnostic details to logs,
-never Discord. Child stderr is always forwarded to logs.
+`connect` stores the Discord bot credential by handle and registers the deployment's `commands`; `run` refreshes them.
+Commands use native Discord definitions with flat string, integer, or boolean options. AGC supplies their name and
+arguments as `event.command` to OPA; ordinary messages use null. OPA translates them into agent configuration. Command
+registration grants no authority. Neither command initializes or installs the agent. Keep the handle across renames,
+moves and credential changes. `run` prints the configuration path and OPA endpoint. There is no public invocation CLI or
+agent package manager. `--debug` adds diagnostic details to logs, never Discord. Child stderr is always forwarded to
+logs.
 
 Keep the OPA API private: anyone allowed to change its policy/data can configure executable agents and capabilities. Run
 OPA, any model server, and AGC independently. AGC does not generate or manage OS services. Diagnostics use stderr; agent
@@ -59,10 +62,12 @@ imports, typing, thread creation and each output fragment. Missing or malformed 
 - `limits`: required `stop_ms`; optional `rpc_bytes` (8388608), `web_ms` (150000), `invocation_ms` (0: unlimited), and
   `output_messages` (0: unlimited).
 - `config`: any agent-owned JSON value. AGC never interprets it.
-- Optional deployment-owned `callers` and `disabled` fields.
+- Optional deployment-owned `disabled` field.
 
 There is no inherited configuration merge. Policies for the same handle must agree on module, directory, environment and
-transport. The deployment, not AGC, translates authenticated facts into agent-specific configuration.
+transport. The deployment, not AGC, translates authenticated facts into agent-specific configuration. The Zinc example
+requires explicit policy selections to match an authorized route; peer handles use `routes.members`, not a second caller
+allowlist.
 
 Discord facts include the authenticated namespaced user, member roles, application, channel, thread parent, guild,
 conversation and source event ID. Roles are fetched before selection and refreshed before effects. No user-supplied

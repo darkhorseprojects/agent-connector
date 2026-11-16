@@ -16,7 +16,12 @@ import type { Host } from "../host.ts";
 import { deriveThreadTitle, formatOutput } from "./format.ts";
 import { DiscordState } from "./state.ts";
 
-export async function runConnector(handle: string, credential: DiscordCredential, host: Host) {
+export async function runConnector(
+  handle: string,
+  credential: DiscordCredential,
+  host: Host,
+  commands: ReadonlySet<string>,
+) {
   const api = await host.api(handle);
   const state = new DiscordState();
   const gateway = new WebSocketManager({
@@ -42,12 +47,15 @@ export async function runConnector(handle: string, credential: DiscordCredential
     if (!channel) throw new Error("A channel is required");
     const member = command ? (source.member?.user ?? source.user!).id : source.author.id;
     const mention = new RegExp(`<@!?${credential.bot}>`);
-    const prompt = command ? source.data.options?.find((option) => option.name === "prompt") : undefined;
-    const requested = command ? source.data.options?.find((option) => option.name === "policy") : undefined;
+    const args: Record<string, string | number | boolean> = command
+      ? Object.fromEntries(
+        (source.data.options ?? []).flatMap((option) => "value" in option ? [[option.name, option.value]] : []),
+      )
+      : {};
     const text = command
-      ? prompt && "value" in prompt && typeof prompt.value === "string" ? prompt.value : ""
+      ? typeof args.prompt === "string" ? args.prompt : ""
       : source.content.replace(mention, "").trim();
-    if (!text) return "Supply input for the agent.";
+    if (!command && !text) return "";
     if (source.guild_id && !parents.has(channel)) {
       const info = await api.channels.get(channel, { signal: host.signal });
       parents.set(
@@ -77,11 +85,9 @@ export async function runConnector(handle: string, credential: DiscordCredential
         dm: !source.guild_id,
         mentioned: !command && source.mentions.some((user) => user.id === credential.bot) &&
           mention.test(source.content),
-        command,
+        command: command ? { name: source.data.name, arguments: args } : null,
       },
-      requested_policy: requested && "value" in requested && typeof requested.value === "string"
-        ? requested.value
-        : null,
+      requested_policy: typeof args.policy === "string" ? args.policy : null,
     };
     let decision = await host.policy.select(input, host.signal);
     if (!decision) return "No policy authorizes this invocation.";
@@ -178,7 +184,7 @@ export async function runConnector(handle: string, credential: DiscordCredential
           const source = packet.d;
           if (
             source.type !== InteractionType.ApplicationCommand ||
-            source.data.type !== ApplicationCommandType.ChatInput || source.data.name !== "agent"
+            source.data.type !== ApplicationCommandType.ChatInput || !commands.has(source.data.name)
           ) break;
           await api.interactions.defer(source.id, source.token, { flags: MessageFlags.Ephemeral });
           let content: string;

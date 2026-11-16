@@ -24,7 +24,6 @@ export const Limits = z.strictObject({
 export const PeerImport = z.strictObject({ policy: Name, documentation: Text });
 const Settings = z.strictObject({
   handle: Text,
-  callers: z.array(Text).optional(),
   disabled: z.boolean().optional(),
   janet: z.strictObject({
     module: Path,
@@ -52,12 +51,23 @@ const Settings = z.strictObject({
 export const Decision = z.strictObject({
   policy: Name,
   revision: Text,
-  route: z.enum(["explicit", "channel", "member", "guild"]),
+  route: z.enum(["channel", "member", "guild"]),
   settings: Settings,
 });
 export const Deployment = z.strictObject({
   opa: z.url(),
   revision: Text,
+  commands: z.array(z.strictObject({
+    name: Name,
+    description: Text.max(100),
+    options: z.array(
+      z.object({
+        type: z.union([z.literal(3), z.literal(4), z.literal(5)]),
+        name: Name,
+        description: Text.max(100),
+      }).passthrough(),
+    ).max(25).optional(),
+  })).min(1).max(100),
   policies: z.record(Name, Settings),
   routes: z.strictObject({
     members: z.record(Text, Name),
@@ -76,6 +86,7 @@ export const Deployment = z.strictObject({
     }
   }
 });
+export type Deployment = z.infer<typeof Deployment>;
 export type Decision = z.infer<typeof Decision>;
 export type Settings = z.infer<typeof Settings>;
 export type Limits = z.infer<typeof Limits>;
@@ -90,6 +101,11 @@ export type Source = {
     guild: string | null;
     conversation: string;
   };
-  event: { id: string; dm: boolean; mentioned: boolean; command: boolean };
+  event: {
+    id: string;
+    dm: boolean;
+    mentioned: boolean;
+    command: { name: string; arguments: Readonly<Record<string, string | number | boolean>> } | null;
+  };
   requested_policy: string | null;
 };

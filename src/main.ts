@@ -46,7 +46,7 @@ async function main(): Promise<void> {
     const { registerCommand } = await import("./discord/commands.ts");
     const token = await readSecret("Discord bot token");
     const identity = await validateToken(token);
-    await registerCommand(token, identity.application);
+    await registerCommand(token, identity.application, deployment.commands);
     await saveCredential(handle, { token, application: identity.application, bot: identity.bot });
     console.log(
       `Connected as ${identity.botName}\nInvite: ${await botInviteUrl(
@@ -58,8 +58,12 @@ async function main(): Promise<void> {
   console.error(`Configuration: ${filename}\nOPA: ${deployment.opa}`);
   await using host = new Host(new Policy(new URL(deployment.opa)));
   const credential = await (await import("./credentials/discord.ts")).loadCredential(handle);
-  await (await import("./discord/commands.ts")).registerCommand(credential.token, credential.application);
-  await (await import("./discord/gateway.ts")).runConnector(handle, credential, host);
+  const commands = await (await import("./discord/commands.ts")).registerCommand(
+    credential.token,
+    credential.application,
+    deployment.commands,
+  );
+  await (await import("./discord/gateway.ts")).runConnector(handle, credential, host, commands);
 }
 
 if (import.meta.main) {

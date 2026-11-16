@@ -14,7 +14,7 @@ export async function invokeAgent(
     connector: null,
     subject: { handle: caller, roles: [] },
     resource: { application: null, channel: null, parent: null, guild: null, conversation: crypto.randomUUID() },
-    event: { id: crypto.randomUUID(), dm: false, mentioned: false, command: false },
+    event: { id: crypto.randomUUID(), dm: false, mentioned: false, command: null },
     requested_policy: policy,
   };
   const decision = await host.policy.select(source, signal);

@@ -23,7 +23,10 @@ export function formatOutput(value: unknown): string {
     const fence = "`".repeat(length);
     text = `${fence}${output.language ?? "text"}\n${text}\n${fence}`;
   }
-  if (output.footer) text += `${text ? "\n\n" : ""}-# ${output.footer.replaceAll("\n", "\n-# ")}`;
+  if (output.footer) {
+    text = text.replace(/(?:\r?\n)+$/, "");
+    text += `${text ? "\n" : ""}-# ${output.footer.replaceAll("\n", "\n-# ")}`;
+  }
   return text;
 }
 
