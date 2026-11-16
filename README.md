@@ -107,9 +107,12 @@ One top-level invocation is active per connection. Calls for the same handle que
 may overlap. A timeout aborts the connection and stops the child. Interrupted calls and uncertain actions are never
 automatically retried.
 
-Discord supplies an optional `output` function accepting Markdown. Non-null return values are also delivered. Agents own
-output interpretation; AGC splits Markdown for Discord or attaches indivisible oversized content. It does not execute
-code fences, download images, fetch agent history or maintain agent navigation/options.
+Discord supplies an optional `output` function accepting `{type, text, language?, footer?}` records. AGC quotes
+`reasoning` with `>`, leaves `response` text unchanged, and fences `tool-call`/`tool-result` with the supplied language
+(default `text`). Janet agents can select `clojure` highlighting. Metadata footers use Discord's `-#` syntax. Agents own
+the data and publication boundaries; AGC owns presentation. Non-null return values are also delivered as responses, so
+agents that publish their answer return null. AGC splits Markdown for Discord or attaches indivisible oversized content.
+It does not execute code fences, download images, fetch agent history or maintain agent navigation/options.
 
 Typing begins after queue admission and agent readiness, and stops renewing on completion, failure, timeout or shutdown.
 Discord may briefly retain the last indicator. Terminal failures are logged and reported once to the authorized caller;

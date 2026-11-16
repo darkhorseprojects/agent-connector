@@ -1,4 +1,5 @@
 import { fromMarkdown } from "mdast-util-from-markdown";
+import { z } from "zod";
 
 export type Delivery = { content: string; file?: { name: string; text: string } };
 type Node = {
@@ -6,6 +7,25 @@ type Node = {
   position?: { start: { offset?: number }; end: { offset?: number } };
   children?: Node[];
 };
+
+export function formatOutput(value: unknown): string {
+  const output = z.object({
+    type: z.enum(["reasoning", "response", "tool-call", "tool-result"]),
+    text: z.string().refine((text) => text.isWellFormed()),
+    language: z.string().regex(/^[a-z0-9_+-]+$/i).optional(),
+    footer: z.string().refine((text) => text.isWellFormed()).optional(),
+  }).parse(value);
+  let text = output.text;
+  if (output.type === "reasoning") text = text.split("\n").map((line) => `> ${line}`).join("\n");
+  if (output.type === "tool-call" || output.type === "tool-result") {
+    let length = 3;
+    for (const match of text.matchAll(/`+/g)) length = Math.max(length, match[0].length + 1);
+    const fence = "`".repeat(length);
+    text = `${fence}${output.language ?? "text"}\n${text}\n${fence}`;
+  }
+  if (output.footer) text += `${text ? "\n\n" : ""}-# ${output.footer.replaceAll("\n", "\n-# ")}`;
+  return text;
+}
 
 export function splitDiscordMessages(text: string, maximum: number) {
   const parts: string[] = [];

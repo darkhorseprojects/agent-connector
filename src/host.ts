@@ -73,7 +73,7 @@ export class Host {
     decision: Decision,
     source: Source,
     input: Uint8Array,
-    emit?: (text: string, signal: AbortSignal) => Promise<void> | void,
+    emit?: (output: unknown, signal: AbortSignal) => Promise<void> | void,
     signal: AbortSignal = this.signal,
     chain: readonly string[] = [],
   ): Promise<unknown> {
@@ -142,9 +142,10 @@ export class Host {
       }
       if (emit) {
         bindings.set("output", {
-          documentation: "(output text) publishes Markdown to the invoking destination. Returns nil.",
+          documentation:
+            '(output {:type "response" :text text}) publishes typed text; optional language and footer. Types: reasoning, response, tool-call, tool-result. Returns nil.',
           invoke: async (params, signal) => {
-            await emit(z.string().refine((value) => value.isWellFormed()).parse(params), signal);
+            await emit(params, signal);
             return null;
           },
         });

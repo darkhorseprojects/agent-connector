@@ -13,7 +13,7 @@ import type { DiscordCredential } from "../credentials/discord.ts";
 import type { Source } from "../config.ts";
 import { diagnostic, formatDiagnostic } from "../process.ts";
 import type { Host } from "../host.ts";
-import { deriveThreadTitle } from "./format.ts";
+import { deriveThreadTitle, formatOutput } from "./format.ts";
 import { DiscordState } from "./state.ts";
 
 export async function runConnector(handle: string, credential: DiscordCredential, host: Host) {
@@ -111,18 +111,23 @@ export async function runConnector(handle: string, credential: DiscordCredential
         decision = selected;
       }
       const selected = decision;
-      const emit = (text: string, signal: AbortSignal) =>
+      const emit = (output: unknown, signal: AbortSignal) =>
         state.send(
           api,
           channel,
-          text,
+          formatOutput(output),
           selected.settings.limits,
           budget,
           () => host.authorize(selected, input, { kind: "output", channel }, signal),
           signal,
         );
       const result = await host.invoke(selected, input, new TextEncoder().encode(text), emit);
-      if (result !== null) await emit(typeof result === "string" ? result : JSON.stringify(result), host.signal);
+      if (result !== null) {
+        await emit(
+          { type: "response", text: typeof result === "string" ? result : JSON.stringify(result) },
+          host.signal,
+        );
+      }
       return "Completed. Results were posted to the conversation.";
     } catch (error) {
       const failure = diagnostic(error);
