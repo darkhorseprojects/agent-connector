@@ -2,8 +2,9 @@ import { API } from "@discordjs/core/http-only";
 import { REST } from "@discordjs/rest";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
+import { setTimeout } from "node:timers/promises";
 import { type Decision, type Settings, type Source } from "./config.ts";
-import { type LiveAgent, openAgent } from "./process.ts";
+import { diagnostic, formatDiagnostic, type LiveAgent, openAgent } from "./process.ts";
 import { Policy } from "./policy.ts";
 import { loadCredential } from "./credentials/discord.ts";
 import { webBindings, webRequest } from "./imports/web.ts";
@@ -88,6 +89,8 @@ export class Host {
       signal,
       ...(settings.limits.invocation_ms ? [AbortSignal.timeout(settings.limits.invocation_ms)] : []),
     ]);
+    const typing = new AbortController();
+    let activity = Promise.resolve();
     try {
       await this.authorize(decision, source, { kind: "invoke" }, active);
       const bindings = new Map<string, Binding>();
@@ -146,6 +149,23 @@ export class Host {
           },
         });
       }
+      await hosted.client.ready;
+      active.throwIfAborted();
+      if (source.platform === "discord") {
+        const signal = AbortSignal.any([active, typing.signal]);
+        activity = (async () => {
+          try {
+            const api = await this.api(source.connector!);
+            while (!signal.aborted) {
+              await this.authorize(decision, source, { kind: "typing", channel: source.resource.channel }, signal);
+              await api.channels.showTyping(source.resource.channel!, { signal });
+              await setTimeout(8000, undefined, { signal });
+            }
+          } catch (error) {
+            if (!signal.aborted) console.error(formatDiagnostic(diagnostic(error)));
+          }
+        })();
+      }
       return await hosted.client.call(
         source.subject.handle,
         "invoke",
@@ -174,6 +194,8 @@ export class Host {
         active,
       );
     } finally {
+      typing.abort();
+      await activity;
       turn.resolve();
     }
   }

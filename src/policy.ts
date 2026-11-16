@@ -2,7 +2,7 @@ import { Decision, type Source } from "./config.ts";
 
 export class Policy {
   constructor(readonly url: URL) {
-    if (!["http:", "https:"].includes(url.protocol)) throw new Error("OPA_URL must use HTTP or HTTPS");
+    if (!["http:", "https:"].includes(url.protocol)) throw new Error("opa must use HTTP or HTTPS");
   }
   async query(rule: "invoke" | "allow", input: unknown, signal: AbortSignal): Promise<unknown> {
     const response = await fetch(new URL(`/v1/data/agc/${rule}`, this.url), {

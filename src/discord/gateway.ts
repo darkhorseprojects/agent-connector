@@ -9,7 +9,6 @@ import {
   InteractionType,
   MessageFlags,
 } from "discord-api-types/v10";
-import { setTimeout } from "node:timers/promises";
 import type { DiscordCredential } from "../credentials/discord.ts";
 import type { Source } from "../config.ts";
 import { diagnostic, formatDiagnostic } from "../process.ts";
@@ -88,59 +87,63 @@ export async function runConnector(handle: string, credential: DiscordCredential
     if (!decision) return "No policy authorizes this invocation.";
     if (decision.settings.handle !== handle) throw new Error("Route selected another agent's Discord connection");
     if (!state.begin(input.event.id)) return "This event was already handled; it was not repeated.";
-    if (!command && decision.route === "channel" && !input.resource.parent) {
-      await host.authorize(decision, input, { kind: "thread", channel }, host.signal);
-      const original = await api.channels.getMessage(channel, source.id, { signal: host.signal });
-      const parent = channel;
-      channel = original.flags && original.flags & MessageFlags.HasThread
-        ? original.id
-        : state.thread(input.event.id) ?? (await api.channels.createThread(
-          channel,
-          { name: deriveThreadTitle(text), auto_archive_duration: 60 },
-          source.id,
-          { signal: host.signal },
-        )).id;
-      state.thread(input.event.id, channel);
-      parents.set(channel, parent);
-      input.resource = { ...input.resource, channel, parent, conversation: `${credential.application}:${channel}` };
-      const selected = await host.policy.select(input, host.signal);
-      if (!selected || selected.policy !== decision.policy || selected.settings.handle !== handle) {
-        throw new Error("Thread placement changed the selected policy");
-      }
-      decision = selected;
-    }
-    const selected = decision;
     const budget = { messages: 0 };
-    const emit = (text: string, signal: AbortSignal) =>
-      state.send(
-        api,
-        channel,
-        text,
-        selected.settings.limits,
-        budget,
-        () => host.authorize(selected, input, { kind: "output", channel }, signal),
-        signal,
-      );
-    const typing = new AbortController();
-    const signal = AbortSignal.any([host.signal, typing.signal]);
-    const activity = (async () => {
-      try {
-        while (!signal.aborted) {
-          await host.authorize(selected, input, { kind: "typing", channel }, signal);
-          await api.channels.showTyping(channel, { signal });
-          await setTimeout(8000, undefined, { signal });
-        }
-      } catch (error) {
-        if (!signal.aborted) console.error(formatDiagnostic(diagnostic(error)));
-      }
-    })();
     try {
+      if (!command && decision.route === "channel" && !input.resource.parent) {
+        await host.authorize(decision, input, { kind: "thread", channel }, host.signal);
+        const original = await api.channels.getMessage(channel, source.id, { signal: host.signal });
+        const parent = channel;
+        channel = original.flags && original.flags & MessageFlags.HasThread
+          ? original.id
+          : state.thread(input.event.id) ?? (await api.channels.createThread(
+            channel,
+            { name: deriveThreadTitle(text), auto_archive_duration: 60 },
+            source.id,
+            { signal: host.signal },
+          )).id;
+        state.thread(input.event.id, channel);
+        parents.set(channel, parent);
+        input.resource = { ...input.resource, channel, parent, conversation: `${credential.application}:${channel}` };
+        const selected = await host.policy.select(input, host.signal);
+        if (!selected || selected.policy !== decision.policy || selected.settings.handle !== handle) {
+          throw new Error("Thread placement changed the selected policy");
+        }
+        decision = selected;
+      }
+      const selected = decision;
+      const emit = (text: string, signal: AbortSignal) =>
+        state.send(
+          api,
+          channel,
+          text,
+          selected.settings.limits,
+          budget,
+          () => host.authorize(selected, input, { kind: "output", channel }, signal),
+          signal,
+        );
       const result = await host.invoke(selected, input, new TextEncoder().encode(text), emit);
       if (result !== null) await emit(typeof result === "string" ? result : JSON.stringify(result), host.signal);
       return "Completed. Results were posted to the conversation.";
-    } finally {
-      typing.abort();
-      await activity;
+    } catch (error) {
+      const failure = diagnostic(error);
+      console.error(formatDiagnostic(failure));
+      const content = `Request failed: ${formatDiagnostic(failure, false)}`.slice(0, 1700);
+      if (command) return content;
+      const selected = decision;
+      try {
+        await state.send(
+          api,
+          channel,
+          content,
+          selected.settings.limits,
+          budget,
+          () => host.authorize(selected, input, { kind: "output", channel }, host.signal),
+          host.signal,
+        );
+      } catch (deliveryError) {
+        console.error(formatDiagnostic(diagnostic(deliveryError)));
+      }
+      return "";
     }
   };
   gateway.on(WebSocketShardEvents.Dispatch, async (packet, shardId) => {
@@ -177,7 +180,8 @@ export async function runConnector(handle: string, credential: DiscordCredential
           try {
             content = await receive(source as APIChatInputApplicationCommandInteraction, shardId);
           } catch (error) {
-            content = formatDiagnostic(diagnostic(error)).slice(0, 1900);
+            console.error(formatDiagnostic(diagnostic(error)));
+            content = "Request failed before invocation. See the service log.";
           }
           await api.interactions.editReply(source.application_id, source.token, {
             content,

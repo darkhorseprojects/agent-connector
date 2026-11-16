@@ -55,11 +55,32 @@ export const Decision = z.strictObject({
   route: z.enum(["explicit", "channel", "member", "guild"]),
   settings: Settings,
 });
+export const Deployment = z.strictObject({
+  opa: z.url(),
+  revision: Text,
+  policies: z.record(Name, Settings),
+  routes: z.strictObject({
+    members: z.record(Text, Name),
+    channels: z.record(Text, Name),
+    guilds: z.record(Text, Name),
+  }),
+}).superRefine((deployment, context) => {
+  if (new Set(Object.values(deployment.policies).map((settings) => settings.handle)).size !== 1) {
+    context.addIssue({ code: "custom", path: ["policies"], message: "An agent directory must own one agent handle" });
+  }
+  for (const [kind, routes] of Object.entries(deployment.routes)) {
+    for (const [id, policy] of Object.entries(routes)) {
+      if (!Object.hasOwn(deployment.policies, policy)) {
+        context.addIssue({ code: "custom", path: ["routes", kind, id], message: "Unknown policy" });
+      }
+    }
+  }
+});
 export type Decision = z.infer<typeof Decision>;
 export type Settings = z.infer<typeof Settings>;
 export type Limits = z.infer<typeof Limits>;
 export type Source = {
-  platform: "discord" | "local" | "agent";
+  platform: "discord" | "agent";
   connector: string | null;
   subject: { handle: string; roles: string[] };
   resource: {

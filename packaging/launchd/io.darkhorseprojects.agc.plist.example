@@ -10,14 +10,12 @@
   <array>
     <string>/absolute/path/to/agc</string>
     <string>run</string>
-    <string>agent:YOUR_AGENT_HANDLE</string>
+    <string>/absolute/path/to/agent</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
     <string>/absolute/path/to/bin:/usr/local/bin:/usr/bin</string>
-    <key>OPA_URL</key>
-    <string>http://127.0.0.1:8181</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>

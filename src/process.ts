@@ -30,12 +30,12 @@ export function diagnostic(error: unknown): Diagnostic {
   };
 }
 
-export function formatDiagnostic(value: Diagnostic): string {
+export function formatDiagnostic(value: Diagnostic, debug = Deno.args.includes("--debug")): string {
   return stripVTControlCharacters(
     [
       `${value.code}: ${value.message}`,
-      Deno.args.includes("--debug") && value.detail,
-      Deno.args.includes("--debug") && value.context && JSON.stringify(value.context, null, 2),
+      debug && value.detail,
+      debug && value.context && JSON.stringify(value.context, null, 2),
     ].filter(Boolean).join("\n"),
   );
 }
@@ -77,7 +77,7 @@ export function openAgent(agent: Settings) {
   const logs = (async () => {
     for await (const text of child.stderr.pipeThrough(new TextDecoderStream())) {
       stderr = (stderr + stripVTControlCharacters(text)).slice(-bytes);
-      if (Deno.args.includes("--debug")) console.error(stripVTControlCharacters(text));
+      Deno.stderr.writeSync(new TextEncoder().encode(stripVTControlCharacters(text)));
     }
   })();
   const closed = (async () => {

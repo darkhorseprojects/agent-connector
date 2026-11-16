@@ -6,7 +6,6 @@
     "npm:@discordjs/rest@2.6.3": "2.6.3",
     "npm:@discordjs/ws@2.0.3": "2.0.3",
     "npm:@napi-rs/keyring@2.1.0": "2.1.0",
-    "npm:@sapphire/snowflake@3.5.5": "3.5.5",
     "npm:discord-api-types@0.38.53": "0.38.53",
     "npm:mdast-util-from-markdown@2.0.2": "2.0.2",
     "npm:zod@4.6.7": "4.6.7"
@@ -443,7 +442,6 @@
       "npm:@discordjs/rest@2.6.3",
       "npm:@discordjs/ws@2.0.3",
       "npm:@napi-rs/keyring@2.1.0",
-      "npm:@sapphire/snowflake@3.5.5",
       "npm:discord-api-types@0.38.53",
       "npm:mdast-util-from-markdown@2.0.2",
       "npm:zod@4.6.7"

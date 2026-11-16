@@ -10,7 +10,6 @@
     "@discordjs/rest": "npm:@discordjs/rest@2.6.3",
     "@discordjs/core/http-only": "npm:@discordjs/core@2.2.1/http-only",
     "@discordjs/ws": "npm:@discordjs/ws@2.0.3",
-    "@sapphire/snowflake": "npm:@sapphire/snowflake@3.5.5",
     "discord-api-types/v10": "npm:discord-api-types@0.38.53/v10",
     "@napi-rs/keyring": "npm:@napi-rs/keyring@2.1.0",
     "@std/streams/byte-slice-stream": "jsr:@std/streams@1.2.0/byte-slice-stream",
