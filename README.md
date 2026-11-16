@@ -17,10 +17,11 @@ Install from the source checkout with Deno:
 deno task install
 ```
 
-Deno installs `agc` into its standard executable directory. `DENO_INSTALL` selects another root; for example,
-`DENO_INSTALL="$HOME/.local" deno task install` installs into `~/.local/bin`. Keep the source checkouts in place for
-this installation. Alternatively, put a native executable from the build artifacts on PATH. `deno task compile` produces
-native artifacts; it is not an additional source-installation step.
+Deno compiles and installs a standalone `agc` executable in one operation, using the existing dependency lock.
+`DENO_INSTALL_ROOT` selects the installation root; for example, `DENO_INSTALL_ROOT="$HOME/.local" deno task install`
+installs into `~/.local/bin`. Alternatively, put a native executable from the build artifacts on PATH.
+`deno task compile` produces those artifacts; it is not an additional installation step. Installed native executables do
+not need Deno or the source checkouts at runtime.
 
 Runtime requires Janet with the agent's dependencies, OPA, and a platform keyring. Reuse an installed OPA executable;
 AGC does not build OPA or install agents. Agents own their configuration and initialization.

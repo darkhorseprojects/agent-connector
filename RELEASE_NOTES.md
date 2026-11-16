@@ -1,7 +1,8 @@
 # Release notes
 
-`deno task install` installs AGC through Deno. Native compilation is an alternative, not another installation step.
-Service packaging is removed; AGC does not generate or manage OS services.
+`deno task install` builds and installs a standalone AGC executable through Deno with the existing dependency lock.
+Native build artifacts are an alternative, not another installation step. Service packaging is removed; AGC does not
+generate or manage OS services.
 
 Agent directories own `ac.json` and deployment Rego. `connect` and `run` take a directory; public `invoke` and `check`
 commands are removed. Agents own installation and initialization. OPA and credentials remain separate from agent state.
