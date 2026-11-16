@@ -1,7 +1,6 @@
 import { z } from "zod";
 import { AllowedMentionsTypes } from "discord-api-types/v10";
 import type { API } from "@discordjs/core/http-only";
-import type { InvocationContext } from "../config.ts";
 
 export const discordBindings = {
   "discord/list-messages":
@@ -28,15 +27,11 @@ export async function discord(
   api: API,
   method: string,
   params: unknown,
-  grant: Readonly<{ methods: readonly string[]; channels: readonly string[] }>,
-  scope: InvocationContext,
+  currentChannel: string | null,
   signal: AbortSignal,
 ): Promise<unknown> {
   const source = z.record(z.string(), z.unknown()).parse(params);
-  const channel = Id.parse(source.channel ?? scope.channel);
-  if (!grant.methods.includes(method) || channel !== scope.channel && !grant.channels.includes(channel)) {
-    throw new Error("Discord binding or channel is not granted");
-  }
+  const channel = Id.parse(source.channel ?? currentChannel);
   params = { ...source, channel };
   switch (method) {
     case "list-messages": {

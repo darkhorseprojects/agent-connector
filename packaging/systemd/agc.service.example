@@ -7,7 +7,8 @@ Wants=network-online.target
 Type=simple
 KillMode=process
 Environment=PATH=/absolute/path/to/bin:/usr/local/bin:/usr/bin
-ExecStart=/absolute/path/to/agc run /absolute/path/to/config
+Environment=OPA_URL=http://127.0.0.1:8181
+ExecStart=/absolute/path/to/agc run agent:YOUR_AGENT_HANDLE
 Restart=on-failure
 RestartSec=5
 

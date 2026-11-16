@@ -1,39 +1,23 @@
 import { fromMarkdown } from "mdast-util-from-markdown";
-import type { OutputEvent } from "../interaction.ts";
 
-export type Delivery = { key: string; content: string; reply?: string; file?: { name: string; text: string } };
+export type Delivery = { content: string; file?: { name: string; text: string } };
 type Node = {
   type: string;
   position?: { start: { offset?: number }; end: { offset?: number } };
   children?: Node[];
 };
 
-export function splitDiscordMessages(
-  text: string,
-  maximum: number,
-  format: OutputEvent["output"]["format"],
-  language: string | undefined,
-) {
+export function splitDiscordMessages(text: string, maximum: number) {
   const parts: string[] = [];
-  const label = language === "janet" ? "clojure" : language ?? "text";
-  const wrap = (body: string) =>
-    format === "code" ? `\`\`\`${label}\n${body}\n\`\`\`` : format === "quote" ? body.replace(/^/gm, "> ") : body;
-  if (format === "json") {
-    text = JSON.stringify(JSON.parse(text), null, 2);
-    const content = `\`\`\`json\n${text}\n\`\`\``;
-    return content.length <= maximum ? { parts: [content] } : { parts, file: { name: "output.json", text } };
-  }
   for (;;) {
-    const content = wrap(text);
-    if (format === "code" && text.includes("```")) break;
+    const content = text;
     if (content.length <= maximum) {
       if (text.trim()) parts.push(content);
       return { parts };
     }
     let selected: { end: number; before: string; content: string; rank: number; size: number } | undefined;
     const spans: { start: number; end: number; before: string; after: string }[] = [];
-    if (format === "code") spans.push({ start: 0, end: text.length, before: "", after: "" });
-    else {
+    {
       const stack = [{ node: fromMarkdown(text) as Node, before: "", after: "", root: true }];
       let references = false;
       while (stack.length) {
@@ -93,7 +77,7 @@ export function splitDiscordMessages(
           inline && /\s/.test(text[end])
         ) continue;
         const raw = text.slice(0, end);
-        const content = wrap(inline ? raw.trimEnd() + span.after + raw.slice(raw.trimEnd().length) : raw + span.after);
+        const content = inline ? raw.trimEnd() + span.after + raw.slice(raw.trimEnd().length) : raw + span.after;
         const size = content.length;
         if (size > maximum) break;
         const rank = text.slice(end - 2, end) === "\n\n"
@@ -115,31 +99,7 @@ export function splitDiscordMessages(
     const tail = text.slice(selected.end);
     text = (tail.startsWith(selected.before) ? "" : selected.before) + tail;
   }
-  return { parts, file: { name: format === "code" ? "output.txt" : "output.md", text } };
-}
-
-export function render(event: OutputEvent, maximumBytes: number): Delivery[] {
-  const output = event.output;
-  if (new TextEncoder().encode(output.text).length > maximumBytes) throw new Error("Output exceeds rpc_bytes");
-  const suffix = output.footer ? `-# ${output.footer}` : "";
-  const { parts, file } = splitDiscordMessages(
-    output.text,
-    2000 - (suffix ? suffix.length + 1 : 0),
-    output.format,
-    output.language,
-  );
-  const messages: Delivery[] = parts.map((content) => ({ key: "", content }));
-  if (file) messages.push({ key: "", content: "", file });
-  if (suffix) {
-    if (!messages.length) messages.push({ key: "", content: "" });
-    const last = messages.at(-1)!;
-    last.content = [last.content, suffix].filter(Boolean).join("\n");
-  }
-  for (const [index, message] of messages.entries()) {
-    message.key = JSON.stringify([event.stream, output.id, index]);
-    if (index === 0 && output.reply) message.reply = JSON.stringify([event.stream, output.reply, 0]);
-  }
-  return messages;
+  return { parts, file: { name: "output.md", text } };
 }
 
 export function deriveThreadTitle(request: string, maximum = 48): string {

@@ -3,14 +3,13 @@ param(
     [string]$Executable,
 
     [Parameter(Mandatory = $true)]
-    [string]$ConfigDirectory,
+    [string]$AgentHandle,
 
     [string]$TaskName = "Agent Connector"
 )
 
 $Executable = (Resolve-Path -LiteralPath $Executable).Path
-$ConfigDirectory = (Resolve-Path -LiteralPath $ConfigDirectory).Path
-$Action = New-ScheduledTaskAction -Execute $Executable -Argument ('run "{0}"' -f $ConfigDirectory.Replace('"', '""'))
+$Action = New-ScheduledTaskAction -Execute $Executable -Argument ('run "{0}"' -f $AgentHandle.Replace('"', '""'))
 $Trigger = New-ScheduledTaskTrigger -AtLogOn
 $Settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 10 -RestartInterval (New-TimeSpan -Seconds 5)
 

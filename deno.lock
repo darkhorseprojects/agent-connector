@@ -2,7 +2,6 @@
   "version": "5",
   "specifiers": {
     "jsr:@std/streams@1.2.0": "1.2.0",
-    "jsr:@std/yaml@1.2.0": "1.2.0",
     "npm:@discordjs/core@2.2.1": "2.2.1",
     "npm:@discordjs/rest@2.6.3": "2.6.3",
     "npm:@discordjs/ws@2.0.3": "2.0.3",
@@ -15,9 +14,6 @@
   "jsr": {
     "@std/streams@1.2.0": {
       "integrity": "256b934254778f2bf45f5713b934209ff29e9b4b7fd4ec095219966813758c5f"
-    },
-    "@std/yaml@1.2.0": {
-      "integrity": "20beb41e4983ba3437dbefac62b14061ab058e8a187596f19d28ff9035f6e6cf"
     }
   },
   "npm": {
@@ -443,7 +439,6 @@
   "workspace": {
     "dependencies": [
       "jsr:@std/streams@1.2.0",
-      "jsr:@std/yaml@1.2.0",
       "npm:@discordjs/core@2.2.1",
       "npm:@discordjs/rest@2.6.3",
       "npm:@discordjs/ws@2.0.3",

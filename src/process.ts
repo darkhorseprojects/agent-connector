@@ -1,7 +1,7 @@
 import { decode, encode, type Message } from "@darkhorseprojects/portable-agents";
 import { stripVTControlCharacters } from "node:util";
 import { addAbortListener } from "node:events";
-import type { Deployment } from "./config.ts";
+import type { Settings } from "./config.ts";
 
 export type Diagnostic = Extract<Message, { type: "error" }>["error"];
 export class AgentError extends Error {
@@ -42,18 +42,15 @@ export function formatDiagnostic(value: Diagnostic): string {
 
 export type LiveAgent = ReturnType<typeof openAgent>;
 
-export function openAgent(
-  agent: Deployment,
-  observe: (value: unknown) => void,
-  invoke: (call: Extract<Message, { type: "call" }>, signal: AbortSignal) => Promise<unknown>,
-) {
+export function openAgent(agent: Settings) {
   const connection = new AbortController();
   const incoming = new Set<string>();
-  const bytes = agent.transport["frame-bytes"];
+  const bytes = agent.janet.transport["frame-bytes"];
+  let invoke: ((call: Extract<Message, { type: "call" }>, signal: AbortSignal) => Promise<unknown>) | undefined;
   const child = new Deno.Command("janet", {
-    args: ["-t", agent.module],
-    cwd: agent.directory,
-    env: { ...agent.environment, PA_FRAME_BYTES: String(bytes), PA_HANDLE: agent.handle },
+    args: ["-t", agent.janet.module],
+    cwd: agent.janet.directory,
+    env: { ...agent.janet.environment, PA_FRAME_BYTES: String(bytes), PA_HANDLE: agent.handle },
     stdin: "piped",
     stdout: "piped",
     stderr: "piped",
@@ -76,7 +73,7 @@ export function openAgent(
   const timeout = setTimeout(() => {
     failure = new AgentError("AdmissionTimeout", "Agent readiness timed out");
     kill();
-  }, agent.transport["admission-seconds"] * 1000);
+  }, agent.janet.transport["admission-seconds"] * 1000);
   const logs = (async () => {
     for await (const text of child.stderr.pipeThrough(new TextDecoderStream())) {
       stderr = (stderr + stripVTControlCharacters(text)).slice(-bytes);
@@ -94,18 +91,16 @@ export function openAgent(
           continue;
         }
         if (!loaded) throw new Error("Missing agent readiness");
-        if (message.type === "event") {
-          observe(message.value);
-          continue;
-        }
         if (message.type === "call") {
           if (message.caller !== agent.handle) throw new Error("Child asserted an unauthenticated caller");
           if (incoming.has(message.id)) throw new Error("Duplicate outstanding incoming call");
+          if (!invoke) throw new Error("No active invocation");
+          const dispatch = invoke;
           incoming.add(message.id);
           void (async () => {
             let response: Message;
             try {
-              response = { type: "result", id: message.id, value: await invoke(message, connection.signal) };
+              response = { type: "result", id: message.id, value: await dispatch(message, connection.signal) };
             } catch (error) {
               response = { type: "error", id: message.id, error: diagnostic(error) };
             }
@@ -124,6 +119,7 @@ export function openAgent(
           });
           continue;
         }
+        if (incoming.size) throw new Error("Agent completed with outstanding imported calls");
         const response = pending.get(message.id);
         if (!response) throw new Error("Unexpected agent response identity");
         pending.delete(message.id);
@@ -158,25 +154,33 @@ export function openAgent(
       caller: string,
       method: string,
       params: unknown,
-      imports?: Readonly<Record<string, string>>,
-      signal?: AbortSignal,
+      dispatch: (call: Extract<Message, { type: "call" }>, signal: AbortSignal) => Promise<unknown>,
+      signal: AbortSignal,
     ): Promise<unknown> {
       await ready.promise;
-      signal?.throwIfAborted();
+      signal.throwIfAborted();
       if (failure || closing) throw failure ?? new Error("Agent host is closing");
+      if (invoke) throw new Error("An invocation is already active");
+      invoke = dispatch;
       const id = String(++sequence);
       const response = Promise.withResolvers<unknown>();
-      const stopped = Promise.withResolvers<never>();
       pending.set(id, response);
-      using _cancellation = signal ? addAbortListener(signal, () => stopped.reject(signal.reason)) : undefined;
-      const result = Promise.race([response.promise, stopped.promise]);
+      using _cancellation = addAbortListener(signal, () => {
+        failure ??= signal.reason;
+        connection.abort(failure);
+        kill();
+      });
       try {
-        await writer.write(encode({ type: "call", id, caller, method, params, imports }, bytes));
-      } catch (error) {
-        pending.delete(id);
-        response.reject(error);
+        try {
+          await writer.write(encode({ type: "call", id, caller, method, params }, bytes));
+        } catch (error) {
+          pending.delete(id);
+          response.reject(error);
+        }
+        return await response.promise;
+      } finally {
+        invoke = undefined;
       }
-      return await result;
     },
     async close(milliseconds: number) {
       if (closing) return await closed;
