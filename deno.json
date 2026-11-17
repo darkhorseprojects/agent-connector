@@ -3,6 +3,7 @@
   "license": "AGPL-3.0-only",
   "tasks": {
     "check": "deno fmt --check && deno lint && deno check --frozen src/main.ts",
+    "install": "deno install --global --compile --force --name agc --config deno.json --lock \"$(pwd)/deno.lock\" --frozen-lockfile --allow-read --allow-write --allow-net --allow-run --allow-env --allow-ffi --allow-sys=uid,gid,homedir src/main.ts",
     "compile": "deno compile --frozen --allow-read --allow-write --allow-net --allow-run --allow-env --allow-ffi --allow-sys=uid,gid,homedir --output dist/agc src/main.ts"
   },
   "imports": {
@@ -10,11 +11,9 @@
     "@discordjs/rest": "npm:@discordjs/rest@2.6.3",
     "@discordjs/core/http-only": "npm:@discordjs/core@2.2.1/http-only",
     "@discordjs/ws": "npm:@discordjs/ws@2.0.3",
-    "@sapphire/snowflake": "npm:@sapphire/snowflake@3.5.5",
     "discord-api-types/v10": "npm:discord-api-types@0.38.53/v10",
     "@napi-rs/keyring": "npm:@napi-rs/keyring@2.1.0",
     "@std/streams/byte-slice-stream": "jsr:@std/streams@1.2.0/byte-slice-stream",
-    "@std/yaml": "jsr:@std/yaml@1.2.0",
     "zod": "npm:zod@4.6.7",
     "mdast-util-from-markdown": "npm:mdast-util-from-markdown@2.0.2"
   },

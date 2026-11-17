@@ -1,4 +1,4 @@
-import { AgentError } from "../runtime/agent.ts";
+import { AgentError } from "../process.ts";
 import { z } from "zod";
 import type { Limits } from "../config.ts";
 import { keyring } from "../credentials/keyring.ts";

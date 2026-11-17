@@ -12,8 +12,8 @@ Their own license terms apply.
 
 ## Deno standard library
 
-The `@std/internal`, `@std/path`, `@std/streams`, and `@std/yaml` packages are Copyright the Deno authors and licensed
-under MIT.
+The `@std/streams` package and its Deno standard-library dependencies are Copyright the Deno authors and licensed under
+MIT.
 
 - Source: https://github.com/denoland/std
 - License: https://github.com/denoland/std/blob/main/LICENSE

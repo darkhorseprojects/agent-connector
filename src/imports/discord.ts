@@ -4,15 +4,19 @@ import type { API } from "@discordjs/core/http-only";
 
 export const discordBindings = {
   "discord/list-messages":
-    "(discord/list-messages request) lists messages. Required :channel; optional :limit and :before.",
-  "discord/get-message": "(discord/get-message request) gets a message. Required :channel and :message.",
-  "discord/create-message": "(discord/create-message request) sends text. Required :channel and :text.",
+    "(discord/list-messages request) lists messages. Optional :channel (current conversation), :limit, :before.",
+  "discord/get-message":
+    "(discord/get-message request) gets a message. Required :message; optional :channel (current conversation).",
+  "discord/create-message":
+    "(discord/create-message request) sends text. Required :text; optional :channel (current conversation).",
   "discord/edit-message":
-    "(discord/edit-message request) edits this bot's message. Required :channel, :message and :text.",
-  "discord/delete-message": "(discord/delete-message request) deletes a message. Required :channel and :message.",
-  "discord/add-reaction": "(discord/add-reaction request) reacts to a message. Required :channel, :message and :emoji.",
+    "(discord/edit-message request) edits this bot's message. Required :message, :text; optional :channel (current conversation).",
+  "discord/delete-message":
+    "(discord/delete-message request) deletes a message. Required :message; optional :channel (current conversation).",
+  "discord/add-reaction":
+    "(discord/add-reaction request) reacts. Required :message, :emoji; optional :channel (current conversation).",
   "discord/remove-reaction":
-    "(discord/remove-reaction request) removes this bot's reaction. Required :channel, :message and :emoji.",
+    "(discord/remove-reaction request) removes this bot's reaction. Required :message, :emoji; optional :channel (current conversation).",
 };
 const Id = z.string().regex(/^\d{17,20}$/);
 const Text = z.string().min(1).regex(/^[^\0]+$/);
@@ -23,11 +27,12 @@ export async function discord(
   api: API,
   method: string,
   params: unknown,
-  routes: Readonly<Record<string, { methods: readonly string[] }>>,
+  currentChannel: string | null,
   signal: AbortSignal,
 ): Promise<unknown> {
-  const { channel } = z.object({ channel: Id }).parse(params);
-  if (!routes[channel]?.methods.includes(method)) throw new Error("Discord binding or channel is not granted");
+  const source = z.record(z.string(), z.unknown()).parse(params);
+  const channel = Id.parse(source.channel ?? currentChannel);
+  params = { ...source, channel };
   switch (method) {
     case "list-messages": {
       const request = Channel.extend({

@@ -1,22 +1,18 @@
 # Release notes
 
-Each ac.yaml now owns one source agent and named configuration profiles. Routes own membership, direct-execution
-assignments and channel method grants; imports contain Discord, web providers and separately configured peer instances.
-Peer aliases no longer constrain target names. Discord credentials follow the durable handle rather than the path;
-existing installations must reconnect once. The Git-worktree factory and empty deployment bootstrap are removed.
+Invocation handlers are correlated per PA root rather than serialized globally. Commands and effective imports come from
+agent source discovery, with schema-derived options, participant-scoped RAM overlays, evidence catch-up, script replies
+and boundary metadata edits. Imports no longer live under janet configuration. OPA remains authoritative.
 
-Runtime, capability imports, Discord transport and credentials have separate source directories. Provider request-schema
-mirrors and redundant delivery metadata are removed. Agents are Janet source modules invoked with `janet -t`, never
-executables. Existing workflows must finish or be cancelled before the named-profile cutover.
+`deno task install` builds and installs a standalone AGC executable through Deno with the existing dependency lock.
+Native build artifacts are an alternative, not another installation step. Service packaging is removed; AGC does not
+generate or manage OS services.
 
-Connector uses the existing bidirectional PA connection for capabilities. The separate HTTP broker, bearer tokens and
-Zinc-operation polling are removed. Agent-to-agent dispatch registers only self, status and wait; authorized owner/local
-interfaces retain queues, cancellation, memory, configuration, diagnostics and recovery.
+Agent directories own `ac.json` and deployment Rego. `connect` and `run` take a directory; public `invoke` and `check`
+commands are removed. Agents own installation and initialization. OPA and credentials remain separate from agent state.
 
-Each agent's own ac.yaml retains its durable handle. Owner initialization saves a UUIDv4 when absent; importers read
-without overriding it. New instances receive new handles. Names, locations, credentials and revisions remain separate
-from authorship. Current grants still govern every dispatch.
+Child stderr is visible without debug mode. Authorized Discord requests receive terminal errors, slash-command failures
+are logged, and debug details stay in logs. Typing follows the active invocation rather than queued requests.
 
-Discord capability arguments name channels and messages explicitly, with channel/action grants and locally selected
-credentials. Exa and TinyFish remain Connector-owned. Disconnected calls and ambiguous external effects are not retried
-automatically. No cross-process work durability is promised. Versions and database layouts are unchanged.
+PA envelopes, stable identities, package versions and RAM-only connector state are retained. No migration, service, or
+deployment cutover is performed.

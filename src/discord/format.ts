@@ -1,60 +1,134 @@
 import { fromMarkdown } from "mdast-util-from-markdown";
+import { z } from "zod";
 
-export function splitDiscordMessages(text: string, maximum = 2000, language?: string) {
-  if (!Number.isSafeInteger(maximum) || maximum < 64) throw new RangeError("maximum must be an integer of at least 64");
-  if (text === "" && language !== undefined) {
-    return [{ content: `\`\`\`${language === "janet" ? "clojure" : language.slice(0, 32)}\n\n\`\`\`` }];
+export type Delivery = { content: string; file?: { name: string; text: string } };
+type Node = {
+  type: string;
+  position?: { start: { offset?: number }; end: { offset?: number } };
+  children?: Node[];
+};
+
+export const Output = z.object({
+  type: z.enum(["reasoning", "response", "tool-call", "tool-result", "metadata"]),
+  text: z.string().refine((text) => text.isWellFormed()).default(""),
+  id: z.string().optional(),
+  reply: z.string().nullable().optional(),
+  language: z.string().regex(/^[a-z0-9_+-]*$/i).optional(),
+  footer: z.string().refine((text) => text.isWellFormed()).optional(),
+});
+export function formatOutput(value: unknown): string {
+  const output = Output.parse(value);
+  let text = output.text;
+  if (output.type === "reasoning") text = text.split("\n").map((line) => `> ${line}`).join("\n");
+  if (output.type === "tool-call" || output.type === "tool-result") {
+    let length = 3;
+    for (const match of text.matchAll(/`+/g)) length = Math.max(length, match[0].length + 1);
+    const fence = "`".repeat(length);
+    text = `${fence}${output.language ?? ""}\n${text}\n${fence}`;
   }
-  const sections: { text: string; language?: string; quote?: boolean }[] = [];
-  if (language !== undefined) sections.push({ text, language });
-  else {
-    let offset = 0;
-    for (const node of fromMarkdown(text).children) {
-      if (node.type !== "code" && node.type !== "blockquote") continue;
-      const start = node.position!.start.offset!;
-      if (start > offset) sections.push({ text: text.slice(offset, start) });
-      sections.push(
-        node.type === "blockquote" ? { text: text.slice(start, node.position!.end.offset!), quote: true } : {
-          text: node.value,
-          language: node.lang && /^[a-z0-9_+-]{1,32}$/i.test(node.lang) ? node.lang : "text",
-        },
-      );
-      offset = node.position!.end.offset!;
+  if (output.footer) {
+    text = text.replace(/(?:\r?\n)+$/, "");
+    text += `${text ? "\n" : ""}-# ${output.footer.replaceAll("\n", "\n-# ")}`;
+  }
+  return text;
+}
+
+export function splitDiscordMessages(text: string, maximum: number) {
+  const parts: string[] = [];
+  for (;;) {
+    const content = text;
+    if (content.length <= maximum) {
+      if (text.trim()) parts.push(content);
+      return { parts };
     }
-    if (offset < text.length) sections.push({ text: text.slice(offset) });
-  }
-  const messages: { content: string }[] = [];
-  let pending = "";
-  for (const section of sections) {
-    const tag = section.language === "janet" ? "clojure" : section.language?.slice(0, 32);
-    for (let offset = 0; offset < section.text.length;) {
-      const prefix = section.quote && offset > 0 && section.text[offset - 1] !== "\n" ? "> " : "";
-      const room = maximum - (tag === undefined ? 0 : tag.length + 8) - prefix.length;
-      let end = Math.min(section.text.length, offset + room);
-      const fence = tag === undefined ? -1 : section.text.indexOf("```", offset);
-      if (fence !== -1 && fence + 2 < end) end = fence + 2;
-      else if (end - offset === room) {
-        const newline = section.text.lastIndexOf("\n", end - 1);
-        if (newline >= offset + room / 2) end = newline + 1;
+    let selected: { end: number; before: string; content: string; rank: number; size: number } | undefined;
+    const spans: { start: number; end: number; before: string; after: string }[] = [];
+    {
+      const stack = [{ node: fromMarkdown(text) as Node, before: "", after: "", root: true }];
+      let references = false;
+      while (stack.length) {
+        const { node, before, after, root } = stack.pop()!;
+        const start = node.position?.start.offset ?? 0;
+        const end = node.position?.end.offset ?? text.length;
+        if (node.type === "text") {
+          const unresolved = text.slice(start, end).search(/[\\\[\]*_`<~]/);
+          spans.push({ start, end: unresolved < 0 ? end : start + unresolved, before, after });
+        } else if (node.type === "code") {
+          if (before) continue;
+          const source = text.slice(start, end);
+          const opening = /^ {0,3}(`{3,32})[a-z0-9_+-]{0,32}[ \t]{0,3}\r?\n/i.exec(source);
+          if (!opening) continue;
+          const closing = new RegExp("\\n {0,3}`{" + opening[1].length + ",}[ \\t]*$").exec(source);
+          spans.push({
+            start: start + opening[0].length,
+            end: closing ? start + closing.index : end,
+            before: before + opening[0],
+            after: "\n" + opening[1] + after,
+          });
+        } else if (
+          ["link", "image", "inlineCode", "html", "definition", "linkReference", "imageReference"].includes(node.type)
+        ) {
+          if (["definition", "linkReference", "imageReference"].includes(node.type)) references = true;
+          continue;
+        } else if (node.children) {
+          let open = "";
+          let close = "";
+          if (["strong", "emphasis", "heading", "blockquote", "listItem"].includes(node.type) && node.children.length) {
+            open = text.slice(start, node.children[0].position!.start.offset!);
+            if (["strong", "emphasis"].includes(node.type)) {
+              close = text.slice(node.children.at(-1)!.position!.end.offset!, end);
+            }
+          }
+          for (const child of node.children) {
+            stack.push({ node: child, before: before + open, after: close + after, root: false });
+            if (root && child.position!.end.offset! < text.length) {
+              spans.push({
+                start: child.position!.end.offset!,
+                end: child.position!.end.offset!,
+                before: "",
+                after: "",
+              });
+            }
+          }
+        }
       }
-      if (end < section.text.length && lowSurrogate(section.text.charCodeAt(end))) end--;
-      const body = section.text.slice(offset, end);
-      const content = tag === undefined ? prefix + body : `\`\`\`${tag}\n${body}\n\`\`\``;
-      const separator = pending && tag !== undefined ? "\n" : "";
-      if (pending.length + separator.length + content.length > maximum) {
-        if (pending.trim()) messages.push({ content: pending });
-        pending = "";
-      }
-      pending += (pending && tag !== undefined ? "\n" : "") + content;
-      offset = end;
+      if (references) spans.length = 0;
     }
+    for (const span of spans) {
+      for (let end = Math.max(1, span.start); end <= Math.min(span.end - (span.after ? 1 : 0), maximum); end++) {
+        const inline = span.after && !span.after.startsWith("\n");
+        if (
+          end <= span.before.length || lowSurrogate(text.charCodeAt(end)) ||
+          text[end - 1] === "\r" && text[end] === "\n" ||
+          inline && /\s/.test(text[end])
+        ) continue;
+        const raw = text.slice(0, end);
+        const content = inline ? raw.trimEnd() + span.after + raw.slice(raw.trimEnd().length) : raw + span.after;
+        const size = content.length;
+        if (size > maximum) break;
+        const rank = text.slice(end - 2, end) === "\n\n"
+          ? 3
+          : text[end - 1] === "\n"
+          ? 2
+          : /\s/.test(text[end - 1])
+          ? 1
+          : 0;
+        if (
+          !selected || size >= maximum / 2 && selected.size < maximum / 2 ||
+          (size >= maximum / 2) === (selected.size >= maximum / 2) &&
+            (rank > selected.rank || rank === selected.rank && end > selected.end)
+        ) selected = { end, before: span.before, content, rank, size };
+      }
+    }
+    if (!selected) break;
+    parts.push(selected.content);
+    const tail = text.slice(selected.end);
+    text = (tail.startsWith(selected.before) ? "" : selected.before) + tail;
   }
-  if (pending.trim()) messages.push({ content: pending });
-  return messages;
+  return { parts, file: { name: "output.md", text } };
 }
 
 export function deriveThreadTitle(request: string, maximum = 48): string {
-  if (!Number.isSafeInteger(maximum) || maximum < 4) throw new RangeError("maximum must be at least 4");
   const title = request.replace(/[\r\n]+/g, " ").trim() || "Agent request";
   if (title.length <= maximum) return title;
   let end = maximum - 1;

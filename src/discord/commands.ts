@@ -1,113 +1,101 @@
 import { REST } from "@discordjs/rest";
-import type { APIApplicationCommandBasicOption } from "discord-api-types/v10";
-import type { Agent, Deployment } from "../config.ts";
+import { z } from "zod";
+import type { Discovery } from "../config.ts";
 
-const point = {
-  type: 4 as const,
-  name: "point",
-  description: "Event ID; omit for latest context, other events select the nearest related prompt",
-  required: false,
-  min_value: 1,
-};
-export const inspections: Record<string, {
-  description: string;
-  options?: APIApplicationCommandBasicOption[];
-}> = {
-  views: {
-    description: "Inspect memory composition, windows, or summaries",
-    options: [point, {
-      type: 3,
-      name: "mode",
-      description: "Memory windows or summary sources",
-      choices: ["memory", "summaries"].map((name) => ({ name, value: name })),
-    }],
-  },
-  render: { description: "Download readable and exact model requests", options: [point] },
-  "memory summarize": {
-    description: "Summarize an inclusive source range; text is the summary itself",
-    options: [
-      { type: 4, name: "start", description: "First source event; omit for granted history", min_value: 1 },
-      { type: 4, name: "end", description: "Last source event; omit for current history", min_value: 1 },
-      { type: 3, name: "text", description: "The summary itself, not generation instructions", max_length: 6000 },
-    ],
-  },
-  "memory expand": {
-    description: "Return original source without modification",
-    options: [point],
-  },
-  "memory invalidate": {
-    description: "Invalidate the summary associated with a point or summary",
-    options: [point],
-  },
-  "world view": {
-    description: "Show the current world or a historical snapshot",
-    options: [{ type: 3, name: "point", description: "Publication ID or image hash", required: false }],
-  },
-  "world rewind": {
-    description: "Restore a world image; does not undo external effects",
-    options: [{ type: 3, name: "point", description: "Publication ID or image hash", required: true }],
-  },
-};
-
-export async function registerCommand(
-  token: string,
-  application: string,
-  definition: Deployment,
-  profiles: Readonly<Record<string, Agent>>,
-) {
-  const settings = definition.imports.discord!;
-  const options = [
-    { type: 3, name: "prompt", description: "Prompt or standalone Janet block", required: false, max_length: 6000 },
-    ...(settings.images ? [{ type: 11, name: "image", description: "Image for the agent", required: false }] : []),
-    ...Object.values(profiles[definition.profile].parameters).map((field) => field.option),
-  ];
-  if (options.length > 25) throw new TypeError("Discord permits at most 25 /agent options");
-  const execute = Object.values(definition.routes.members).some((route) => route.execute !== undefined);
-  const available = Object.entries(inspections).filter(([name]) =>
-    name === "world rewind" ? execute : settings.inspect || name.startsWith("world ") && execute
-  );
-  const groups = ["world", "memory"].flatMap((group) => {
-    const options = available.filter(([name]) => name.startsWith(`${group} `)).map(([name, command]) => ({
-      type: 1,
-      name: name.slice(group.length + 1),
-      description: command.description,
-      options: command.options,
-    }));
-    return options.length ? [{ name: group, description: `Inspect or modify ${group}`, options }] : [];
+export function commands(discovery: Discovery) {
+  const discord = discovery.imports.discord;
+  const paths = !discord
+    ? []
+    : typeof discord === "object" && "options" in discord
+    ? discord.options ?? []
+    : Object.keys(discovery.schema);
+  const types = { string: 3, integer: 4, boolean: 5 };
+  return discovery.commands.map((command) => ({
+    name: command.name,
+    description: command.description,
+    options: command.name === "agent"
+      ? [
+        { type: 3, name: "prompt", description: "Input for the agent", max_length: 6000 },
+        { type: 3, name: "policy", description: "Select an authorized route" },
+        ...paths.map((path) => {
+          const field = discovery.schema[path];
+          if (!field) throw new Error(`Unknown schema path: ${path}`);
+          return {
+            type: types[field.type],
+            name: path.replaceAll(".", "-"),
+            description: field.description,
+            min_value: field.minimum,
+            max_value: field.maximum,
+          };
+        }),
+      ]
+      : [
+        ...(command.reference ? [{ type: 4, name: "reference", description: "Selected ancestry point" }] : []),
+        ...(command.node ? [{ type: 3, name: "node", description: "Exact subtree address: event:slot" }] : []),
+        ...(command.options ?? []).map((field) => ({
+          type: types[field.type],
+          name: field.name,
+          description: field.description,
+        })),
+      ],
+  }));
+}
+export function configure(discovery: Discovery, supplied: unknown, overrides: Record<string, unknown>) {
+  const config = structuredClone(z.record(z.string(), z.unknown()).parse(supplied));
+  const discord = discovery.imports.discord;
+  const paths = !discord
+    ? []
+    : typeof discord === "object" && "options" in discord
+    ? discord.options ?? []
+    : Object.keys(discovery.schema);
+  for (const [name, value] of Object.entries(overrides)) {
+    const path = paths.find((path) => path.replaceAll(".", "-") === name);
+    if (!path) throw new Error(`Option is not exposed: ${name}`);
+    const field = discovery.schema[path];
+    let schema = field.type === "boolean"
+      ? z.boolean()
+      : field.type === "string"
+      ? z.string().min(1)
+      : z.number().int();
+    if (schema instanceof z.ZodNumber) {
+      if (field.minimum !== undefined) schema = schema.min(field.minimum);
+      if (field.maximum !== undefined) schema = schema.max(field.maximum);
+    }
+    schema.parse(value);
+    const keys = path.split(".");
+    let target = config;
+    for (const key of keys.slice(0, -1)) {
+      const child = z.record(z.string(), z.unknown()).parse(target[key] ?? {});
+      target[key] = child;
+      target = child;
+    }
+    const key = keys.at(-1)!;
+    if (
+      typeof target[key] === "number" && typeof value === "number" && !["path", "from", "memory"].includes(path) &&
+      value > target[key]
+    ) {
+      throw new Error(`Option exceeds policy bound: ${name}`);
+    }
+    target[key] = value;
+  }
+  return config;
+}
+export async function registerCommand(token: string, application: string, discoveries: readonly Discovery[]) {
+  const catalogue = new Map<string, ReturnType<typeof commands>[number]>();
+  for (const discovery of discoveries) {
+    for (const command of commands(discovery)) {
+      const previous = catalogue.get(command.name);
+      catalogue.set(command.name, {
+        ...command,
+        options: [...new Map(
+          [...(previous?.options ?? []), ...command.options].map((option) => [option.name, option]),
+        ).values()],
+      });
+    }
+  }
+  const definitions = [...catalogue.values()];
+  await new REST({ version: "10", retries: 0 }).setToken(token).put(`/applications/${application}/commands`, {
+    body: definitions,
   });
-  const body = [
-    { name: "agent", description: "Run the agent or change your settings", options },
-    { name: "reset", description: "Restore ac.yaml settings for your messages here" },
-    {
-      name: "head",
-      description: "Show or select the event to continue from",
-      options: [
-        { type: 4, name: "point", description: "Event ID; 0 selects empty history", min_value: 0 },
-        { type: 3, name: "memory-range", description: "Inclusive start:end; defaults to all history through the head" },
-      ],
-    },
-    {
-      name: "queue",
-      description: "Queue an inquiry or manage requests",
-      options: [
-        { type: 1, name: "add", description: "Run an inquiry without replacing current work", options },
-        { type: 1, name: "list", description: "List your waiting or active requests" },
-        {
-          type: 1,
-          name: "abort",
-          description: "Cancel without rolling back performed effects",
-          options: [{ type: 3, name: "request", description: "Request ID", required: true }],
-        },
-      ],
-    },
-    { name: "abort", description: "Interrupt current work without submitting an inquiry" },
-    ...available.filter(([name]) => !name.includes(" ")).map(([name, command]) => ({
-      name,
-      description: command.description,
-      options: command.options,
-    })),
-    ...groups,
-  ];
-  await new REST({ version: "10" }).setToken(token).put(`/applications/${application}/commands`, { body });
-  return new Set(body.map((command) => command.name));
+  return new Set(definitions.map(({ name }) => name));
 }

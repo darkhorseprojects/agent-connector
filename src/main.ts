@@ -1,16 +1,16 @@
 import manifest from "../deno.json" with { type: "json" };
-import { diagnostic, formatDiagnostic } from "./runtime/agent.ts";
-import { join, resolve } from "node:path";
-import { stripVTControlCharacters } from "node:util";
+import { join } from "node:path";
+import { diagnostic, formatDiagnostic } from "./process.ts";
 import { keyring, readSecret } from "./credentials/keyring.ts";
-import { Imports } from "./runtime/host.ts";
-import { readConfig } from "./config.ts";
+import { Host } from "./host.ts";
+import { Policy } from "./policy.ts";
+import { Deployment } from "./config.ts";
 
 async function main(): Promise<void> {
-  const [command, ...args] = Deno.args.filter((value) => !["--debug", "--json"].includes(value));
+  const [command, ...args] = Deno.args.filter((value) => value !== "--debug");
   if (!command || ["help", "--help", "-h"].includes(command)) {
     console.log(
-      "Usage: agc login codex|exa|tinyfish\n       agc connect|init|check|run [DIRECTORY]\n       agc incident ID [DIRECTORY] [--json]\nOptions: --debug prints full diagnostics",
+      "Usage: agc login codex|exa|tinyfish\n       agc connect|run DIRECTORY\nReads DIRECTORY/ac.json. --debug prints full diagnostics to logs, never Discord.",
     );
     return;
   }
@@ -34,60 +34,37 @@ async function main(): Promise<void> {
     );
     return;
   }
-  if (
-    !["connect", "init", "check", "run", "incident"].includes(command) ||
-    args.length > (command === "incident" ? 2 : 1) || command === "incident" && !args.length
-  ) {
-    throw new Error("usage: agc connect|init|check|run [DIRECTORY], or agc incident ID [DIRECTORY]");
+  if (!["connect", "run"].includes(command) || args.length !== 1 || !args[0]) {
+    throw new Error("usage: agc connect|run DIRECTORY");
   }
-  const definition = await readConfig(resolve(args[command === "incident" ? 1 : 0] ?? "."), true);
-  await using imports = new Imports();
-  const { profiles } = await imports.open(definition);
-  const agent = profiles[definition.profile];
-  if (command === "init") {
-    if (!agent.initialize) throw new Error("application does not expose instance initialization");
-    await imports.call(agent, agent.initialize);
-    return;
-  }
-  if (command === "check") return console.log(`${definition.handle}: ${definition.module}`);
-  if (command === "incident") {
-    const records = imports.state(definition).incident(args[0]);
-    records.push(...await imports.call(agent, "diagnostics", { request: args[0] }) as typeof records);
-    records.sort((a, b) => a.created_at.localeCompare(b.created_at));
-    if (Deno.args.includes("--json")) console.log(JSON.stringify(records, null, 2));
-    else {for (const row of records) {
-        console.log(stripVTControlCharacters(
-          `${row.created_at} · ${row.source} #${row.id} · ${row.kind}\n${
-            Deno.args.includes("--debug") ? JSON.stringify(row.data, null, 2) : formatDiagnostic(row.data)
-          }`,
-        ));
-      }}
-    return;
-  }
-  if (!definition.imports.discord) throw new Error("Discord import is required for connect/run");
-  const { botInviteUrl, loadCredential, saveCredential, validateToken } = await import("./discord/credentials.ts");
-  const { registerCommand } = await import("./discord/commands.ts");
+  const directory = await Deno.realPath(args[0]);
+  const filename = join(directory, "ac.json");
+  const deployment = Deployment.parse(JSON.parse(await Deno.readTextFile(filename)));
+  const handle = Object.values(deployment.policies)[0].handle;
+  await using host = new Host(new Policy(new URL(deployment.opa)));
+  const discovery = await Promise.all(Object.values(deployment.policies).map((settings) => host.describe(settings)));
   if (command === "connect") {
+    const { botInviteUrl, saveCredential, validateToken } = await import("./credentials/discord.ts");
+    const { registerCommand } = await import("./discord/commands.ts");
     const token = await readSecret("Discord bot token");
     const identity = await validateToken(token);
-    await registerCommand(token, identity.application, definition, profiles);
-    await saveCredential(definition.handle, { token, application: identity.application, bot: identity.bot });
+    await registerCommand(token, identity.application, discovery);
+    await saveCredential(handle, { token, application: identity.application, bot: identity.bot });
     console.log(
-      `Connected as ${identity.botName}\nInvite: ${await botInviteUrl(identity.application)}\nConfig: ${
-        join(definition.instance, "ac.yaml")
-      }`,
+      `Connected as ${identity.botName}\nInvite: ${await botInviteUrl(
+        identity.application,
+      )}\nConfiguration: ${filename}\nHandle: ${handle}`,
     );
-  } else {
-    const credential = await loadCredential(definition.handle);
-    const commands = await registerCommand(credential.token, credential.application, definition, profiles);
-    const { runConnector } = await import("./discord/gateway.ts");
-    await runConnector({
-      token: credential.token,
-      commands,
-      imports,
-      config: { definition, profiles, identity: { application: credential.application, bot: credential.bot } },
-    });
+    return;
   }
+  console.error(`Configuration: ${filename}\nOPA: ${deployment.opa}`);
+  const credential = await (await import("./credentials/discord.ts")).loadCredential(handle);
+  const commands = await (await import("./discord/commands.ts")).registerCommand(
+    credential.token,
+    credential.application,
+    discovery,
+  );
+  await (await import("./discord/gateway.ts")).runConnector(handle, credential, host, commands);
 }
 
 if (import.meta.main) {

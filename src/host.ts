@@ -1,0 +1,196 @@
+import { API } from "@discordjs/core/http-only";
+import { REST } from "@discordjs/rest";
+import { isDeepStrictEqual } from "node:util";
+import { z } from "zod";
+import { type Decision, Discovery, type Settings, type Source } from "./config.ts";
+import { type LiveAgent, openAgent } from "./process.ts";
+import { Policy } from "./policy.ts";
+import { loadCredential } from "./credentials/discord.ts";
+import { webBindings, webRequest } from "./imports/web.ts";
+import { discord, discordBindings } from "./imports/discord.ts";
+import { invokeAgent } from "./imports/agents.ts";
+
+type Hosted = { settings: Settings; client: LiveAgent };
+type Binding = { documentation: string; invoke: (params: unknown, signal: AbortSignal) => Promise<unknown> };
+
+export class Host {
+  readonly #agents = new Map<string, Hosted>();
+  readonly #apis = new Map<string, API>();
+  readonly #stop = new AbortController();
+  constructor(readonly policy: Policy) {}
+  get signal() {
+    return this.#stop.signal;
+  }
+  open(settings: Settings) {
+    this.signal.throwIfAborted();
+    const existing = this.#agents.get(settings.handle);
+    if (existing) {
+      if (!isDeepStrictEqual(existing.settings.janet, settings.janet)) {
+        throw new Error("Conflicting runtime for the same agent handle");
+      }
+      return existing;
+    }
+    const client = openAgent(settings);
+    const hosted = { settings, client };
+    this.#agents.set(settings.handle, hosted);
+    void client.closed.then(() => this.#agents.delete(settings.handle));
+    return hosted;
+  }
+  async api(handle: string) {
+    const credential = await loadCredential(handle);
+    let api = this.#apis.get(credential.application);
+    if (!api) {
+      api = new API(new REST({ version: "10", retries: 0 }));
+      this.#apis.set(credential.application, api);
+    }
+    api.rest.setToken(credential.token);
+    return api;
+  }
+  async authorize(
+    decision: Decision,
+    source: Source,
+    operation: Readonly<Record<string, unknown>>,
+    signal: AbortSignal,
+  ) {
+    signal.throwIfAborted();
+    let current = source;
+    if (source.platform === "discord") {
+      const credential = await loadCredential(source.connector!);
+      if (credential.application !== source.resource.application) throw new Error("Discord application changed");
+      if (source.resource.guild) {
+        const member = await (await this.api(source.connector!)).guilds.getMember(
+          source.resource.guild,
+          source.subject.handle.slice("discord:user:".length),
+          { signal },
+        );
+        current = { ...source, subject: { ...source.subject, roles: member.roles } };
+      }
+    }
+    await this.policy.authorize(decision, current, operation, signal);
+  }
+  async describe(settings: Settings) {
+    return Discovery.parse(
+      await this.open(settings).client.call(
+        settings.handle,
+        "describe",
+        settings.config,
+        () => Promise.reject(new Error("Discovery cannot invoke imports")),
+        this.signal,
+      ),
+    );
+  }
+  async invoke(
+    decision: Decision,
+    source: Source,
+    input: Uint8Array,
+    emit?: (output: unknown, signal: AbortSignal) => Promise<void> | void,
+    signal: AbortSignal = this.signal,
+    chain: readonly string[] = [],
+    method: "invoke" | "append" | "position" = "invoke",
+  ): Promise<unknown> {
+    const settings = decision.settings;
+    if (chain.includes(settings.handle)) throw new Error("Agent invocation would form a cycle");
+    const hosted = this.open(settings);
+    const active = AbortSignal.any([
+      this.signal,
+      signal,
+      ...(settings.limits.invocation_ms ? [AbortSignal.timeout(settings.limits.invocation_ms)] : []),
+    ]);
+    await this.authorize(decision, source, { kind: method }, active);
+    const discovery = await this.describe(settings);
+    const bindings = new Map<string, Binding>();
+    for (const provider of ["exa", "tinyfish"] as const) {
+      if (discovery.imports[provider] !== true) continue;
+      for (const [method, documentation] of Object.entries(webBindings[provider])) {
+        bindings.set(method, {
+          documentation,
+          invoke: (params, signal) =>
+            webRequest(
+              provider,
+              method.endsWith("/search") ? "search" : "fetch",
+              params,
+              settings.limits,
+              signal,
+            ),
+        });
+      }
+    }
+    if (discovery.imports.discord) {
+      for (const [method, documentation] of Object.entries(discordBindings)) {
+        bindings.set(method, {
+          documentation,
+          invoke: async (params, signal) =>
+            discord(
+              await this.api(settings.handle),
+              method.slice("discord/".length),
+              params,
+              source.resource.channel,
+              signal,
+            ),
+        });
+      }
+    }
+    for (const [alias, peer] of Object.entries(discovery.imports)) {
+      if (typeof peer === "boolean" || !("policy" in peer)) continue;
+      bindings.set(`${alias}/invoke`, {
+        documentation: peer.documentation,
+        invoke: (params, signal) =>
+          invokeAgent(
+            this,
+            peer.policy,
+            settings.handle,
+            z.string().parse(params),
+            signal,
+            [...chain, settings.handle],
+          ),
+      });
+    }
+    if (emit) {
+      bindings.set("output", {
+        documentation:
+          '(output {:type "response" :text text}) publishes typed text; optional language and footer. Types: reasoning, response, tool-call, tool-result. Returns nil.',
+        invoke: async (params, signal) => {
+          await emit(params, signal);
+          return null;
+        },
+      });
+    }
+    await hosted.client.ready;
+    active.throwIfAborted();
+    return await hosted.client.call(
+      source.subject.handle,
+      method,
+      method === "position"
+        ? settings.config
+        : method === "append"
+        ? [settings.config, JSON.parse(new TextDecoder().decode(input))]
+        : [
+          Buffer.from(input).toString("base64"),
+          settings.config,
+          Object.fromEntries([...bindings].map(([name, binding]) => [name, binding.documentation])),
+        ],
+      async (call, connection) => {
+        const binding = bindings.get(call.method);
+        if (!binding) throw new Error("Import is not granted");
+        const signal = AbortSignal.any([active, connection]);
+        const provider = call.method.split("/")[0];
+        const channel = provider === "discord"
+          ? z.record(z.string(), z.unknown()).parse(call.params).channel ?? source.resource.channel
+          : source.resource.channel;
+        await this.authorize(decision, source, {
+          kind: call.method === "output" ? "output" : "import",
+          provider,
+          method: call.method,
+          channel,
+          params: call.params,
+        }, signal);
+        return await binding.invoke(call.params, signal);
+      },
+      active,
+    );
+  }
+  async [Symbol.asyncDispose]() {
+    this.#stop.abort();
+    await Promise.all([...this.#agents.values()].map(({ client, settings }) => client.close(settings.limits.stop_ms)));
+  }
+}
