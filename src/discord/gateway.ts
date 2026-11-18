@@ -122,13 +122,12 @@ export async function runConnector(
         const parent = channel;
         channel = original.flags && original.flags & MessageFlags.HasThread
           ? original.id
-          : state.thread(input.event.id) ?? (await api.channels.createThread(
+          : (await api.channels.createThread(
             channel,
             { name: deriveThreadTitle(text), auto_archive_duration: 60 },
             source.id,
             { signal: host.signal },
           )).id;
-        state.thread(input.event.id, channel);
         parents.set(channel, parent);
         input.resource = { ...input.resource, channel, parent, conversation: `${credential.application}:${channel}` };
         const selected = await host.policy.select(input, host.signal);
@@ -219,13 +218,15 @@ export async function runConnector(
         }
         selected = { ...selected, settings: { ...selected.settings, config: { ...config } } };
       }
-      const typing = new AbortController();
+      let typing: AbortController | undefined;
       let activity = Promise.resolve();
       const emit = async (output: unknown, signal: AbortSignal) => {
         if (output && typeof output === "object" && "type" in output && output.type === "activity") {
-          if ("active" in output && output.active) {
+          if ("active" in output && output.active && !typing) {
+            const controller = new AbortController();
+            typing = controller;
             activity = (async () => {
-              const active = AbortSignal.any([signal, typing.signal]);
+              const active = AbortSignal.any([signal, controller.signal]);
               try {
                 while (!active.aborted) {
                   await host.authorize(selected, input, { kind: "typing", channel }, active);
@@ -236,7 +237,10 @@ export async function runConnector(
                 if (!active.aborted) console.error(formatDiagnostic(diagnostic(error)));
               }
             })();
-          } else typing.abort();
+          } else if (!("active" in output && output.active)) {
+            typing?.abort();
+            typing = undefined;
+          }
           return;
         }
         await state.send(
@@ -274,7 +278,7 @@ export async function runConnector(
           );
         }
       } finally {
-        typing.abort();
+        typing?.abort();
         await activity;
       }
       return "Completed. Results were posted to the conversation.";

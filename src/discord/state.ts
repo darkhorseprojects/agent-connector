@@ -1,11 +1,9 @@
 import type { API } from "@discordjs/core/http-only";
 import type { Limits } from "../config.ts";
-import { AgentError } from "../process.ts";
 import { type Delivery, formatOutput, Output, splitDiscordMessages } from "./format.ts";
 
 export class DiscordState {
   readonly #requests = new Set<string>();
-  readonly #threads = new Map<string, string | null>();
   readonly #channels = new Map<string, Promise<void>>();
   readonly #outputs = new Map<string, { id: string; content: string }>();
   readonly overlays = new Map<string, Record<string, unknown>>();
@@ -13,14 +11,6 @@ export class DiscordState {
     if (this.#requests.has(request)) return false;
     this.#requests.add(request);
     return true;
-  }
-  thread(request: string, id?: string): string | undefined {
-    const previous = this.#threads.get(request);
-    if (!id && previous === null) {
-      throw new AgentError("ThreadUncertain", "Thread creation has no receipt; inspect before repeating");
-    }
-    if (!id && previous) return previous;
-    this.#threads.set(request, id ?? null);
   }
   async send(
     api: API,
@@ -42,9 +32,6 @@ export class DiscordState {
     this.#channels.set(channel, turn.promise);
     await previous;
     try {
-      if (limits.output_messages && budget.messages + messages.length > limits.output_messages) {
-        throw new Error("Output message limit exhausted");
-      }
       const target = output.id && this.#outputs.get(`${channel}:${output.id}`);
       if (output.type === "metadata" && target && target.content.length + text.length + 1 <= 2000) {
         await authorize();
@@ -54,6 +41,9 @@ export class DiscordState {
         }, { signal });
         target.content += `\n${text}`;
         return;
+      }
+      if (limits.output_messages && budget.messages + messages.length > limits.output_messages) {
+        throw new Error("Output message limit exhausted");
       }
       for (const [index, message] of messages.entries()) {
         signal.throwIfAborted();

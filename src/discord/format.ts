@@ -16,8 +16,8 @@ export const Output = z.object({
   language: z.string().regex(/^[a-z0-9_+-]*$/i).optional(),
   footer: z.string().refine((text) => text.isWellFormed()).optional(),
 });
-export function formatOutput(value: unknown): string {
-  const output = Output.parse(value);
+export type Output = z.infer<typeof Output>;
+export function formatOutput(output: Output): string {
   let text = output.text;
   if (output.type === "reasoning") text = text.split("\n").map((line) => `> ${line}`).join("\n");
   if (output.type === "tool-call" || output.type === "tool-result") {

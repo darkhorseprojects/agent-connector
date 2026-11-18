@@ -97,6 +97,15 @@ export class Host {
       ...(settings.limits.invocation_ms ? [AbortSignal.timeout(settings.limits.invocation_ms)] : []),
     ]);
     await this.authorize(decision, source, { kind: method }, active);
+    if (method !== "invoke") {
+      return await hosted.client.call(
+        source.subject.handle,
+        method,
+        method === "position" ? settings.config : [settings.config, JSON.parse(new TextDecoder().decode(input))],
+        () => Promise.reject(new Error(`${method} cannot invoke imports`)),
+        active,
+      );
+    }
     const discovery = await this.describe(settings);
     const bindings = new Map<string, Binding>();
     for (const provider of ["exa", "tinyfish"] as const) {
@@ -155,20 +164,14 @@ export class Host {
         },
       });
     }
-    await hosted.client.ready;
-    active.throwIfAborted();
     return await hosted.client.call(
       source.subject.handle,
-      method,
-      method === "position"
-        ? settings.config
-        : method === "append"
-        ? [settings.config, JSON.parse(new TextDecoder().decode(input))]
-        : [
-          Buffer.from(input).toString("base64"),
-          settings.config,
-          Object.fromEntries([...bindings].map(([name, binding]) => [name, binding.documentation])),
-        ],
+      "invoke",
+      [
+        Buffer.from(input).toString("base64"),
+        settings.config,
+        Object.fromEntries([...bindings].map(([name, binding]) => [name, binding.documentation])),
+      ],
       async (call, connection) => {
         const binding = bindings.get(call.method);
         if (!binding) throw new Error("Import is not granted");
