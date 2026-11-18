@@ -176,7 +176,7 @@ export class Host {
     if (emit) {
       bindings.set("output", {
         documentation:
-          '(output {:type "response" :text text}) publishes typed text; optional language and footer. Types: reasoning, response, tool-call, tool-result. Returns nil.',
+          '(output {:type "response" :text text}) publishes typed text; optional language and footer. Types: reasoning, response, tool-call, tool-result, diagnostic. Diagnostics use unlabeled code blocks. Returns nil.',
         invoke: async (params, signal) => {
           await emit(params, signal);
           return null;

@@ -26,7 +26,7 @@ agc run /path/to/agent
 `connect` stores the bot credential by handle and registers source-owned commands; `run` refreshes them. Neither
 installs or initializes the agent. There is no deployment command catalogue, public invocation CLI, service generator,
 or package manager. Keep handles stable across renames, moves and credential rotation. `--debug` adds diagnostic details
-to logs, never Discord. Child stderr is always forwarded.
+to logs and authorized Discord replies. Child stderr is always forwarded.
 
 The host launches the Janet entry point, which imports PA. Discovery is an ordinary `describe` call; PA does not inspect
 its result. Discovery supplies command descriptors, option schema paths and import requirements, not authorization.
@@ -92,13 +92,14 @@ agent state.
 
 The supplied output function accepts typed records with `text`, optional `id`, `reply`, `language`, and `footer`.
 Reasoning is quoted, responses are Markdown, tool calls/results are fenced, and omitted result language remains
-unlabeled. Janet sources use `clojure`. Results reply to the corresponding script message while its RAM mapping exists.
-Metadata uses `-#` and attaches to the final delivered fragment when possible. Markdown is split for Discord or attached
-when indivisible. There is no token-preview journal or second publication channel.
+unlabeled. Diagnostics use `type: "diagnostic"` and always have an unlabeled code block. Janet sources use `clojure`.
+Results reply to the corresponding script message while its RAM mapping exists. Metadata uses `-#` and attaches to the
+final delivered fragment when possible. Markdown is split for Discord or attached when indivisible. There is no
+token-preview journal or second publication channel.
 
 Private activity output starts/stops typing according to actual execution, not intake or arbitrary chunks. Errors are
-logged and shown to authorized callers without exposing debug stacks in Discord. Policy checks apply to every delivery
-fragment and metadata edit.
+logged and shown to authorized callers as diagnostics. Connector-generated diagnostics include stacks only with
+`--debug`. Policy checks apply to every delivery fragment and metadata edit.
 
 Delivery, overlays, thread receipts and output/message mappings are RAM-only. A missing receipt is not proof an action
 failed; AGC does not retry uncertain delivery or promise durable output after restart. Shutdown closes stdin, waits

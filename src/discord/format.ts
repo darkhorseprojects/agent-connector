@@ -9,7 +9,7 @@ type Node = {
 };
 
 export const Output = z.object({
-  type: z.enum(["reasoning", "response", "tool-call", "tool-result", "metadata"]),
+  type: z.enum(["reasoning", "response", "tool-call", "tool-result", "diagnostic", "metadata"]),
   text: z.string().refine((text) => text.isWellFormed()).default(""),
   id: z.string().optional(),
   reply: z.string().nullable().optional(),
@@ -20,11 +20,11 @@ export type Output = z.infer<typeof Output>;
 export function formatOutput(output: Output): string {
   let text = output.text;
   if (output.type === "reasoning") text = text.split("\n").map((line) => `> ${line}`).join("\n");
-  if (output.type === "tool-call" || output.type === "tool-result") {
+  if (output.type === "tool-call" || output.type === "tool-result" || output.type === "diagnostic") {
     let length = 3;
     for (const match of text.matchAll(/`+/g)) length = Math.max(length, match[0].length + 1);
     const fence = "`".repeat(length);
-    text = `${fence}${output.language ?? ""}\n${text}\n${fence}`;
+    text = `${fence}${output.type === "diagnostic" ? "" : output.language ?? ""}\n${text}\n${fence}`;
   }
   if (output.footer) {
     text = text.replace(/(?:\r?\n)+$/, "");

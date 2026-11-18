@@ -10,7 +10,7 @@ async function main(): Promise<void> {
   const [command, ...args] = Deno.args.filter((value) => value !== "--debug");
   if (!command || ["help", "--help", "-h"].includes(command)) {
     console.log(
-      "Usage: agc login codex|exa|tinyfish\n       agc connect|run DIRECTORY\nReads DIRECTORY/ac.json. --debug prints full diagnostics to logs, never Discord.",
+      "Usage: agc login codex|exa|tinyfish\n       agc connect|run DIRECTORY\nReads DIRECTORY/ac.json. --debug includes diagnostic details in logs and authorized Discord replies.",
     );
     return;
   }

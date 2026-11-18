@@ -13,7 +13,7 @@ import type { DiscordCredential } from "../credentials/discord.ts";
 import type { Source } from "../config.ts";
 import { diagnostic, formatDiagnostic } from "../process.ts";
 import type { Host } from "../host.ts";
-import { deriveThreadTitle } from "./format.ts";
+import { deriveThreadTitle, formatOutput, type Output } from "./format.ts";
 import { configure } from "./commands.ts";
 import { setTimeout } from "node:timers/promises";
 import { DiscordState } from "./state.ts";
@@ -36,7 +36,7 @@ export async function runConnector(
   const receive = async (
     source: GatewayMessageCreateDispatchData | APIChatInputApplicationCommandInteraction,
     shardId: number,
-  ): Promise<string> => {
+  ): Promise<string | Output> => {
     const command = "token" in source;
     if (
       !command && (source.webhook_id || source.author.id === credential.bot ||
@@ -285,14 +285,14 @@ export async function runConnector(
     } catch (error) {
       const failure = diagnostic(error);
       console.error(formatDiagnostic(failure));
-      const content = `Request failed: ${formatDiagnostic(failure, false)}`.slice(0, 1700);
-      if (command) return content;
+      const output: Output = { type: "diagnostic", text: formatDiagnostic(failure) };
+      if (command) return output;
       const selected = decision;
       try {
         await state.send(
           api,
           channel,
-          content,
+          output,
           selected.settings.limits,
           budget,
           () => host.authorize(selected, input, { kind: "output", channel }, host.signal),
@@ -334,15 +334,24 @@ export async function runConnector(
             source.data.type !== ApplicationCommandType.ChatInput || !commands.has(source.data.name)
           ) break;
           await api.interactions.defer(source.id, source.token, { flags: MessageFlags.Ephemeral });
-          let content: string;
+          let content: string | Output;
           try {
             content = await receive(source as APIChatInputApplicationCommandInteraction, shardId);
           } catch (error) {
-            console.error(formatDiagnostic(diagnostic(error)));
-            content = "Request failed before invocation. See the service log.";
+            const failure = diagnostic(error);
+            console.error(formatDiagnostic(failure));
+            content = { type: "diagnostic", text: formatDiagnostic(failure) };
           }
+          const text = typeof content === "string" ? content : formatOutput(content);
           await api.interactions.editReply(source.application_id, source.token, {
-            content,
+            content: text.length <= 2000 ? text : "",
+            files: text.length > 2000
+              ? [{
+                name: "diagnostic.txt",
+                data: new TextEncoder().encode(text),
+                contentType: "text/plain; charset=utf-8",
+              }]
+              : undefined,
             allowed_mentions: { parse: [] },
           });
         }
