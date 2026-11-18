@@ -1,10 +1,12 @@
 import { Decision, type Source } from "./config.ts";
+import { trace } from "./process.ts";
 
 export class Policy {
   constructor(readonly url: URL) {
     if (!["http:", "https:"].includes(url.protocol)) throw new Error("opa must use HTTP or HTTPS");
   }
   async query(rule: "invoke" | "allow", input: unknown, signal: AbortSignal): Promise<unknown> {
+    const started = performance.now();
     const response = await fetch(new URL(`/v1/data/agc/${rule}`, this.url), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -17,6 +19,12 @@ export class Policy {
     if (!body || typeof body !== "object" || !Object.hasOwn(body, "result")) {
       throw new Error(`OPA ${rule} returned no decision`);
     }
+    trace("opa", {
+      rule,
+      status: response.status,
+      ms: Math.round(performance.now() - started),
+      decision: body.result === null ? null : typeof body.result,
+    });
     return body.result;
   }
   async select(source: Source, signal: AbortSignal) {

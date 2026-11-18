@@ -11,7 +11,7 @@ import {
 } from "discord-api-types/v10";
 import type { DiscordCredential } from "../credentials/discord.ts";
 import type { Source } from "../config.ts";
-import { diagnostic, formatDiagnostic } from "../process.ts";
+import { diagnostic, formatDiagnostic, trace } from "../process.ts";
 import type { Host } from "../host.ts";
 import { deriveThreadTitle, formatOutput, type Output } from "./format.ts";
 import { configure } from "./commands.ts";
@@ -38,10 +38,15 @@ export async function runConnector(
     shardId: number,
   ): Promise<string | Output> => {
     const command = "token" in source;
+    const event = `${command ? "interaction" : "message"}:${source.id}`;
+    const started = performance.now();
     if (
       !command && (source.webhook_id || source.author.id === credential.bot ||
         source.author.bot && !source.mentions.some((user) => user.id === credential.bot))
-    ) return "";
+    ) {
+      trace("receive-drop", { event, reason: "bot-or-webhook" });
+      return "";
+    }
     if ((await gateway.fetchStatus()).get(shardId) !== WebSocketShardStatus.Ready) {
       throw new Error("Discord is reconnecting");
     }
@@ -57,7 +62,10 @@ export async function runConnector(
     const text = command
       ? typeof args.prompt === "string" ? args.prompt : ""
       : source.content.replace(mention, "").trim();
-    if (!command && !text) return "";
+    if (!command && !text) {
+      trace("receive-drop", { event, reason: "empty-content", content: source.content.length });
+      return "";
+    }
     if (source.guild_id && !parents.has(channel)) {
       const info = await api.channels.get(channel, { signal: host.signal });
       parents.set(
@@ -91,7 +99,25 @@ export async function runConnector(
       },
       requested_policy: typeof args.policy === "string" ? args.policy : null,
     };
-    let decision = await host.policy.select(input, host.signal);
+    trace("receive-input", {
+      event,
+      dm: !source.guild_id,
+      command: command ? source.data.name : null,
+      channel,
+      member,
+      content: command ? text.length : source.content.length,
+      text: text.length,
+      mentioned: !command && source.mentions.some((user) => user.id === credential.bot),
+    });
+    let decision;
+    try {
+      decision = await host.policy.select(input, host.signal);
+    } catch (error) {
+      const failure = diagnostic(error);
+      trace("policy-error", { event, code: failure.code, message: failure.message });
+      throw error;
+    }
+    trace("policy", { event, policy: decision?.policy ?? null, route: decision?.route ?? null });
     if (!decision) return "No policy authorizes this invocation.";
     if (decision.settings.handle !== handle) throw new Error("Route selected another agent's Discord connection");
     if (!state.begin(input.event.id)) return "This event was already handled; it was not repeated.";
@@ -182,6 +208,7 @@ export async function runConnector(
           "position",
         ) as { source: string | null; path: number };
         config.path = position.path;
+        trace("receive-position", { event, path: position.path, source: position.source });
         delete config.from;
         const caught = [];
         let before = source.id;
@@ -262,12 +289,24 @@ export async function runConnector(
           at: "timestamp" in source ? source.timestamp : new Date().toISOString(),
         });
         selected.settings.config = { ...config, input: "json" };
+        trace("invoke-start", {
+          event,
+          operation: config.operation,
+          path: config.path ?? null,
+          from: config.from ?? null,
+          mode: config.input,
+        });
         const result = await host.invoke(
           selected,
           input,
           new TextEncoder().encode(JSON.stringify(body)),
           emit,
         );
+        trace("invoke-end", {
+          event,
+          ms: Math.round(performance.now() - started),
+          result: result === null ? null : typeof result,
+        });
         if (result !== null) {
           const value = result as { language?: string; text?: string };
           await emit(
@@ -284,6 +323,12 @@ export async function runConnector(
       return "Completed. Results were posted to the conversation.";
     } catch (error) {
       const failure = diagnostic(error);
+      trace("receive-error", {
+        event,
+        code: failure.code,
+        message: failure.message,
+        ms: Math.round(performance.now() - started),
+      });
       console.error(formatDiagnostic(failure));
       const output: Output = { type: "diagnostic", text: formatDiagnostic(failure) };
       if (command) return output;
@@ -324,15 +369,34 @@ export async function runConnector(
         case GatewayDispatchEvents.ThreadListSync:
           parents.clear();
           break;
-        case GatewayDispatchEvents.MessageCreate:
-          await receive(packet.d, shardId);
+        case GatewayDispatchEvents.MessageCreate: {
+          trace("discord-message", {
+            id: packet.d.id,
+            channel: packet.d.channel_id,
+            dm: !packet.d.guild_id,
+            author: packet.d.author.id,
+            bot: packet.d.author.bot,
+            content: packet.d.content.length,
+            mentions: packet.d.mentions.length,
+          });
+          const result = await receive(packet.d, shardId);
+          if (typeof result === "string" && result) {
+            trace("discord-message-result", { id: packet.d.id, result });
+          }
           break;
+        }
         case GatewayDispatchEvents.InteractionCreate: {
           const source = packet.d;
           if (
             source.type !== InteractionType.ApplicationCommand ||
             source.data.type !== ApplicationCommandType.ChatInput || !commands.has(source.data.name)
           ) break;
+          trace("discord-interaction", {
+            id: source.id,
+            command: source.data.name,
+            channel: source.channel?.id ?? null,
+            guild: source.guild_id ?? null,
+          });
           await api.interactions.defer(source.id, source.token, { flags: MessageFlags.Ephemeral });
           let content: string | Output;
           try {
@@ -361,7 +425,10 @@ export async function runConnector(
     }
   });
   gateway.on(WebSocketShardEvents.Error, (error) => console.error(formatDiagnostic(diagnostic(error))));
-  gateway.on(WebSocketShardEvents.Ready, (data) => console.log(`Connected as ${data.user.username}`));
+  gateway.on(WebSocketShardEvents.Ready, (data) => {
+    console.log(`Connected as ${data.user.username}`);
+    trace("discord-ready", { user: data.user.username, id: data.user.id, guilds: data.guilds.length });
+  });
   const stopped = Promise.withResolvers<void>();
   const shutdown = () => stopped.resolve();
   Deno.addSignalListener("SIGINT", shutdown);

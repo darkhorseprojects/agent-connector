@@ -3,6 +3,10 @@ import { stripVTControlCharacters } from "node:util";
 import type { Settings } from "./config.ts";
 
 export { type Diagnostic, diagnostic };
+export const debugging = Deno.args.includes("--debug");
+export function trace(event: string, data: Record<string, unknown> = {}) {
+  if (debugging) console.error(JSON.stringify({ at: new Date().toISOString(), event, ...data }));
+}
 export class AgentError extends RemoteError {
   constructor(code: string, message: string, detail?: string, context?: Readonly<Record<string, unknown>>) {
     super({ code, message, ...(detail ? { detail } : {}), ...(context ? { context } : {}) });
@@ -38,6 +42,11 @@ export function openAgent(agent: Settings) {
   };
   const timeout = setTimeout(kill, agent.janet.transport["admission-seconds"] * 1000);
   void connection.ready.finally(() => clearTimeout(timeout)).catch(() => {});
+  trace("agent-spawn", {
+    handle: agent.handle,
+    module: agent.janet.module,
+    directory: agent.janet.directory,
+  });
   const logs = (async () => {
     for await (const text of child.stderr.pipeThrough(new TextDecoderStream())) {
       Deno.stderr.writeSync(new TextEncoder().encode(stripVTControlCharacters(text)));
@@ -46,8 +55,14 @@ export function openAgent(agent: Settings) {
   const closed = (async () => {
     await connection.closed;
     kill();
-    await child.status;
+    const status = await child.status;
     await logs;
+    trace("agent-exit", {
+      handle: agent.handle,
+      code: status.code,
+      signal: status.signal,
+      success: status.success,
+    });
   })();
   return {
     ready: connection.ready,

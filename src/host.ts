@@ -3,7 +3,7 @@ import { REST } from "@discordjs/rest";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { type Decision, Discovery, type Settings, type Source } from "./config.ts";
-import { type LiveAgent, openAgent } from "./process.ts";
+import { type LiveAgent, openAgent, trace } from "./process.ts";
 import { Policy } from "./policy.ts";
 import { loadCredential } from "./credentials/discord.ts";
 import { webBindings, webRequest } from "./imports/web.ts";
@@ -30,6 +30,7 @@ export class Host {
       return existing;
     }
     const client = openAgent(settings);
+    trace("agent-open", { handle: settings.handle, directory: settings.janet.directory });
     const hosted = { settings, client };
     this.#agents.set(settings.handle, hosted);
     void client.closed.then(() => this.#agents.delete(settings.handle));
@@ -68,7 +69,8 @@ export class Host {
     await this.policy.authorize(decision, current, operation, signal);
   }
   async describe(settings: Settings) {
-    return Discovery.parse(
+    const started = performance.now();
+    const discovery = Discovery.parse(
       await this.open(settings).client.call(
         settings.handle,
         "describe",
@@ -77,6 +79,13 @@ export class Host {
         this.signal,
       ),
     );
+    trace("describe", {
+      handle: settings.handle,
+      ms: Math.round(performance.now() - started),
+      commands: discovery.commands.length,
+      imports: Object.keys(discovery.imports),
+    });
+    return discovery;
   }
   async invoke(
     decision: Decision,
@@ -88,6 +97,7 @@ export class Host {
     method: "invoke" | "append" | "position" = "invoke",
   ): Promise<unknown> {
     const settings = decision.settings;
+    const started = performance.now();
     if (chain.includes(settings.handle)) throw new Error("Agent invocation would form a cycle");
     const hosted = this.open(settings);
     const active = AbortSignal.any([
@@ -97,13 +107,20 @@ export class Host {
     ]);
     await this.authorize(decision, source, { kind: method }, active);
     if (method !== "invoke") {
-      return await hosted.client.call(
+      const value = await hosted.client.call(
         source.subject.handle,
         method,
         method === "position" ? settings.config : [settings.config, JSON.parse(new TextDecoder().decode(input))],
         () => Promise.reject(new Error(`${method} cannot invoke imports`)),
         active,
       );
+      trace("invoke", {
+        handle: settings.handle,
+        method,
+        bytes: input.length,
+        ms: Math.round(performance.now() - started),
+      });
+      return value;
     }
     const discovery = await this.describe(settings);
     const bindings = new Map<string, Binding>();
@@ -183,7 +200,7 @@ export class Host {
         },
       });
     }
-    return await hosted.client.call(
+    const value = await hosted.client.call(
       source.subject.handle,
       "invoke",
       [
@@ -210,6 +227,13 @@ export class Host {
       },
       active,
     );
+    trace("invoke", {
+      handle: settings.handle,
+      method,
+      bytes: input.length,
+      ms: Math.round(performance.now() - started),
+    });
+    return value;
   }
   async [Symbol.asyncDispose]() {
     this.#stop.abort();
