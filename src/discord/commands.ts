@@ -13,6 +13,7 @@ export function commands(discovery: Discovery) {
   return discovery.commands.map((command) => ({
     name: command.name,
     description: command.description,
+    contexts: [0, 1, 2],
     options: command.name === "agent"
       ? [
         { type: 3, name: "prompt", description: "Input for the agent", max_length: 6000 },
