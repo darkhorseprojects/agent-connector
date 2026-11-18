@@ -2,7 +2,7 @@ import { API } from "@discordjs/core/http-only";
 import { REST } from "@discordjs/rest";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { type Decision, Discovery, type Settings, type Source } from "./config.ts";
+import { type Decision, Discovery, Prepared, type Settings, type Source } from "./config.ts";
 import { type LiveAgent, openAgent, trace } from "./process.ts";
 import { Policy } from "./policy.ts";
 import { loadCredential } from "./credentials/discord.ts";
@@ -87,6 +87,30 @@ export class Host {
     });
     return discovery;
   }
+  activate(settings: Settings, policy: string) {
+    return this.open(settings).client.call(
+      settings.handle,
+      "activate",
+      [settings.config, policy],
+      () => Promise.reject(new Error("Activation cannot invoke imports")),
+      this.signal,
+    );
+  }
+  async call(decision: Decision, source: Source, kind: string, method: string, params: unknown, signal: AbortSignal) {
+    const started = performance.now();
+    await this.authorize(decision, source, { kind }, signal);
+    try {
+      return await this.open(decision.settings).client.call(
+        source.subject.handle,
+        method,
+        params,
+        () => Promise.reject(new Error(`${method} cannot invoke imports`)),
+        signal,
+      );
+    } finally {
+      trace("agent-call", { handle: decision.settings.handle, method, ms: Math.round(performance.now() - started) });
+    }
+  }
   async invoke(
     decision: Decision,
     source: Source,
@@ -94,9 +118,8 @@ export class Host {
     emit?: (output: unknown, signal: AbortSignal) => Promise<void> | void,
     signal: AbortSignal = this.signal,
     chain: readonly string[] = [],
-    method: "invoke" | "append" | "position" = "invoke",
   ): Promise<unknown> {
-    const settings = decision.settings;
+    let settings = decision.settings;
     const started = performance.now();
     if (chain.includes(settings.handle)) throw new Error("Agent invocation would form a cycle");
     const hosted = this.open(settings);
@@ -105,24 +128,27 @@ export class Host {
       signal,
       ...(settings.limits.invocation_ms ? [AbortSignal.timeout(settings.limits.invocation_ms)] : []),
     ]);
-    await this.authorize(decision, source, { kind: method }, active);
-    if (method !== "invoke") {
-      const value = await hosted.client.call(
-        source.subject.handle,
-        method,
-        method === "position" ? settings.config : [settings.config, JSON.parse(new TextDecoder().decode(input))],
-        () => Promise.reject(new Error(`${method} cannot invoke imports`)),
-        active,
-      );
-      trace("invoke", {
-        handle: settings.handle,
-        method,
-        bytes: input.length,
-        ms: Math.round(performance.now() - started),
-      });
-      return value;
-    }
     const discovery = await this.describe(settings);
+    if (source.platform === "agent" && discovery.intake) {
+      const prepared = Prepared.parse(
+        await this.call(decision, source, "configure", "prepare", [
+          settings.config,
+          source,
+          {},
+          {},
+          {
+            key: source.event.id,
+            at: new Date().toISOString(),
+            text: new TextDecoder("utf-8", { fatal: true }).decode(input),
+            policy: decision.policy,
+          },
+        ], active),
+      );
+      settings = { ...settings, config: prepared.config };
+      decision = { ...decision, settings };
+      input = new TextEncoder().encode(JSON.stringify(prepared.input));
+    }
+    await this.authorize(decision, source, { kind: "invoke" }, active);
     const bindings = new Map<string, Binding>();
     for (const provider of ["exa", "tinyfish"] as const) {
       if (discovery.imports[provider] !== true) continue;
@@ -229,7 +255,6 @@ export class Host {
     );
     trace("invoke", {
       handle: settings.handle,
-      method,
       bytes: input.length,
       ms: Math.round(performance.now() - started),
     });

@@ -10,7 +10,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: darkhorseprojects/portable-agents
-          ref: 8499694ed46326edf87f82a095ace90f65163be6
+          ref: 92b8486a5d8972e3521186afd6d011010fc74318
           path: portable-agents
       - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed
         with:

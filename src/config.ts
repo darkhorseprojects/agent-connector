@@ -69,14 +69,19 @@ export const Field = z.strictObject({
 });
 export const Discovery = z.strictObject({
   schema: z.record(Text, Field),
+  intake: z.strictObject({ max_records: Positive, image_bytes: z.number().int().nonnegative() }).optional(),
   commands: z.array(z.strictObject({
     name: Name,
     description: Text.max(100),
-    reference: z.boolean().optional(),
-    node: z.boolean().optional(),
     options: z.array(Field.extend({ name: Name })).optional(),
   })),
   imports: z.record(Name, z.union([z.boolean(), z.strictObject({ options: z.array(Text).optional() }), PeerImport])),
+});
+export const Prepared = z.strictObject({
+  config: z.json(),
+  input: z.json(),
+  options: z.record(z.string(), z.json()),
+  history: z.boolean(),
 });
 export type Discovery = z.infer<typeof Discovery>;
 export type Deployment = z.infer<typeof Deployment>;

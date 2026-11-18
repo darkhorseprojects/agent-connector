@@ -4,8 +4,8 @@ import type { Settings } from "./config.ts";
 
 export { type Diagnostic, diagnostic };
 export const debugging = Deno.args.includes("--debug");
-export function trace(event: string, data: Record<string, unknown> = {}) {
-  if (debugging) console.error(JSON.stringify({ at: new Date().toISOString(), event, ...data }));
+export function trace(event: string, { event: sourceEvent, ...data }: Record<string, unknown> = {}) {
+  if (debugging) console.error(JSON.stringify({ ...data, at: new Date().toISOString(), event, sourceEvent }));
 }
 export class AgentError extends RemoteError {
   constructor(code: string, message: string, detail?: string, context?: Readonly<Record<string, unknown>>) {

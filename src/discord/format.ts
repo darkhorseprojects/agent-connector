@@ -14,7 +14,11 @@ export const Output = z.object({
   id: z.string().optional(),
   reply: z.string().nullable().optional(),
   language: z.string().regex(/^[a-z0-9_+-]*$/i).optional(),
-  footer: z.string().refine((text) => text.isWellFormed()).optional(),
+  footer: z.strictObject({
+    start: z.number().int(),
+    result: z.number().int(),
+    status: z.enum(["call", "ok", "error", "unknown", "cancelled"]),
+  }).optional(),
 });
 export type Output = z.infer<typeof Output>;
 export function formatOutput(output: Output): string {
@@ -28,7 +32,8 @@ export function formatOutput(output: Output): string {
   }
   if (output.footer) {
     text = text.replace(/(?:\r?\n)+$/, "");
-    text += `${text ? "\n" : ""}-# ${output.footer.replaceAll("\n", "\n-# ")}`;
+    const { start, result, status } = output.footer;
+    text += `${text ? "\n" : ""}-# #${start} → #${result} · ${status}`;
   }
   return text;
 }

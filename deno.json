@@ -3,7 +3,7 @@
   "license": "AGPL-3.0-only",
   "tasks": {
     "check": "deno fmt --check && deno lint && deno check --frozen src/main.ts",
-    "install": "deno install --global --compile --force --name agc --config deno.json --lock \"$(pwd)/deno.lock\" --frozen-lockfile --allow-read --allow-write --allow-net --allow-run --allow-env --allow-ffi --allow-sys=uid,gid,homedir src/main.ts",
+    "install": "deno install --global --compile --force --name agc --config deno.json --lock=deno.lock --frozen-lockfile --allow-read --allow-write --allow-net --allow-run --allow-env --allow-ffi --allow-sys=uid,gid,homedir src/main.ts",
     "compile": "deno compile --frozen --allow-read --allow-write --allow-net --allow-run --allow-env --allow-ffi --allow-sys=uid,gid,homedir --output dist/agc src/main.ts"
   },
   "imports": {

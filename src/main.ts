@@ -42,7 +42,8 @@ async function main(): Promise<void> {
   const deployment = Deployment.parse(JSON.parse(await Deno.readTextFile(filename)));
   const handle = Object.values(deployment.policies)[0].handle;
   await using host = new Host(new Policy(new URL(deployment.opa)));
-  const discovery = await Promise.all(Object.values(deployment.policies).map((settings) => host.describe(settings)));
+  const policies = Object.entries(deployment.policies).filter(([, settings]) => !settings.disabled);
+  const discovery = await Promise.all(policies.map(([, settings]) => host.describe(settings)));
   if (command === "connect") {
     const { botInviteUrl, saveCredential, validateToken } = await import("./credentials/discord.ts");
     const { registerCommand } = await import("./discord/commands.ts");
@@ -64,6 +65,7 @@ async function main(): Promise<void> {
     credential.application,
     discovery,
   );
+  await Promise.all(policies.map(([policy, settings], i) => discovery[i].intake && host.activate(settings, policy)));
   await (await import("./discord/gateway.ts")).runConnector(handle, credential, host, commands);
 }
 

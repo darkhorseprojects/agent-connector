@@ -10,13 +10,15 @@ import {
   MessageFlags,
 } from "discord-api-types/v10";
 import type { DiscordCredential } from "../credentials/discord.ts";
-import type { Source } from "../config.ts";
+import { Prepared, type Source } from "../config.ts";
 import { diagnostic, formatDiagnostic, trace } from "../process.ts";
+import { z } from "zod";
 import type { Host } from "../host.ts";
 import { deriveThreadTitle, formatOutput, type Output } from "./format.ts";
-import { configure } from "./commands.ts";
 import { setTimeout } from "node:timers/promises";
-import { DiscordState } from "./state.ts";
+import { type DeliveryBudget, DiscordState } from "./state.ts";
+
+const Position = z.strictObject({ config: z.json(), through: z.string().regex(/^\d+$/).nullable() });
 
 export async function runConnector(
   handle: string,
@@ -62,7 +64,12 @@ export async function runConnector(
     const text = command
       ? typeof args.prompt === "string" ? args.prompt : ""
       : source.content.replace(mention, "").trim();
-    if (!command && !text) {
+    const attachments = command
+      ? typeof args.image === "string"
+        ? [source.data.resolved?.attachments?.[args.image]].filter((image) => image !== undefined)
+        : []
+      : source.attachments;
+    if (!command && !text && !attachments.length) {
       trace("receive-drop", { event, reason: "empty-content", content: source.content.length });
       return "";
     }
@@ -121,28 +128,10 @@ export async function runConnector(
     if (!decision) return "No policy authorizes this invocation.";
     if (decision.settings.handle !== handle) throw new Error("Route selected another agent's Discord connection");
     if (!state.begin(input.event.id)) return "This event was already handled; it was not repeated.";
-    const budget = { messages: 0 };
+    const budget: DeliveryBudget = { messages: 0, outputs: new Map() };
     try {
-      if (!command && !input.event.dm && !input.event.mentioned) {
-        const config = {
-          ...(decision.settings.config as Record<string, unknown>),
-          conversation: input.resource.conversation,
-          request: input.event.id,
-        };
-        await host.invoke(
-          { ...decision, settings: { ...decision.settings, config } },
-          input,
-          new TextEncoder().encode(
-            JSON.stringify([{ key: source.id, author: input.subject.handle, at: source.timestamp, text }]),
-          ),
-          undefined,
-          host.signal,
-          [],
-          "append",
-        );
-        return "";
-      }
-      if (!command && decision.route === "channel" && !input.resource.parent) {
+      const passive = !command && !input.event.dm && !input.event.mentioned;
+      if (!command && !passive && decision.route === "channel" && !input.resource.parent) {
         await host.authorize(decision, input, { kind: "thread", channel }, host.signal);
         const original = await api.channels.getMessage(channel, source.id, { signal: host.signal });
         const parent = channel;
@@ -168,83 +157,121 @@ export async function runConnector(
         state.overlays.delete(identity);
         return "Personal settings reset. History is unchanged.";
       }
-      const overrides = command && source.data.name === "agent"
-        ? Object.fromEntries(Object.entries(args).filter(([name]) => !["prompt", "policy"].includes(name)))
-        : {};
-      const overlay = state.overlays.get(identity) ?? {};
-      const merged = { ...overlay, ...overrides };
-      if ("from" in overrides) delete merged.path;
-      if ("path" in overrides) delete merged.from;
-      const config = configure(discovery, decision.settings.config, merged);
-      Object.assign(config, {
-        conversation: input.resource.conversation,
-        request: input.event.id,
-        operation: command && source.data.name !== "agent" ? source.data.name : "submit",
-        arguments: {},
-      });
-      if (command && source.data.name !== "agent") {
-        const arguments_: Record<string, unknown> = { ...args };
-        if (typeof arguments_.node === "string") {
-          if (!/^-?\d+:\d+$/.test(arguments_.node)) throw new Error("Subtree addresses are event:slot");
-          arguments_.node = arguments_.node.split(":").map(Number);
+      let selected = decision;
+      let body = text;
+      if (passive && (!discovery.intake || !text)) return "";
+      if (discovery.intake) {
+        const { invocation_ms, web_ms } = selected.settings.limits;
+        const signal = AbortSignal.any([host.signal, AbortSignal.timeout(invocation_ms || web_ms)]);
+        const overrides = command && source.data.name === "agent"
+          ? Object.fromEntries(Object.entries(args).filter(([name]) => !["prompt", "policy", "image"].includes(name)))
+          : {};
+        const at = "timestamp" in source
+          ? source.timestamp
+          : new Date(Number((BigInt(source.id) >> 22n) + 1420070400000n)).toISOString();
+        const images: { type: string; data: string }[] = [];
+        if (!passive && attachments.length) {
+          await host.authorize(decision, input, { kind: "configure" }, signal);
+          let bytes = 0;
+          for (const attachment of attachments) {
+            const type = attachment.content_type;
+            if (!type || !["image/png", "image/jpeg", "image/webp"].includes(type)) {
+              throw new Error("Unsupported attachment type");
+            }
+            if (bytes + attachment.size > discovery.intake.image_bytes) {
+              throw new Error("Image input exceeds byte limit");
+            }
+            const response = await fetch(attachment.url, { redirect: "error", signal });
+            if (!response.ok || !response.body) throw new Error(`Discord attachment: HTTP ${response.status}`);
+            const chunks: Uint8Array[] = [];
+            for await (const chunk of response.body) {
+              bytes += chunk.length;
+              if (bytes > discovery.intake.image_bytes) throw new Error("Image input exceeds byte limit");
+              chunks.push(chunk);
+            }
+            images.push({ type, data: Buffer.concat(chunks).toString("base64") });
+          }
         }
-        if (arguments_.reference !== undefined) arguments_.point = arguments_.reference;
-        config.arguments = arguments_;
-      }
-      let selected = { ...decision, settings: { ...decision.settings, config } };
-      await host.authorize(selected, input, { kind: "configure" }, host.signal);
-      if (command && source.data.name === "agent" && !text) {
-        state.overlays.set(identity, merged);
-        return "Personal settings updated. No invocation was started.";
-      }
-      if (config.operation === "submit" && !config.temporary) {
-        const position = await host.invoke(
-          selected,
-          input,
-          new Uint8Array(),
-          undefined,
-          host.signal,
-          [],
-          "position",
-        ) as { source: string | null; path: number };
-        config.path = position.path;
-        trace("receive-position", { event, path: position.path, source: position.source });
-        delete config.from;
-        const caught = [];
-        let before = source.id;
-        for (;;) {
-          const messages = await api.channels.getMessages(channel, { before, limit: 100 }, { signal: host.signal });
-          for (const message of messages) {
-            if (position.source && BigInt(message.id) <= BigInt(position.source)) continue;
-            if (message.author.id !== credential.bot && message.content) {
-              caught.push({
-                key: message.id,
-                author: `discord:user:${message.author.id}`,
-                at: message.timestamp,
-                text: message.content,
-              });
+        const prepared = Prepared.parse(
+          await host.call(decision, input, "configure", "prepare", [
+            decision.settings.config,
+            input,
+            state.overlays.get(identity) ?? {},
+            overrides,
+            { key: source.id, at, text, images, passive, policy: decision.policy },
+          ], signal),
+        );
+        selected = { ...decision, settings: { ...decision.settings, config: prepared.config } };
+        await host.authorize(selected, input, { kind: "configure" }, signal);
+        if (passive) {
+          if (prepared.history) {
+            await host.call(selected, input, "append", "append", [prepared.config, {
+              records: [{ key: source.id, author: input.subject.handle, at, text }],
+            }], signal);
+          }
+          return "";
+        }
+        if (command && source.data.name === "agent" && !text && !images.length) {
+          state.overlays.set(identity, prepared.options);
+          return "Personal settings updated. No invocation was started.";
+        }
+        body = JSON.stringify(prepared.input);
+        if (prepared.history) {
+          const upper = BigInt(source.id) - 1n;
+          for (;;) {
+            const { config, through } = Position.parse(
+              await host.call(
+                selected,
+                input,
+                "position",
+                "position",
+                selected.settings.config,
+                signal,
+              ),
+            );
+            selected.settings.config = config;
+            trace("receive-position", { event, through });
+            const lower = through === null ? null : BigInt(through);
+            if (lower !== null && lower >= upper) break;
+            const caught: { key: string; author: string; at: string; text: string }[] = [];
+            let scanned = 0;
+            if (lower !== null) await host.authorize(selected, input, { kind: "history", channel }, signal);
+            for (let before = source.id; lower !== null && BigInt(before) > lower;) {
+              trace("receive-history-page", { event, channel, before, scanned });
+              const page = await api.channels.getMessages(channel, { before, limit: 100 }, { signal });
+              let oldest = BigInt(before);
+              for (const message of page) {
+                const id = BigInt(message.id);
+                if (id < oldest) oldest = id;
+                if (id <= lower || id > upper) continue;
+                if (++scanned > discovery.intake.max_records) throw new Error("Discord catch-up exceeds record limit");
+                if (message.author.id !== credential.bot && message.content) {
+                  caught.push({
+                    key: message.id,
+                    author: `discord:user:${message.author.id}`,
+                    at: message.timestamp,
+                    text: message.content,
+                  });
+                }
+              }
+              if (page.length < 100 || oldest <= lower) break;
+              if (oldest >= BigInt(before)) throw new Error("Discord history cursor did not advance");
+              before = oldest.toString();
+            }
+            caught.sort((a, b) => BigInt(a.key) < BigInt(b.key) ? -1 : 1);
+            trace("receive-history", { event, scanned, records: caught.length });
+            try {
+              await host.call(selected, input, "append", "append", [config, {
+                records: caught,
+                scan: { after: through, through: upper.toString() },
+              }], signal);
+              break;
+            } catch (error) {
+              if (diagnostic(error).code !== "HistoryMoved") throw error;
             }
           }
-          if (
-            !messages.length || messages.length < 100 ||
-            position.source && messages.some((message) => BigInt(message.id) <= BigInt(position.source!))
-          ) break;
-          before = messages.at(-1)!.id;
         }
-        caught.sort((a, b) => BigInt(a.key) < BigInt(b.key) ? -1 : 1);
-        for (let offset = 0; offset < caught.length; offset += 100) {
-          await host.invoke(
-            selected,
-            input,
-            new TextEncoder().encode(JSON.stringify(caught.slice(offset, offset + 100))),
-            undefined,
-            host.signal,
-            [],
-            "append",
-          );
-        }
-        selected = { ...selected, settings: { ...selected.settings, config: { ...config } } };
-      }
+      } else if (attachments.length) throw new Error("Agent does not accept attachments");
       let typing: AbortController | undefined;
       let activity = Promise.resolve();
       const emit = async (output: unknown, signal: AbortSignal) => {
@@ -281,25 +308,11 @@ export async function runConnector(
         );
       };
       try {
-        const body = config.input === "json" && config.operation === "submit"
-          ? JSON.parse(text)
-          : { [config.input === "code" && config.operation === "submit" ? "code" : "text"]: text };
-        Object.assign(body, {
-          source: { key: source.id },
-          at: "timestamp" in source ? source.timestamp : new Date().toISOString(),
-        });
-        selected.settings.config = { ...config, input: "json" };
-        trace("invoke-start", {
-          event,
-          operation: config.operation,
-          path: config.path ?? null,
-          from: config.from ?? null,
-          mode: config.input,
-        });
+        trace("invoke-start", { event });
         const result = await host.invoke(
           selected,
           input,
-          new TextEncoder().encode(JSON.stringify(body)),
+          new TextEncoder().encode(body),
           emit,
         );
         trace("invoke-end", {
@@ -347,6 +360,8 @@ export async function runConnector(
         console.error(formatDiagnostic(diagnostic(deliveryError)));
       }
       return "";
+    } finally {
+      state.end(input.event.id);
     }
   };
   gateway.on(WebSocketShardEvents.Dispatch, async (packet, shardId) => {

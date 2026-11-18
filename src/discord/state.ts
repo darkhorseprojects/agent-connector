@@ -2,22 +2,26 @@ import type { API } from "@discordjs/core/http-only";
 import type { Limits } from "../config.ts";
 import { type Delivery, formatOutput, Output, splitDiscordMessages } from "./format.ts";
 
+export type DeliveryBudget = { messages: number; outputs: Map<string, { id: string; content: string }> };
+
 export class DiscordState {
   readonly #requests = new Set<string>();
   readonly #channels = new Map<string, Promise<void>>();
-  readonly #outputs = new Map<string, { id: string; content: string }>();
   readonly overlays = new Map<string, Record<string, unknown>>();
   begin(request: string) {
     if (this.#requests.has(request)) return false;
     this.#requests.add(request);
     return true;
   }
+  end(request: string) {
+    this.#requests.delete(request);
+  }
   async send(
     api: API,
     channel: string,
     value: unknown,
     limits: Limits,
-    budget: { messages: number },
+    budget: DeliveryBudget,
     authorize: () => Promise<void>,
     signal: AbortSignal,
   ) {
@@ -32,7 +36,7 @@ export class DiscordState {
     this.#channels.set(channel, turn.promise);
     await previous;
     try {
-      const target = output.id && this.#outputs.get(`${channel}:${output.id}`);
+      const target = output.id && budget.outputs.get(output.id);
       if (output.type === "metadata" && target && target.content.length + text.length + 1 <= 2000) {
         await authorize();
         await api.channels.editMessage(channel, target.id, {
@@ -49,9 +53,7 @@ export class DiscordState {
         signal.throwIfAborted();
         await authorize();
         budget.messages++;
-        const reply = output.type === "metadata"
-          ? target
-          : output.reply && this.#outputs.get(`${channel}:${output.reply}`);
+        const reply = output.type === "metadata" ? target : output.reply && budget.outputs.get(output.reply);
         const delivered = await api.channels.createMessage(channel, {
           message_reference: index === 0 && reply ? { message_id: reply.id, fail_if_not_exists: false } : undefined,
           content: message.content,
@@ -64,7 +66,7 @@ export class DiscordState {
             : undefined,
           allowed_mentions: { parse: [], replied_user: false },
         }, { signal });
-        if (output.id) this.#outputs.set(`${channel}:${output.id}`, { id: delivered.id, content: message.content });
+        if (output.id) budget.outputs.set(output.id, { id: delivered.id, content: message.content });
       }
     } finally {
       turn.resolve();

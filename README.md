@@ -9,9 +9,10 @@ routing and authorization. PA owns framing, correlation and connection failure; 
 deno task install
 ```
 
-Deno compiles and installs a standalone `agc` executable with the existing lock. `DENO_INSTALL_ROOT` selects the install
-root. Native build artifacts are an alternative; installed executables do not need Deno or the source checkout. Runtime
-requires Janet, the agent's dependencies, OPA and a platform keyring. AGC does not install agents or manage services.
+For a source build, keep the matching Portable Agents checkout alongside this repository. Deno compiles and installs a
+standalone `agc` executable with the existing lock. `DENO_INSTALL_ROOT` selects the install root. Native build artifacts
+are an alternative; installed executables do not need Deno or the source checkout. Runtime requires Janet, the agent's
+dependencies, OPA and a platform keyring. AGC does not install agents or manage services.
 
 Each agent directory owns `ac.json` and its Rego, conventionally `ac.rego`. Deployment JSON contains `opa`, `revision`,
 `policies`, and `routes` (`members`, `channels`, `guilds`). Policies in one directory identify the same stable agent
@@ -30,8 +31,9 @@ to logs and authorized Discord replies. Child stderr is always forwarded.
 
 The host launches the Janet entry point, which imports PA. Discovery is an ordinary `describe` call; PA does not inspect
 its result. Discovery supplies command descriptors, option schema paths and import requirements, not authorization.
-`/agent` options derive from the paths exposed by the agent's Discord import. Options are schema-validated and checked
-against current policy bounds. Source-owned read and memory commands remain distinct operations.
+`/agent` options derive from the paths exposed by the agent's Discord import. AGC passes the source event and raw
+options to agents that advertise intake; agents prepare and validate their own invocation configuration. OPA checks
+effective settings. Other agents receive prompt bytes and opaque policy configuration directly.
 
 Option-only `/agent` calls update RAM settings without invoking the agent or writing its database. Overlay identity is
 agent + policy + participant + conversation. Prompt-bearing calls combine the overlay with one-shot options. `/reset`
@@ -53,7 +55,7 @@ Settings contain:
 
 Policies for the same handle agree on runtime executable settings. Imports belong in agent configuration, not under
 `janet`. Rego owns authorization; discovery and command registration cannot grant it. A source schema does not replace
-policy bounds. Zinc's example keeps resource/world/provider grants fixed and bounds model rounds/context settings.
+policy bounds.
 
 Discord facts contain the authenticated namespaced user, current member roles, application, channel, parent, guild,
 conversation and source event ID. Roles are fetched before selection and refreshed before actions. Thread placement is
@@ -62,12 +64,10 @@ that directory's agent handle. Bot/webhook loop exclusions remain connector beha
 
 ## Imports
 
-Effective imports come from source-owned discovery. For Zinc, declarations live under `config.vm.user.imports` and
-`config.vm.agent.imports`. Discord accepts `true` or an object such as
-`{ "options": ["chat.model", "from", "memory"] }`; an empty object also enables it. Exa and TinyFish are booleans. A
-named peer supplies `policy` and `documentation` and exposes `alias/invoke` with UTF-8 text input. The target policy
-must authorize the calling agent. Peer actions are authored by that agent, not by impersonating the original user;
-recursive host invocation cycles are rejected.
+Effective imports come from source-owned discovery. Discord accepts `true` or a list of option paths in an `options`
+object. Exa and TinyFish are booleans. A named peer supplies `policy` and `documentation` and exposes `alias/invoke`
+with UTF-8 text input. The target policy must authorize the calling agent. Peer actions are authored by that agent, not
+by impersonating the original user; recursive host invocation cycles are rejected.
 
 Discord actions use platform permissions and default to the authorized conversation when no channel is supplied. OPA may
 restrict method, parameters and destination on every action. `output` is private caller-supplied plumbing, not a VM
@@ -84,23 +84,27 @@ not authority. Invocations for one process overlap. Busy-path queuing belongs to
 Cancellation denies that invocation's subsequent actions without killing unrelated roots. Connection failure rejects
 unresolved calls. Uncertain actions are not automatically retried.
 
-Catch-up asks the agent for its committed source position, reads later Discord messages, preserves source keys/authors/
-timestamps/text, and appends evidence before invocation. Unaddressed authorized channel messages append evidence without
-starting an inquiry. The agent owns idempotence and the durable cursor; AGC owns no persistent intake ledger. Temporary
-invocations do not perform durable catch-up. Imported authority and delivery receipts are never serialized into running
-agent state.
+Opt-in intake uses `prepare` → `position` → `append` → `invoke`. The agent selects whether to catch up and returns its
+own opaque config. AGC fetches only the authorized Discord interval between the committed cursor and the trigger. The
+scan has a deadline and a record limit. No cursor means no historical GET on first contact. A completed scan commits
+oldest-first records and its coverage together; on `HistoryMoved`, AGC re-reads the cursor. Unaddressed messages can
+append evidence without advancing coverage or invoking the agent. AGC owns no queue or persistent intake ledger.
 
-The supplied output function accepts typed records with `text`, optional `id`, `reply`, `language`, and `footer`.
-Reasoning is quoted, responses are Markdown, tool calls/results are fenced, and omitted result language remains
-unlabeled. Diagnostics use `type: "diagnostic"` and always have an unlabeled code block. Janet sources use `clojure`.
-Results reply to the corresponding script message while its RAM mapping exists. Metadata uses `-#` and attaches to the
-final delivered fragment when possible. Markdown is split for Discord or attached when indivisible. There is no
-token-preview journal or second publication channel.
+At `run` startup, AGC supplies enabled local deployment grants to intake-capable agents. These grants do not carry
+connector imports or delivery authority. For deployments upgrading to intake, authorize `history` reads for the selected
+channel in Rego and replace the agent and connector together.
+
+The supplied output function accepts typed records with `text`, optional `id`, `reply`, `language`, and
+`footer: { start, result, status }`. Reasoning is quoted, responses are Markdown, tool calls/results are fenced, and
+omitted result language remains unlabeled. Diagnostics use `type: "diagnostic"` and always have an unlabeled code block.
+Janet sources use `clojure`. Results reply to the corresponding script message while its RAM mapping exists. Metadata
+uses `-#` and attaches to the final delivered fragment when possible. Markdown is split for Discord or attached when
+indivisible. There is no token-preview journal or second publication channel.
 
 Private activity output starts/stops typing according to actual execution, not intake or arbitrary chunks. Errors are
 logged and shown to authorized callers as diagnostics. Connector-generated diagnostics include stacks only with
 `--debug`. Policy checks apply to every delivery fragment and metadata edit.
 
-Delivery, overlays, thread receipts and output/message mappings are RAM-only. A missing receipt is not proof an action
-failed; AGC does not retry uncertain delivery or promise durable output after restart. Shutdown closes stdin, waits
-`stop_ms`, then kills an unresponsive process. AGC supplies no durable routing token or extra invocation context field.
+Delivery, overlays and output/message mappings are RAM-only. A missing receipt is not proof an action failed; AGC does
+not retry uncertain delivery or promise durable output after restart. Shutdown closes stdin, waits `stop_ms`, then kills
+an unresponsive process. AGC supplies no durable routing token or extra invocation context field.
