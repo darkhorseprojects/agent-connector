@@ -64,14 +64,11 @@ export async function discord(
       await api.channels.deleteMessage(channel, request.message, { signal });
       return true;
     }
-    case "add-reaction": {
-      const request = Message.extend({ emoji: Text }).parse(params);
-      await api.channels.addMessageReaction(channel, request.message, request.emoji, { signal });
-      return true;
-    }
+    case "add-reaction":
     case "remove-reaction": {
       const request = Message.extend({ emoji: Text }).parse(params);
-      await api.channels.deleteOwnMessageReaction(channel, request.message, request.emoji, { signal });
+      const reaction = method === "add-reaction" ? "addMessageReaction" : "deleteOwnMessageReaction";
+      await api.channels[reaction](channel, request.message, request.emoji, { signal });
       return true;
     }
     default:

@@ -8,7 +8,6 @@ import { Policy } from "./policy.ts";
 import { loadCredential } from "./credentials/discord.ts";
 import { webBindings, webRequest } from "./imports/web.ts";
 import { discord, discordBindings } from "./imports/discord.ts";
-import { invokeAgent } from "./imports/agents.ts";
 
 type Hosted = { settings: Settings; client: LiveAgent };
 type Binding = { documentation: string; invoke: (params: unknown, signal: AbortSignal) => Promise<unknown> };
@@ -143,15 +142,35 @@ export class Host {
       if (typeof peer === "boolean" || !("policy" in peer)) continue;
       bindings.set(`${alias}/invoke`, {
         documentation: peer.documentation,
-        invoke: (params, signal) =>
-          invokeAgent(
-            this,
-            peer.policy,
-            settings.handle,
-            z.string().parse(params),
+        invoke: async (params, signal) => {
+          const input = z.string().parse(params);
+          const source: Source = {
+            platform: "agent",
+            connector: null,
+            subject: { handle: settings.handle, roles: [] },
+            resource: {
+              application: null,
+              channel: null,
+              parent: null,
+              guild: null,
+              conversation: crypto.randomUUID(),
+            },
+            event: { id: crypto.randomUUID(), dm: false, mentioned: false, command: null },
+            requested_policy: peer.policy,
+          };
+          const decision = await this.policy.select(source, signal);
+          if (!decision || decision.policy !== peer.policy) {
+            throw new Error("Peer policy does not authorize this agent");
+          }
+          return await this.invoke(
+            decision,
+            source,
+            new TextEncoder().encode(input),
+            undefined,
             signal,
             [...chain, settings.handle],
-          ),
+          );
+        },
       });
     }
     if (emit) {
