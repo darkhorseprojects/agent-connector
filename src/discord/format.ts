@@ -1,29 +1,10 @@
 import { fromMarkdown } from "mdast-util-from-markdown";
-import type { Output } from "@darkhorseprojects/portable-agents";
-export { Output } from "@darkhorseprojects/portable-agents";
 
-export type Delivery = { content: string; file?: { name: string; text: string } };
 type Node = {
   type: string;
   position?: { start: { offset?: number }; end: { offset?: number } };
   children?: Node[];
 };
-
-export function formatOutput(output: Output): string {
-  let text = output.text;
-  if (output.type === "reasoning") text = text.split("\n").map((line) => `> ${line}`).join("\n");
-  if (output.type === "tool-call" || output.type === "tool-result" || output.type === "diagnostic") {
-    let length = 3;
-    for (const match of text.matchAll(/`+/g)) length = Math.max(length, match[0].length + 1);
-    const fence = "`".repeat(length);
-    text = `${fence}${output.type === "diagnostic" ? "" : output.language ?? ""}\n${text}\n${fence}`;
-  }
-  if (output.footer) {
-    text = text.replace(/(?:\r?\n)+$/, "");
-    text += `${text ? "\n" : ""}-# ${output.footer}`;
-  }
-  return text;
-}
 
 export function splitDiscordMessages(text: string, maximum: number) {
   const parts: string[] = [];

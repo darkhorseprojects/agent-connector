@@ -1,6 +1,14 @@
-import { Discovery, type LiveAgent, openAgent, Prepared } from "@darkhorseprojects/portable-agents";
+import {
+  AgentDescription,
+  type LiveAgent,
+  openAgent,
+  type Output,
+  Prepared,
+  type Schema,
+} from "@darkhorseprojects/portable-agents";
 import { API } from "@discordjs/core/http-only";
 import { REST } from "@discordjs/rest";
+import { setTimeout } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { context, type Decision, type Settings, type Source } from "./config.ts";
@@ -71,7 +79,7 @@ export class Host {
   }
   async describe(settings: Settings) {
     const started = performance.now();
-    const discovery = Discovery.parse(
+    const discovery = AgentDescription.parse(
       await this.open(settings).client.call(
         settings.handle,
         "describe",
@@ -85,7 +93,28 @@ export class Host {
       ms: Math.round(performance.now() - started),
       commands: discovery.commands.length,
     });
-    return discovery;
+    const discord = settings.imports.discord;
+    const options = Object.fromEntries(
+      (typeof discord === "object" && "options" in discord ? discord.options : []).map((path) => {
+        let field: Schema | boolean | undefined = discovery.configSchema;
+        for (const name of path.split(".")) {
+          if (
+            !["__proto__", "prototype", "constructor"].includes(name) && field && typeof field === "object" &&
+            field.type === "object" && field.properties &&
+            Object.hasOwn(field.properties, name)
+          ) field = field.properties[name];
+          else throw new Error(`Unknown config path: ${path}`);
+        }
+        if (
+          !field || typeof field !== "object" ||
+          (field.type !== "integer" && field.type !== "boolean" && field.type !== "string")
+        ) {
+          throw new Error(`Unsupported Discord option: ${path}`);
+        }
+        return [path, { ...field, type: field.type }] as const;
+      }),
+    );
+    return { ...discovery, options };
   }
   activate(settings: Settings, policy: string) {
     return this.open(settings).client.call(
@@ -115,7 +144,7 @@ export class Host {
     decision: Decision,
     source: Source,
     input: Uint8Array,
-    emit?: (output: unknown, signal: AbortSignal) => Promise<void> | void,
+    emit?: (output: Output, signal: AbortSignal) => Promise<void> | void,
     signal: AbortSignal = this.signal,
     chain: readonly string[] = [],
   ): Promise<unknown> {
@@ -133,8 +162,6 @@ export class Host {
         await this.call(decision, source, "configure", "prepare", [
           settings.config,
           context(source, decision.policy),
-          {},
-          {},
           {
             key: source.event.id,
             at: new Date().toISOString(),
@@ -165,7 +192,7 @@ export class Host {
         });
       }
     }
-    if (settings.imports.discord === true) {
+    if (settings.imports.discord) {
       for (const [method, documentation] of Object.entries(discordBindings)) {
         bindings.set(method, {
           documentation,
@@ -218,43 +245,67 @@ export class Host {
     if (emit) {
       bindings.set("output", {
         documentation:
-          '(output {:type "response" :text text}) publishes typed text; optional language and footer. Types: reasoning, response, tool-call, tool-result, diagnostic. Diagnostics use unlabeled code blocks. Returns nil.',
+          '(output {:type "text/plain" :data bytes :final true}) sends a chunk. Optional id and reply name published items. Wait for acknowledgement before continuing.',
         invoke: async (params, signal) => {
-          await emit(params, signal);
+          await emit(params as Output, signal);
           return null;
         },
       });
     }
-    const value = await hosted.client.invoke(
-      source.subject.handle,
-      input,
-      settings.config,
-      Object.fromEntries([...bindings].map(([name, binding]) => [name, binding.documentation])),
-      async (call, connection) => {
-        const binding = bindings.get(call.method);
-        if (!binding) throw new Error("Import is not granted");
-        const signal = AbortSignal.any([active, connection]);
-        const provider = call.method.split("/")[0];
-        const channel = provider === "discord"
-          ? z.record(z.string(), z.unknown()).parse(call.params).channel ?? source.resource.channel
-          : source.resource.channel;
-        await this.authorize(decision, source, {
-          kind: call.method === "output" ? "output" : "import",
-          provider,
-          method: call.method,
-          channel,
-          params: call.params,
-        }, signal);
-        return await binding.invoke(call.params, signal);
-      },
-      active,
-    );
-    trace("invoke", {
-      handle: settings.handle,
-      bytes: input.length,
-      ms: Math.round(performance.now() - started),
-    });
-    return value;
+    const stopTyping = new AbortController();
+    const typing = async () => {
+      if (source.platform !== "discord" || source.event.command && source.event.command.name !== "agent") return;
+      const signal = AbortSignal.any([active, stopTyping.signal]);
+      try {
+        await setTimeout(700, undefined, { signal });
+        while (!signal.aborted) {
+          const channel = source.resource.channel!;
+          await this.authorize(decision, source, { kind: "typing", channel }, signal);
+          await (await this.api(source.connector!)).channels.showTyping(channel, { signal });
+          await setTimeout(8000, undefined, { signal });
+        }
+      } catch (error) {
+        if (!signal.aborted) console.error(error);
+      }
+    };
+    const indicator = typing();
+    try {
+      const value = await hosted.client.invoke(
+        source.subject.handle,
+        input,
+        settings.config,
+        Object.fromEntries([...bindings].map(([name, binding]) => [name, binding.documentation])),
+        async (call, connection) => {
+          const binding = bindings.get(call.method);
+          if (!binding) throw new Error("Import is not granted");
+          const signal = AbortSignal.any([active, connection]);
+          const provider = call.method.split("/")[0];
+          const channel = provider === "discord"
+            ? z.record(z.string(), z.unknown()).parse(call.params).channel ?? source.resource.channel
+            : source.resource.channel;
+          await this.authorize(decision, source, {
+            kind: call.method === "output" ? "output" : "import",
+            provider,
+            method: call.method,
+            channel,
+            params: call.method === "output"
+              ? { ...call.params as Output, data: (call.params as Output).data.toBase64() }
+              : call.params,
+          }, signal);
+          return await binding.invoke(call.params, signal);
+        },
+        active,
+      );
+      trace("invoke", {
+        handle: settings.handle,
+        bytes: input.length,
+        ms: Math.round(performance.now() - started),
+      });
+      return value;
+    } finally {
+      stopTyping.abort();
+      await indicator;
+    }
   }
   async [Symbol.asyncDispose]() {
     this.#stop.abort();

@@ -11,9 +11,8 @@ export class AgentError extends RemoteError {
     super({ code, message, ...(detail ? { detail } : {}), ...(context ? { context } : {}) });
   }
 }
-export function formatDiagnostic(value: Diagnostic, debug = Deno.args.includes("--debug")): string {
+export function formatDiagnostic({ code, message, detail, context }: Diagnostic): string {
   return stripVTControlCharacters(
-    [`${value.code}: ${value.message}`, debug && value.detail, debug && value.context && JSON.stringify(value.context)]
-      .filter(Boolean).join("\n"),
+    [`${code}: ${message}`, detail, context && JSON.stringify(context)].filter(Boolean).join("\n"),
   );
 }

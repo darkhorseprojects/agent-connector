@@ -32,7 +32,14 @@ const Settings = z.strictObject({
     transport: z.strictObject({ "frame-bytes": Positive, "admission-seconds": z.number().positive() }),
   }),
   limits: Limits,
-  imports: z.record(Name, z.union([z.boolean(), PeerImport])).default({}),
+  imports: z.record(Name, z.union([z.boolean(), PeerImport, z.strictObject({ options: z.array(Text) })])).default({})
+    .refine(
+      (imports) =>
+        Object.entries(imports).every(([name, grant]) =>
+          typeof grant === "boolean" || (name === "discord" ? "options" in grant : "policy" in grant)
+        ),
+      "Only the Discord import accepts options",
+    ),
   config: z.unknown(),
 });
 export const Decision = z.strictObject({

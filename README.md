@@ -9,10 +9,10 @@ routing and authorization. PA owns framing, correlation and connection failure; 
 deno task install
 ```
 
-For a source build, keep the matching Portable Agents checkout alongside this repository. Deno compiles and installs a
-standalone `agc` executable with the existing lock. `DENO_INSTALL_ROOT` selects the install root. Native build artifacts
-are an alternative; installed executables do not need Deno or the source checkout. Runtime requires Janet, the agent's
-dependencies, OPA and a platform keyring. AGC does not install agents or manage services.
+Deno builds a standalone `agc` executable with the PA commit pinned in `deno.json` and the existing lock.
+`DENO_INSTALL_ROOT` selects the install root. Native build artifacts are an alternative; installed executables do not
+need Deno or the source checkout. Runtime requires Janet, the agent's dependencies, OPA and a platform keyring. AGC does
+not install agents or manage services.
 
 Each agent directory owns `ac.json` and its Rego, conventionally `ac.rego`. Deployment JSON contains `opa`, `revision`,
 `policies`, and `routes` (`members`, `channels`, `guilds`). Policies in one directory identify the same stable agent
@@ -26,12 +26,19 @@ agc run /path/to/agent
 
 `connect` stores the bot credential by handle and registers source-owned commands; `run` refreshes them. Neither
 installs or initializes the agent. There is no deployment command catalogue, public invocation CLI, service generator,
-or package manager. Keep handles stable across renames, moves and credential rotation. `--debug` adds diagnostic details
-to logs and authorized Discord replies. Child stderr is always forwarded.
+or package manager. Keep handles stable across renames, moves and credential rotation. Errors keep the agent's code,
+message, detail and context. AGC shows them to the authorized caller without requiring `--debug`. That flag enables
+connector tracing. Child stderr goes to the local log.
 
-PA serves agent methods. `describe` supplies commands and writable setting IDs, not authority. AGC projects those IDs to
-Discord option names and sends the original IDs to `prepare` with a normalized context. History support is independent.
-Invoke-only agents receive bytes and their opaque config.
+I choose which config fields people can change in the deployment:
+
+```json
+{ "imports": { "discord": { "options": ["chat.model", "summary.model", "rerank.model", "queue"] } } }
+```
+
+AGC looks up each path in the agent's `configSchema`. Discord displays `chat.model` as `chat-model`; policy and config
+keep the dotted name. `"discord": true` offers the import with no overrides. Neither form grants a binding inside the
+agent. An invoke-only agent receives bytes and its config.
 
 Option-only `/agent` calls update RAM settings without invoking the agent or writing its database. Overlay identity is
 agent + policy + participant + conversation. Prompt-bearing calls combine the overlay with one-shot options. `/reset`
@@ -96,16 +103,13 @@ At `run` startup, AGC supplies enabled local deployment grants to agents adverti
 carry connector imports or delivery authority. For deployments upgrading to intake, authorize `history` reads for the
 selected channel in Rego and replace the agent and connector together.
 
-The supplied output function accepts typed records with `text`, optional `id`, `reply`, `language`, and a display-ready
-`footer` string. Reasoning is quoted, responses are Markdown, tool calls/results are fenced, and omitted result language
-remains unlabeled. Diagnostics use `type: "diagnostic"` and always have an unlabeled code block. Janet sources use
-`clojure`. Results reply to the corresponding script message while its RAM mapping exists. Metadata uses `-#` and
-attaches to the final delivered fragment when possible. Markdown is split for Discord or attached when indivisible.
-There is no token-preview journal or second publication channel.
+AGC decodes `text/plain` and `text/markdown` across chunk boundaries and sends other MIME types as bounded attachments
+after the last chunk. It checks policy before each send and edit. A reply targets the first message posted for its
+parent in the same destination. If that message isn't in RAM, the reply is posted normally. Stable item IDs survive a
+restart; Discord message lookups do not.
 
-Private activity output starts/stops typing according to actual execution, not intake or arbitrary chunks. Errors are
-logged and shown to authorized callers as diagnostics. Connector-generated diagnostics include stacks only with
-`--debug`. Policy checks apply to every delivery fragment and metadata edit.
+Typing starts after a short delay during an authorized prompt invocation. Changing settings or inspecting a world
+doesn't start it.
 
 Delivery, overlays and output/message mappings are RAM-only. A missing receipt is not proof an action failed; AGC does
 not retry uncertain delivery or promise durable output after restart. Shutdown closes stdin, waits `stop_ms`, then kills

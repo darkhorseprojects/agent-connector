@@ -14,15 +14,16 @@ import { context, type Source } from "../config.ts";
 import { diagnostic, formatDiagnostic, trace } from "../process.ts";
 import { Position, Prepared } from "@darkhorseprojects/portable-agents";
 import type { Host } from "../host.ts";
-import { deriveThreadTitle, formatOutput, type Output } from "./format.ts";
-import { setTimeout } from "node:timers/promises";
-import { type DeliveryBudget, DiscordState } from "./state.ts";
+import { deriveThreadTitle } from "./format.ts";
+import type { registerCommand } from "./commands.ts";
+import { DiscordState } from "./state.ts";
+import { z } from "zod";
 
 export async function runConnector(
   handle: string,
   credential: DiscordCredential,
   host: Host,
-  commands: ReadonlySet<string>,
+  commands: Awaited<ReturnType<typeof registerCommand>>,
 ) {
   const api = await host.api(handle);
   const state = new DiscordState();
@@ -36,7 +37,7 @@ export async function runConnector(
   const receive = async (
     source: GatewayMessageCreateDispatchData | APIChatInputApplicationCommandInteraction,
     shardId: number,
-  ): Promise<string | Output> => {
+  ): Promise<string> => {
     const command = "token" in source;
     const event = `${command ? "interaction" : "message"}:${source.id}`;
     const started = performance.now();
@@ -56,7 +57,14 @@ export async function runConnector(
     const mention = new RegExp(`<@!?${credential.bot}>`);
     const args: Record<string, string | number | boolean> = command
       ? Object.fromEntries(
-        (source.data.options ?? []).flatMap((option) => "value" in option ? [[option.name, option.value]] : []),
+        (source.data.options ?? []).flatMap((option) =>
+          "value" in option
+            ? [[
+              source.data.name === "agent" ? commands.paths.get(option.name) ?? option.name : option.name,
+              option.value,
+            ]]
+            : []
+        ),
       )
       : {};
     const text = command
@@ -126,7 +134,7 @@ export async function runConnector(
     if (!decision) return "No policy authorizes this invocation.";
     if (decision.settings.handle !== handle) throw new Error("Route selected another agent's Discord connection");
     if (!state.begin(input.event.id)) return "This event was already handled; it was not repeated.";
-    const budget: DeliveryBudget = { messages: 0, outputs: new Map() };
+    const budget = { messages: 0 };
     try {
       const passive = !command && !input.event.dm && !input.event.mentioned;
       if (!command && !passive && decision.route === "channel" && !input.resource.parent) {
@@ -163,20 +171,31 @@ export async function runConnector(
       let selected = decision;
       let body = text;
       if (passive && (!discovery.intake || !text)) return "";
+      const settingsOnly = command && source.data.name === "agent" && !text && !attachments.length;
+      const overlay = { ...state.overlays.get(identity) };
+      if (command && source.data.name === "agent") {
+        for (const [path, value] of Object.entries(args)) {
+          if (!["prompt", "policy", "image"].includes(path)) overlay[path] = value;
+        }
+      }
+      if (Object.keys(overlay).length) {
+        const config = structuredClone(z.record(z.string(), z.unknown()).parse(selected.settings.config));
+        for (const [path, value] of Object.entries(overlay)) {
+          if (!Object.hasOwn(discovery.options, path)) throw new Error(`Setting is not exposed: ${path}`);
+          let target = config;
+          const names = path.split(".");
+          for (const name of names.slice(0, -1)) {
+            target[name] = z.record(z.string(), z.unknown()).parse(target[name] ?? {});
+            target = target[name] as typeof target;
+          }
+          target[names.at(-1)!] = z.fromJSONSchema(discovery.options[path])
+            .parse(value);
+        }
+        selected = { ...decision, settings: { ...decision.settings, config } };
+      }
       if (discovery.methods.includes("prepare")) {
         const { invocation_ms, web_ms } = selected.settings.limits;
         const signal = AbortSignal.any([host.signal, AbortSignal.timeout(invocation_ms || web_ms)]);
-        const overrides = command && source.data.name === "agent"
-          ? Object.fromEntries(
-            Object.entries(args).filter(([name]) => !["prompt", "policy", "image"].includes(name)).map(
-              ([name, value]) => {
-                const id = Object.keys(discovery.schema).find((p) => p.replaceAll(".", "-") === name);
-                if (!id) throw new Error(`Setting is not exposed: ${name}`);
-                return [id, value];
-              },
-            ),
-          )
-          : {};
         const at = "timestamp" in source
           ? source.timestamp
           : new Date(Number((BigInt(source.id) >> 22n) + 1420070400000n)).toISOString();
@@ -205,11 +224,9 @@ export async function runConnector(
           }
         }
         const prepared = Prepared.parse(
-          await host.call(decision, input, "configure", "prepare", [
-            decision.settings.config,
+          await host.call(selected, input, "configure", "prepare", [
+            selected.settings.config,
             context(input, decision.policy),
-            state.overlays.get(identity) ?? {},
-            overrides,
             { key: source.id, at, text, images, passive, policy: decision.policy },
           ], signal),
         );
@@ -223,12 +240,8 @@ export async function runConnector(
           }
           return "";
         }
-        if (command && source.data.name === "agent" && !text && !images.length) {
-          state.overlays.set(identity, prepared.options);
-          return "Personal settings updated. No invocation was started.";
-        }
         body = JSON.stringify(prepared.input);
-        if (prepared.history && discovery.intake) {
+        if (!settingsOnly && prepared.history && discovery.intake) {
           const upper = BigInt(source.id) - 1n;
           for (;;) {
             const { config, through } = Position.parse(
@@ -284,63 +297,39 @@ export async function runConnector(
           }
         }
       } else if (attachments.length) throw new Error("Agent does not accept attachments");
-      let typing: AbortController | undefined;
-      let activity = Promise.resolve();
-      const emit = async (output: unknown, signal: AbortSignal) => {
-        if (output && typeof output === "object" && "type" in output && output.type === "activity") {
-          if ("active" in output && output.active && !typing) {
-            const controller = new AbortController();
-            typing = controller;
-            activity = (async () => {
-              const active = AbortSignal.any([signal, controller.signal]);
-              try {
-                while (!active.aborted) {
-                  await host.authorize(selected, input, { kind: "typing", channel }, active);
-                  await api.channels.showTyping(channel, { signal: active });
-                  await setTimeout(8000, undefined, { signal: active });
-                }
-              } catch (error) {
-                if (!active.aborted) console.error(formatDiagnostic(diagnostic(error)));
-              }
-            })();
-          } else if (!("active" in output && output.active)) {
-            typing?.abort();
-            typing = undefined;
-          }
-          return;
-        }
-        await state.send(
-          api,
-          channel,
-          output,
-          selected.settings.limits,
-          budget,
-          () => host.authorize(selected, input, { kind: "output", channel }, signal),
-          signal,
+      if (settingsOnly) {
+        await host.authorize(selected, input, { kind: "configure" }, host.signal);
+        state.overlays.set(identity, overlay);
+        return "Personal settings updated. No invocation was started.";
+      }
+      const emit = state.delivery(
+        api,
+        channel,
+        selected.settings.limits,
+        (signal) => host.authorize(selected, input, { kind: "output", channel }, signal),
+        budget,
+      );
+      trace("invoke-start", { event });
+      const result = await host.invoke(
+        selected,
+        input,
+        new TextEncoder().encode(body),
+        emit,
+      );
+      trace("invoke-end", {
+        event,
+        ms: Math.round(performance.now() - started),
+        result: result === null ? null : typeof result,
+      });
+      if (result !== null) {
+        await emit(
+          {
+            type: "text/plain",
+            data: new TextEncoder().encode(typeof result === "string" ? result : JSON.stringify(result)),
+            final: true,
+          },
+          host.signal,
         );
-      };
-      try {
-        trace("invoke-start", { event });
-        const result = await host.invoke(
-          selected,
-          input,
-          new TextEncoder().encode(body),
-          emit,
-        );
-        trace("invoke-end", {
-          event,
-          ms: Math.round(performance.now() - started),
-          result: result === null ? null : typeof result,
-        });
-        if (result !== null) {
-          await emit(
-            { type: "response", text: typeof result === "string" ? result : JSON.stringify(result) },
-            host.signal,
-          );
-        }
-      } finally {
-        typing?.abort();
-        await activity;
       }
       return "Completed. Results were posted to the conversation.";
     } catch (error) {
@@ -352,19 +341,21 @@ export async function runConnector(
         ms: Math.round(performance.now() - started),
       });
       console.error(formatDiagnostic(failure));
-      const output: Output = { type: "diagnostic", text: formatDiagnostic(failure) };
-      if (command) return output;
+      const text = formatDiagnostic(failure);
+      if (command) {
+        await host.authorize(decision, input, { kind: "output", channel }, host.signal);
+        return text;
+      }
       const selected = decision;
       try {
-        await state.send(
+        const emit = state.delivery(
           api,
           channel,
-          output,
           selected.settings.limits,
+          (signal) => host.authorize(selected, input, { kind: "output", channel }, signal),
           budget,
-          () => host.authorize(selected, input, { kind: "output", channel }, host.signal),
-          host.signal,
         );
+        await emit({ type: "text/plain", data: new TextEncoder().encode(text), final: true }, host.signal);
       } catch (deliveryError) {
         console.error(formatDiagnostic(diagnostic(deliveryError)));
       }
@@ -413,7 +404,7 @@ export async function runConnector(
           const source = packet.d;
           if (
             source.type !== InteractionType.ApplicationCommand ||
-            source.data.type !== ApplicationCommandType.ChatInput || !commands.has(source.data.name)
+            source.data.type !== ApplicationCommandType.ChatInput || !commands.names.has(source.data.name)
           ) break;
           trace("discord-interaction", {
             id: source.id,
@@ -422,15 +413,14 @@ export async function runConnector(
             guild: source.guild_id ?? null,
           });
           await api.interactions.defer(source.id, source.token, { flags: MessageFlags.Ephemeral });
-          let content: string | Output;
+          let text: string;
           try {
-            content = await receive(source as APIChatInputApplicationCommandInteraction, shardId);
+            text = await receive(source as APIChatInputApplicationCommandInteraction, shardId);
           } catch (error) {
             const failure = diagnostic(error);
             console.error(formatDiagnostic(failure));
-            content = { type: "diagnostic", text: formatDiagnostic(failure) };
+            text = "The request could not be completed.";
           }
-          const text = typeof content === "string" ? content : formatOutput(content);
           await api.interactions.editReply(source.application_id, source.token, {
             content: text.length <= 2000 ? text : "",
             files: text.length > 2000

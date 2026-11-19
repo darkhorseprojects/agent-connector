@@ -439,6 +439,9 @@
       "integrity": "sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg=="
     }
   },
+  "remote": {
+    "https://raw.githubusercontent.com/darkhorseprojects/portable-agents/9bb77ca3b2bd1c00932d49b3027fa4c3d8daa57c/sdk/mod.ts": "e68cb2e082b331a201efb78fbdd484d1a098b0362729fe787a4ae0c654a2a359"
+  },
   "workspace": {
     "dependencies": [
       "jsr:@std/streams@1.2.0",
@@ -450,13 +453,6 @@
       "npm:jose@6.2.17",
       "npm:mdast-util-from-markdown@2.0.2",
       "npm:zod@4.6.7"
-    ],
-    "links": {
-      "jsr:@darkhorseprojects/portable-agents@0.2.0": {
-        "dependencies": [
-          "npm:zod@4.6.7"
-        ]
-      }
-    }
+    ]
   }
 }
