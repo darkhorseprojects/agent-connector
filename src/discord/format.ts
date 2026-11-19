@@ -1,5 +1,6 @@
 import { fromMarkdown } from "mdast-util-from-markdown";
-import { z } from "zod";
+import type { Output } from "@darkhorseprojects/portable-agents";
+export { Output } from "@darkhorseprojects/portable-agents";
 
 export type Delivery = { content: string; file?: { name: string; text: string } };
 type Node = {
@@ -8,19 +9,6 @@ type Node = {
   children?: Node[];
 };
 
-export const Output = z.object({
-  type: z.enum(["reasoning", "response", "tool-call", "tool-result", "diagnostic", "metadata"]),
-  text: z.string().refine((text) => text.isWellFormed()).default(""),
-  id: z.string().optional(),
-  reply: z.string().nullable().optional(),
-  language: z.string().regex(/^[a-z0-9_+-]*$/i).optional(),
-  footer: z.strictObject({
-    start: z.number().int(),
-    result: z.number().int(),
-    status: z.enum(["call", "ok", "error", "unknown", "cancelled"]),
-  }).optional(),
-});
-export type Output = z.infer<typeof Output>;
 export function formatOutput(output: Output): string {
   let text = output.text;
   if (output.type === "reasoning") text = text.split("\n").map((line) => `> ${line}`).join("\n");
@@ -32,8 +20,7 @@ export function formatOutput(output: Output): string {
   }
   if (output.footer) {
     text = text.replace(/(?:\r?\n)+$/, "");
-    const { start, result, status } = output.footer;
-    text += `${text ? "\n" : ""}-# #${start} → #${result} · ${status}`;
+    text += `${text ? "\n" : ""}-# ${output.footer}`;
   }
   return text;
 }

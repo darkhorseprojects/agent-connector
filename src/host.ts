@@ -1,9 +1,10 @@
+import { Discovery, type LiveAgent, openAgent, Prepared } from "@darkhorseprojects/portable-agents";
 import { API } from "@discordjs/core/http-only";
 import { REST } from "@discordjs/rest";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { type Decision, Discovery, Prepared, type Settings, type Source } from "./config.ts";
-import { type LiveAgent, openAgent, trace } from "./process.ts";
+import { context, type Decision, type Settings, type Source } from "./config.ts";
+import { trace } from "./process.ts";
 import { Policy } from "./policy.ts";
 import { loadCredential } from "./credentials/discord.ts";
 import { webBindings, webRequest } from "./imports/web.ts";
@@ -29,7 +30,7 @@ export class Host {
       }
       return existing;
     }
-    const client = openAgent(settings);
+    const client = openAgent(settings.handle, settings.janet);
     trace("agent-open", { handle: settings.handle, directory: settings.janet.directory });
     const hosted = { settings, client };
     this.#agents.set(settings.handle, hosted);
@@ -83,7 +84,6 @@ export class Host {
       handle: settings.handle,
       ms: Math.round(performance.now() - started),
       commands: discovery.commands.length,
-      imports: Object.keys(discovery.imports),
     });
     return discovery;
   }
@@ -128,12 +128,11 @@ export class Host {
       signal,
       ...(settings.limits.invocation_ms ? [AbortSignal.timeout(settings.limits.invocation_ms)] : []),
     ]);
-    const discovery = await this.describe(settings);
-    if (source.platform === "agent" && discovery.intake) {
+    if (source.platform === "agent" && (await this.describe(settings)).methods.includes("prepare")) {
       const prepared = Prepared.parse(
         await this.call(decision, source, "configure", "prepare", [
           settings.config,
-          source,
+          context(source, decision.policy),
           {},
           {},
           {
@@ -151,7 +150,7 @@ export class Host {
     await this.authorize(decision, source, { kind: "invoke" }, active);
     const bindings = new Map<string, Binding>();
     for (const provider of ["exa", "tinyfish"] as const) {
-      if (discovery.imports[provider] !== true) continue;
+      if (settings.imports[provider] !== true) continue;
       for (const [method, documentation] of Object.entries(webBindings[provider])) {
         bindings.set(method, {
           documentation,
@@ -166,7 +165,7 @@ export class Host {
         });
       }
     }
-    if (discovery.imports.discord) {
+    if (settings.imports.discord === true) {
       for (const [method, documentation] of Object.entries(discordBindings)) {
         bindings.set(method, {
           documentation,
@@ -181,7 +180,7 @@ export class Host {
         });
       }
     }
-    for (const [alias, peer] of Object.entries(discovery.imports)) {
+    for (const [alias, peer] of Object.entries(settings.imports)) {
       if (typeof peer === "boolean" || !("policy" in peer)) continue;
       bindings.set(`${alias}/invoke`, {
         documentation: peer.documentation,
@@ -226,14 +225,11 @@ export class Host {
         },
       });
     }
-    const value = await hosted.client.call(
+    const value = await hosted.client.invoke(
       source.subject.handle,
-      "invoke",
-      [
-        Buffer.from(input).toString("base64"),
-        settings.config,
-        Object.fromEntries([...bindings].map(([name, binding]) => [name, binding.documentation])),
-      ],
+      input,
+      settings.config,
+      Object.fromEntries([...bindings].map(([name, binding]) => [name, binding.documentation])),
       async (call, connection) => {
         const binding = bindings.get(call.method);
         if (!binding) throw new Error("Import is not granted");

@@ -1,15 +1,20 @@
 import { REST } from "@discordjs/rest";
-import type { Discovery } from "../config.ts";
+import type { Discovery } from "@darkhorseprojects/portable-agents";
 
 export function commands(discovery: Discovery) {
-  const discord = discovery.imports.discord;
-  const paths = !discord
-    ? []
-    : typeof discord === "object" && "options" in discord
-    ? discord.options ?? []
-    : Object.keys(discovery.schema);
+  const paths = Object.keys(discovery.schema);
+  if (new Set(["prompt", "policy", "image", ...paths.map((p) => p.replaceAll(".", "-"))]).size !== paths.length + 3) {
+    throw new Error("Conflicting Discord setting name");
+  }
+  if (discovery.commands.some((c) => c.name === "reset" || c.name === "agent")) {
+    throw new Error("Reserved Discord command name");
+  }
   const types = { string: 3, integer: 4, boolean: 5 };
-  return discovery.commands.map((command) => ({
+  return [...discovery.commands, { name: "agent", description: "Invoke or change personal settings", options: [] }, {
+    name: "reset",
+    description: "Discard personal settings",
+    options: [],
+  }].map((command) => ({
     name: command.name,
     description: command.description,
     contexts: [0, 1, 2],
@@ -44,6 +49,12 @@ export async function registerCommand(token: string, application: string, discov
   for (const discovery of discoveries) {
     for (const command of commands(discovery)) {
       const previous = catalogue.get(command.name);
+      for (const option of command.options) {
+        const existing = previous?.options.find((o) => o.name === option.name);
+        if (existing && JSON.stringify(existing) !== JSON.stringify(option)) {
+          throw new Error(`Conflicting /${command.name} option ${option.name}`);
+        }
+      }
       catalogue.set(command.name, {
         ...command,
         options: [...new Map(

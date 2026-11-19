@@ -10,28 +10,36 @@ async function main(): Promise<void> {
   const [command, ...args] = Deno.args.filter((value) => value !== "--debug");
   if (!command || ["help", "--help", "-h"].includes(command)) {
     console.log(
-      "Usage: agc login codex|exa|tinyfish\n       agc connect|run DIRECTORY\nReads DIRECTORY/ac.json. --debug includes diagnostic details in logs and authorized Discord replies.",
+      "Usage: agc login chatgpt DIRECTORY [PROFILE] | login exa|tinyfish\n       agc connect|run DIRECTORY\nReads DIRECTORY/ac.json. --debug includes diagnostic details in logs and authorized Discord replies.",
     );
     return;
   }
   if (["--version", "-V"].includes(command)) return console.log(manifest.version);
   if (command === "login") {
-    if (args.length !== 1 || !["codex", "exa", "tinyfish"].includes(args[0])) {
-      throw new Error("usage: agc login codex|exa|tinyfish");
-    }
-    if (args[0] === "codex") await (await import("./credentials/codex.ts")).loginCodex();
-    else {
+    if (args[0] === "chatgpt" && (args.length === 2 || args.length === 3)) {
+      const deployment = Deployment.parse(JSON.parse(await Deno.readTextFile(join(args[1], "ac.json"))));
+      await (await import("./credentials/chatgpt.ts")).chatgpt(
+        Object.values(deployment.policies)[0].handle,
+        args[2] ?? "default",
+        true,
+      );
+      console.log("ChatGPT plan connected.");
+    } else if (args.length === 1 && ["exa", "tinyfish"].includes(args[0])) {
       await (await keyring(args[0])).setPassword(await readSecret(`${args[0]} API key`));
       console.log(`Stored ${args[0]} API key in the platform keyring.`);
-    }
+    } else throw new Error("usage: agc login chatgpt DIRECTORY [PROFILE] | login exa|tinyfish");
     return;
   }
   if (command === "credential") {
-    if (args.length !== 1 || args[0] !== "codex") throw new Error("usage: agc credential codex");
-    const credential = await (await import("./credentials/codex.ts")).codexCredential();
-    console.log(
-      JSON.stringify({ Authorization: `Bearer ${credential.access}`, "ChatGPT-Account-Id": credential.account }),
+    if (args[0] !== "chatgpt" || ![3, 4].includes(args.length) || args.at(-1) !== "https://api.openai.com") {
+      throw new Error("ChatGPT credentials require the public OpenAI origin");
+    }
+    const access = await (await import("./credentials/chatgpt.ts")).chatgpt(
+      args[1],
+      args.length === 4 ? args[2] : "default",
+      false,
     );
+    console.log(JSON.stringify({ Authorization: `Bearer ${access}` }));
     return;
   }
   if (!["connect", "run"].includes(command) || args.length !== 1 || !args[0]) {
@@ -65,7 +73,11 @@ async function main(): Promise<void> {
     credential.application,
     discovery,
   );
-  await Promise.all(policies.map(([policy, settings], i) => discovery[i].intake && host.activate(settings, policy)));
+  await Promise.all(
+    policies.map(([policy, settings], i) =>
+      discovery[i].methods.includes("activate") && host.activate(settings, policy)
+    ),
+  );
   await (await import("./discord/gateway.ts")).runConnector(handle, credential, host, commands);
 }
 

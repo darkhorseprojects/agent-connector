@@ -10,15 +10,13 @@ import {
   MessageFlags,
 } from "discord-api-types/v10";
 import type { DiscordCredential } from "../credentials/discord.ts";
-import { Prepared, type Source } from "../config.ts";
+import { context, type Source } from "../config.ts";
 import { diagnostic, formatDiagnostic, trace } from "../process.ts";
-import { z } from "zod";
+import { Position, Prepared } from "@darkhorseprojects/portable-agents";
 import type { Host } from "../host.ts";
 import { deriveThreadTitle, formatOutput, type Output } from "./format.ts";
 import { setTimeout } from "node:timers/promises";
 import { type DeliveryBudget, DiscordState } from "./state.ts";
-
-const Position = z.strictObject({ config: z.json(), through: z.string().regex(/^\d+$/).nullable() });
 
 export async function runConnector(
   handle: string,
@@ -152,19 +150,32 @@ export async function runConnector(
         decision = selected;
       }
       const discovery = await host.describe(decision.settings);
+      if (
+        command && !["agent", "reset"].includes(source.data.name) &&
+        !discovery.commands.some((c) => c.name === source.data.name)
+      ) throw new Error("Command is not exposed by this policy");
       const identity = JSON.stringify([handle, decision.policy, member, input.resource.conversation]);
       if (command && source.data.name === "reset") {
+        await host.authorize(decision, input, { kind: "configure" }, host.signal);
         state.overlays.delete(identity);
         return "Personal settings reset. History is unchanged.";
       }
       let selected = decision;
       let body = text;
       if (passive && (!discovery.intake || !text)) return "";
-      if (discovery.intake) {
+      if (discovery.methods.includes("prepare")) {
         const { invocation_ms, web_ms } = selected.settings.limits;
         const signal = AbortSignal.any([host.signal, AbortSignal.timeout(invocation_ms || web_ms)]);
         const overrides = command && source.data.name === "agent"
-          ? Object.fromEntries(Object.entries(args).filter(([name]) => !["prompt", "policy", "image"].includes(name)))
+          ? Object.fromEntries(
+            Object.entries(args).filter(([name]) => !["prompt", "policy", "image"].includes(name)).map(
+              ([name, value]) => {
+                const id = Object.keys(discovery.schema).find((p) => p.replaceAll(".", "-") === name);
+                if (!id) throw new Error(`Setting is not exposed: ${name}`);
+                return [id, value];
+              },
+            ),
+          )
           : {};
         const at = "timestamp" in source
           ? source.timestamp
@@ -172,6 +183,7 @@ export async function runConnector(
         const images: { type: string; data: string }[] = [];
         if (!passive && attachments.length) {
           await host.authorize(decision, input, { kind: "configure" }, signal);
+          if (!discovery.intake) throw new Error("Agent does not accept images");
           let bytes = 0;
           for (const attachment of attachments) {
             const type = attachment.content_type;
@@ -195,7 +207,7 @@ export async function runConnector(
         const prepared = Prepared.parse(
           await host.call(decision, input, "configure", "prepare", [
             decision.settings.config,
-            input,
+            context(input, decision.policy),
             state.overlays.get(identity) ?? {},
             overrides,
             { key: source.id, at, text, images, passive, policy: decision.policy },
@@ -204,7 +216,7 @@ export async function runConnector(
         selected = { ...decision, settings: { ...decision.settings, config: prepared.config } };
         await host.authorize(selected, input, { kind: "configure" }, signal);
         if (passive) {
-          if (prepared.history) {
+          if (prepared.history && discovery.intake) {
             await host.call(selected, input, "append", "append", [prepared.config, {
               records: [{ key: source.id, author: input.subject.handle, at, text }],
             }], signal);
@@ -216,7 +228,7 @@ export async function runConnector(
           return "Personal settings updated. No invocation was started.";
         }
         body = JSON.stringify(prepared.input);
-        if (prepared.history) {
+        if (prepared.history && discovery.intake) {
           const upper = BigInt(source.id) - 1n;
           for (;;) {
             const { config, through } = Position.parse(
@@ -225,7 +237,7 @@ export async function runConnector(
                 input,
                 "position",
                 "position",
-                selected.settings.config,
+                [selected.settings.config],
                 signal,
               ),
             );
@@ -321,11 +333,8 @@ export async function runConnector(
           result: result === null ? null : typeof result,
         });
         if (result !== null) {
-          const value = result as { language?: string; text?: string };
           await emit(
-            value.language && value.text
-              ? { type: "tool-result", ...value }
-              : { type: "response", text: typeof result === "string" ? result : JSON.stringify(result) },
+            { type: "response", text: typeof result === "string" ? result : JSON.stringify(result) },
             host.signal,
           );
         }

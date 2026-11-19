@@ -7,6 +7,7 @@
     "npm:@discordjs/ws@2.0.3": "2.0.3",
     "npm:@napi-rs/keyring@2.1.0": "2.1.0",
     "npm:discord-api-types@0.38.53": "0.38.53",
+    "npm:jose@6.2.17": "6.2.17",
     "npm:mdast-util-from-markdown@2.0.2": "2.0.2",
     "npm:zod@4.6.7": "4.6.7"
   },
@@ -206,6 +207,9 @@
     },
     "discord-api-types@0.38.53": {
       "integrity": "sha512-HL1zz/UuZ+bbJjA/X8Kbxx9gk8v9rJAbTeWRNYKmIdjwJ7EovjlHgoJTxcLpATfNJ+AonOtMdy3Y5MVIJAAd/A=="
+    },
+    "jose@6.2.17": {
+      "integrity": "sha512-wOuK9V1yujQFH5S0ZWmLcDZN7+IKh9bUCC2ZPCf2HDlol3WWHy+PPyNjEI75FXRLMp3vDKQcupP59xhVU95hcg=="
     },
     "magic-bytes.js@1.13.1": {
       "integrity": "sha512-x5sn4UX2k5gCWlcfmoFwG4TPie8+dctESyqOBdhB5p6MsgWXdBKGmt9nXPObj/JI50TTL928lc5Yt1WntMn1bw=="
@@ -443,11 +447,16 @@
       "npm:@discordjs/ws@2.0.3",
       "npm:@napi-rs/keyring@2.1.0",
       "npm:discord-api-types@0.38.53",
+      "npm:jose@6.2.17",
       "npm:mdast-util-from-markdown@2.0.2",
       "npm:zod@4.6.7"
     ],
     "links": {
-      "jsr:@darkhorseprojects/portable-agents@0.2.0": {}
+      "jsr:@darkhorseprojects/portable-agents@0.2.0": {
+        "dependencies": [
+          "npm:zod@4.6.7"
+        ]
+      }
     }
   }
 }

@@ -32,6 +32,7 @@ const Settings = z.strictObject({
     transport: z.strictObject({ "frame-bytes": Positive, "admission-seconds": z.number().positive() }),
   }),
   limits: Limits,
+  imports: z.record(Name, z.union([z.boolean(), PeerImport])).default({}),
   config: z.unknown(),
 });
 export const Decision = z.strictObject({
@@ -61,29 +62,6 @@ export const Deployment = z.strictObject({
     }
   }
 });
-export const Field = z.strictObject({
-  type: z.enum(["string", "integer", "boolean"]),
-  description: Text,
-  minimum: z.number().optional(),
-  maximum: z.number().optional(),
-});
-export const Discovery = z.strictObject({
-  schema: z.record(Text, Field),
-  intake: z.strictObject({ max_records: Positive, image_bytes: z.number().int().nonnegative() }).optional(),
-  commands: z.array(z.strictObject({
-    name: Name,
-    description: Text.max(100),
-    options: z.array(Field.extend({ name: Name })).optional(),
-  })),
-  imports: z.record(Name, z.union([z.boolean(), z.strictObject({ options: z.array(Text).optional() }), PeerImport])),
-});
-export const Prepared = z.strictObject({
-  config: z.json(),
-  input: z.json(),
-  options: z.record(z.string(), z.json()),
-  history: z.boolean(),
-});
-export type Discovery = z.infer<typeof Discovery>;
 export type Deployment = z.infer<typeof Deployment>;
 export type Decision = z.infer<typeof Decision>;
 export type Settings = z.infer<typeof Settings>;
@@ -107,3 +85,13 @@ export type Source = {
   };
   requested_policy: string | null;
 };
+
+export function context(source: Source, policy: string) {
+  const { connector, resource: { conversation } } = source;
+  return {
+    conversation,
+    request: source.event.id,
+    scope: { authority: policy, connector, conversation },
+    command: source.event.command?.name === "agent" ? null : source.event.command,
+  };
+}

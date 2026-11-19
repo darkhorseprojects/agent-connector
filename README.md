@@ -29,11 +29,9 @@ installs or initializes the agent. There is no deployment command catalogue, pub
 or package manager. Keep handles stable across renames, moves and credential rotation. `--debug` adds diagnostic details
 to logs and authorized Discord replies. Child stderr is always forwarded.
 
-The host launches the Janet entry point, which imports PA. Discovery is an ordinary `describe` call; PA does not inspect
-its result. Discovery supplies command descriptors, option schema paths and import requirements, not authorization.
-`/agent` options derive from the paths exposed by the agent's Discord import. AGC passes the source event and raw
-options to agents that advertise intake; agents prepare and validate their own invocation configuration. OPA checks
-effective settings. Other agents receive prompt bytes and opaque policy configuration directly.
+PA serves agent methods. `describe` supplies commands and writable setting IDs, not authority. AGC projects those IDs to
+Discord option names and sends the original IDs to `prepare` with a normalized context. History support is independent.
+Invoke-only agents receive bytes and their opaque config.
 
 Option-only `/agent` calls update RAM settings without invoking the agent or writing its database. Overlay identity is
 agent + policy + participant + conversation. Prompt-bearing calls combine the overlay with one-shot options. `/reset`
@@ -53,9 +51,9 @@ Settings contain:
 - `config`: agent-owned JSON, with source-declared schema paths used for overrides.
 - Optional deployment-owned `disabled` flag.
 
-Policies for the same handle agree on runtime executable settings. Imports belong in agent configuration, not under
-`janet`. Rego owns authorization; discovery and command registration cannot grant it. A source schema does not replace
-policy bounds.
+Policies for the same handle agree on runtime executable settings. Host offerings belong under deployment `imports`,
+alongside `config`. Rego owns authorization; discovery and command registration cannot grant it. A source schema does
+not replace policy bounds.
 
 Discord facts contain the authenticated namespaced user, current member roles, application, channel, parent, guild,
 conversation and source event ID. Roles are fetched before selection and refreshed before actions. Thread placement is
@@ -64,17 +62,21 @@ that directory's agent handle. Bot/webhook loop exclusions remain connector beha
 
 ## Imports
 
-Effective imports come from source-owned discovery. Discord accepts `true` or a list of option paths in an `options`
-object. Exa and TinyFish are booleans. A named peer supplies `policy` and `documentation` and exposes `alias/invoke`
-with UTF-8 text input. The target policy must authorize the calling agent. Peer actions are authored by that agent, not
-by impersonating the original user; recursive host invocation cycles are rejected.
+The selected deployment offers Discord, Exa and TinyFish with boolean grants. A named peer supplies `policy` and
+`documentation` and exposes `alias/invoke` with UTF-8 text input. The target policy must authorize the calling agent.
+Peer actions are authored by that agent, not by impersonating the original user; recursive host invocation cycles are
+rejected.
 
 Discord actions use platform permissions and default to the authorized conversation when no channel is supplied. OPA may
 restrict method, parameters and destination on every action. `output` is private caller-supplied plumbing, not a VM
 import declaration.
 
-`agc login exa|tinyfish|codex` stores credentials. `agc credential codex` returns provider headers. Secrets are not
-stored in deployment JSON, Rego or import documentation.
+`agc login exa|tinyfish` stores the provider key. `agc login chatgpt DIRECTORY [PROFILE]` opens the system browser for
+OpenAI's public-client registration using the deployment handle and a stable local host ID. Approve plan usage in the
+desired workspace. Use separate profile labels for different registrations.
+`credential chatgpt HANDLE [PROFILE] https://api.openai.com` is a secret-bearing subprocess interface, not an
+interactive status command. Only its bearer header goes to the provider; refresh, ID tokens and issued client IDs stay
+in the platform keyring. Do not reuse legacy Codex credentials. Manage app permission and usage in ChatGPT Settings.
 
 ## Concurrency, catch-up and delivery
 
@@ -90,16 +92,16 @@ scan has a deadline and a record limit. No cursor means no historical GET on fir
 oldest-first records and its coverage together; on `HistoryMoved`, AGC re-reads the cursor. Unaddressed messages can
 append evidence without advancing coverage or invoking the agent. AGC owns no queue or persistent intake ledger.
 
-At `run` startup, AGC supplies enabled local deployment grants to intake-capable agents. These grants do not carry
-connector imports or delivery authority. For deployments upgrading to intake, authorize `history` reads for the selected
-channel in Rego and replace the agent and connector together.
+At `run` startup, AGC supplies enabled local deployment grants to agents advertising activation. These grants do not
+carry connector imports or delivery authority. For deployments upgrading to intake, authorize `history` reads for the
+selected channel in Rego and replace the agent and connector together.
 
-The supplied output function accepts typed records with `text`, optional `id`, `reply`, `language`, and
-`footer: { start, result, status }`. Reasoning is quoted, responses are Markdown, tool calls/results are fenced, and
-omitted result language remains unlabeled. Diagnostics use `type: "diagnostic"` and always have an unlabeled code block.
-Janet sources use `clojure`. Results reply to the corresponding script message while its RAM mapping exists. Metadata
-uses `-#` and attaches to the final delivered fragment when possible. Markdown is split for Discord or attached when
-indivisible. There is no token-preview journal or second publication channel.
+The supplied output function accepts typed records with `text`, optional `id`, `reply`, `language`, and a display-ready
+`footer` string. Reasoning is quoted, responses are Markdown, tool calls/results are fenced, and omitted result language
+remains unlabeled. Diagnostics use `type: "diagnostic"` and always have an unlabeled code block. Janet sources use
+`clojure`. Results reply to the corresponding script message while its RAM mapping exists. Metadata uses `-#` and
+attaches to the final delivered fragment when possible. Markdown is split for Discord or attached when indivisible.
+There is no token-preview journal or second publication channel.
 
 Private activity output starts/stops typing according to actual execution, not intake or arbitrary chunks. Errors are
 logged and shown to authorized callers as diagnostics. Connector-generated diagnostics include stacks only with

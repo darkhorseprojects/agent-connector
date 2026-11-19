@@ -36,6 +36,7 @@ distributions:
 - `@types/ws`
 - `@vladfrangu/async_event_emitter`
 - `discord-api-types`
+- `jose` (https://github.com/panva/jose)
 - `magic-bytes.js`
 - `undici`
 - `undici-types`
