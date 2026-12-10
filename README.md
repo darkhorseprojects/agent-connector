@@ -23,7 +23,7 @@ For the Zinc target, put these repositories alongside `agent-connector/` and use
 | [elu](https://github.com/darkhorseprojects/elu) | `6604461fd6e7021e3434135ac6cea89c469ae127` |
 | [elu-sqlite](https://github.com/darkhorseprojects/elu-sqlite) | `0b2e54e784f9c78e701cc9d370dabdd15a01f1d9` |
 | [portable-agents](https://github.com/darkhorseprojects/portable-agents) | `7ba9b4ca978bac75bd43bb363739991e9f643a55` |
-| [zinc](https://github.com/darkhorseprojects/zinc) | `32d9e29ef3c766916c1dd6cbde0e6b55672d6ec9` |
+| [zinc](https://github.com/darkhorseprojects/zinc) | `1d8452c19f7d1a3f83b16be5da85b1e25b6c1263` |
 
 Build Elu and the SQLite extension using their READMEs. The connector fetches the TypeScript SDK at the commit pinned in `deno.json`; the local `portable-agents/` checkout supplies Zinc's `pa.elu`.
 
