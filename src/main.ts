@@ -8,7 +8,7 @@ import { SyncStore } from "./sync.ts";
 async function main(): Promise<void> {
   const creds = new EnvCredentials();
 
-  const targetCmdRaw = creds.get("AGC_TARGET_CMD") ?? "elu --ext ../elu-sqlite/zig-out/lib/libelu_sqlite.so src/main.elu";
+  const targetCmdRaw = creds.get("AGC_TARGET_CMD") ?? "elu run";
   const targetCwd = creds.get("AGC_TARGET_CWD") ?? "../zinc";
   const targetCmd = splitCommand(targetCmdRaw);
   const syncDbPath = creds.get("AGC_SYNC_DB_PATH") ?? "./agc-sync.db";

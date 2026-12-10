@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "exports": "./src/main.ts",
   "imports": {
-    "@portable-agents/sdk": "https://raw.githubusercontent.com/darkhorseprojects/portable-agents/7ba9b4ca978bac75bd43bb363739991e9f643a55/sdk/mod.ts"
+    "@portable-agents/sdk": "https://raw.githubusercontent.com/darkhorseprojects/portable-agents/32dbcdc16313de005f42684740d63d7217845a9f/sdk/mod.ts"
   },
   "tasks": {
     "start": "deno run --allow-env --allow-net --allow-read --allow-write --allow-run src/main.ts",
