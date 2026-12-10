@@ -23,7 +23,7 @@ agc connect
 Run a single PA agent directly (for example an agent installed in `~/.agents/my-agent`):
 
 ```bash
-agc run --id my-agent --cwd ~/.agents/my-agent -- elu run
+agc run --id my-agent -- elu ~/.agents/my-agent/src/main.elu
 ```
 
 Or configure multiple targets, routes, and OPA policy in `<os-data-dir>/agc/config.json` and run:
@@ -38,8 +38,7 @@ agc run
   "default_target": "my-agent",
   "targets": {
     "my-agent": {
-      "command": ["elu", "run"],
-      "cwd": "/home/user/.agents/my-agent",
+      "command": ["elu", "/home/user/.agents/my-agent/src/main.elu"],
       "stop_ms": 5000
     }
   },

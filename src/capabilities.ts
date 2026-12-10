@@ -10,6 +10,7 @@ export type CapabilityContext = {
   actor?: string;
   channel?: string;
   guild?: string;
+  chunks: Array<{ item: string; media: Media; bytes: Uint8Array }>;
   emitChunk: (media: Media, bytes: Uint8Array, item?: string) => Promise<void>;
 };
 

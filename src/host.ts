@@ -1,21 +1,87 @@
 import {
-  ACCEPTED_MIME,
-  Assembler,
-  chunkMedia,
+  chunkBytes,
+  decodeBase64,
   encode,
-  formatError,
   frames,
-  isDiagnostic,
-  type AcceptedPayload,
-  type CompletedItem,
-  type Diagnostic,
   type Frame,
-  type FrameError,
   type Json,
   type Media,
 } from "@portable-agents/sdk";
 import type { CapabilityRegistry } from "./capabilities.ts";
 import type { Policy } from "./policy.ts";
+
+export function formatError(err: Json): string {
+  if (typeof err === "string") return err;
+  return JSON.stringify(err);
+}
+
+export type CompletedItem = {
+  id: number;
+  item: string;
+  media: Media;
+  bytes: Uint8Array;
+};
+
+class ChunkAssembler {
+  private readonly items = new Map<string, { id: number; item: string; media: Media; parts: Uint8Array[]; bytes: number }>();
+  private totalBytes = 0;
+
+  constructor(
+    private readonly maxItemBytes = 16 * 1024 * 1024,
+    private readonly maxTotalBytes = 64 * 1024 * 1024,
+  ) {}
+
+  push(frame: Extract<Frame, { type: "chunk" }>): CompletedItem | null {
+    const item = frame.item ?? "";
+    const key = `${frame.id}:${item}`;
+    const raw = decodeBase64(frame.data);
+    if (this.totalBytes + raw.length > this.maxTotalBytes) {
+      throw new Error("PA chunk assembler total limit exceeded");
+    }
+
+    let entry = this.items.get(key);
+    if (!entry) {
+      if (!frame.media) throw new Error("PA first chunk missing media metadata");
+      if (raw.length > this.maxItemBytes) throw new Error("PA chunk assembler item limit exceeded");
+      if (!frame.more) {
+        return { id: frame.id, item, media: frame.media, bytes: raw };
+      }
+      entry = { id: frame.id, item, media: frame.media, parts: [raw], bytes: raw.length };
+      this.items.set(key, entry);
+      this.totalBytes += raw.length;
+      return null;
+    }
+
+    if (entry.bytes + raw.length > this.maxItemBytes) {
+      throw new Error("PA chunk assembler item limit exceeded");
+    }
+    entry.parts.push(raw);
+    entry.bytes += raw.length;
+    this.totalBytes += raw.length;
+
+    if (frame.more) return null;
+
+    this.items.delete(key);
+    this.totalBytes -= entry.bytes;
+    const merged = new Uint8Array(entry.bytes);
+    let off = 0;
+    for (const p of entry.parts) {
+      merged.set(p, off);
+      off += p.length;
+    }
+    return { id: entry.id, item: entry.item, media: entry.media, bytes: merged };
+  }
+
+  dropCall(callId: number): void {
+    const prefix = `${callId}:`;
+    for (const [k, v] of this.items.entries()) {
+      if (k.startsWith(prefix)) {
+        this.totalBytes -= v.bytes;
+        this.items.delete(k);
+      }
+    }
+  }
+}
 
 export type CallMediaInput = {
   item?: string;
@@ -23,33 +89,23 @@ export type CallMediaInput = {
   bytes: Uint8Array;
 };
 
-export type CommandOptionSpec = {
-  name: string;
-  type: "string" | "integer" | "boolean";
-  description: string;
+export type JsonSchema = {
+  type?: string;
+  description?: string;
+  minimum?: number;
+  maximum?: number;
+  properties?: Record<string, JsonSchema>;
 };
 
 export type CommandSpec = {
-  name: string;
-  description: string;
-  options?: CommandOptionSpec[];
-};
-
-export type AgentDescription = {
-  name: string;
-  version?: string;
-  commands: CommandSpec[];
+  description?: string;
+  schema?: JsonSchema;
 };
 
 export class PaCallError extends Error {
-  readonly diagnostic?: Diagnostic;
-
-  constructor(readonly frameError: FrameError) {
+  constructor(readonly frameError: Json) {
     super(formatError(frameError));
     this.name = "PaCallError";
-    if (isDiagnostic(frameError)) {
-      this.diagnostic = frameError;
-    }
   }
 }
 
@@ -58,9 +114,7 @@ export type ActiveCallHooks = {
   channel?: string;
   guild?: string;
   allowedCapabilities: Set<string>;
-  onAccepted?: (payload: AcceptedPayload) => void | Promise<void>;
   onEmit?: (item: CompletedItem) => void | Promise<void>;
-  onPrivateChunk?: (item: CompletedItem) => void | Promise<void>;
   resolve: (value: Json | undefined) => void;
   reject: (err: Error) => void;
 };
@@ -68,15 +122,17 @@ export type ActiveCallHooks = {
 export type HostOptions = {
   id: string;
   command: string[];
-  cwd?: string;
   env?: Record<string, string>;
   allowedImports?: string[];
+  allowedOptions?: string[];
+  baseConfig?: Record<string, Json>;
   capabilities: CapabilityRegistry;
   policy: Policy;
   stopMs?: number;
   restartDelayMs?: number;
 };
 
+const textEncoder = new TextEncoder();
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 
 export class AgentHost {
@@ -85,7 +141,8 @@ export class AgentHost {
   private writeQueue: Promise<void> = Promise.resolve();
   private nextCallId = 1;
   private readonly activeCalls = new Map<number, ActiveCallHooks>();
-  private readonly assembler = new Assembler();
+  private readonly pendingCaps = new Map<number, { frame: Extract<Frame, { type: "call" }>; chunks: CompletedItem[] }>();
+  private readonly assembler = new ChunkAssembler();
   private stopping = false;
 
   constructor(readonly opts: HostOptions) {}
@@ -136,23 +193,89 @@ export class AgentHost {
     this.failAllCalls(new Error("agent host stopped"));
   }
 
-  async describe(timeoutMs = 5000): Promise<AgentDescription | null> {
+  async readSchema(timeoutMs = 5000): Promise<JsonSchema | null> {
+    if (this.opts.command.length === 0) return null;
+    const [cmd, ...args] = this.opts.command;
     try {
-      const res = await Promise.race([
-        this.call({ value: { op: "describe" }, imports: {} }),
-        new Promise<never>((_, rej) => setTimeout(() => rej(new Error("describe timeout")), timeoutMs)),
+      const proc = new Deno.Command(cmd, {
+        args: [...args, "--schema", "--json"],
+        env: this.opts.env,
+        stdin: "null",
+        stdout: "piped",
+        stderr: "null",
+      });
+      const out = await Promise.race([
+        proc.output(),
+        new Promise<never>((_, rej) => setTimeout(() => rej(new Error("schema timeout")), timeoutMs)),
       ]);
-      if (!res || typeof res !== "object" || Array.isArray(res)) return null;
-      const obj = res as Record<string, unknown>;
-      const commands = Array.isArray(obj.commands) ? obj.commands as CommandSpec[] : [];
-      return {
-        name: typeof obj.name === "string" ? obj.name : this.opts.id,
-        version: typeof obj.version === "string" ? obj.version : undefined,
-        commands,
-      };
+      if (!out.success) return null;
+      const parsed = JSON.parse(utf8Decoder.decode(out.stdout)) as Record<string, unknown>;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+      return parsed as JsonSchema;
     } catch {
       return null;
     }
+  }
+
+  async readCommands(timeoutMs = 5000): Promise<Record<string, CommandSpec> | null> {
+    if (this.opts.command.length === 0) return null;
+    const [cmd, ...args] = this.opts.command;
+    try {
+      const proc = new Deno.Command(cmd, {
+        args: [...args, "--commands", "--json"],
+        env: this.opts.env,
+        stdin: "null",
+        stdout: "piped",
+        stderr: "null",
+      });
+      const out = await Promise.race([
+        proc.output(),
+        new Promise<never>((_, rej) => setTimeout(() => rej(new Error("commands timeout")), timeoutMs)),
+      ]);
+      if (!out.success) return null;
+      const parsed = JSON.parse(utf8Decoder.decode(out.stdout)) as Record<string, unknown>;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+      return parsed as Record<string, CommandSpec>;
+    } catch {
+      return null;
+    }
+  }
+
+  async runCommand(
+    name: string,
+    flags: Record<string, string | number | boolean> = {},
+    timeoutMs = 15000,
+  ): Promise<string> {
+    if (this.opts.command.length === 0) {
+      throw new Error(`target '${this.opts.id}' has empty command`);
+    }
+    const [cmd, ...baseArgs] = this.opts.command;
+    const cliArgs = [...baseArgs, name];
+    for (const [k, v] of Object.entries(flags)) {
+      if (v === undefined || v === false) continue;
+      if (v === true) {
+        cliArgs.push(`--${k}`);
+      } else {
+        cliArgs.push(`--${k}`, String(v));
+      }
+    }
+    const proc = new Deno.Command(cmd, {
+      args: cliArgs,
+      env: this.opts.env,
+      stdin: "null",
+      stdout: "piped",
+      stderr: "piped",
+    });
+    const out = await Promise.race([
+      proc.output(),
+      new Promise<never>((_, rej) => setTimeout(() => rej(new Error(`command '${name}' timed out`)), timeoutMs)),
+    ]);
+    const stdout = utf8Decoder.decode(out.stdout).trim();
+    if (!out.success) {
+      const stderr = utf8Decoder.decode(out.stderr).trim();
+      throw new Error(stderr || stdout || `command '${name}' exited with code ${out.code}`);
+    }
+    return stdout || "ok";
   }
 
   async call(params: {
@@ -162,10 +285,8 @@ export class AgentHost {
     actor?: string;
     channel?: string;
     guild?: string;
-    onAccepted?: (payload: AcceptedPayload) => void | Promise<void>;
-    onEmit?: (item: CompletedItem) => void | Promise<void>;
-    onPrivateChunk?: (item: CompletedItem) => void | Promise<void>;
-  }): Promise<Json | undefined> {
+      onEmit?: (item: CompletedItem) => void | Promise<void>;
+    }): Promise<Json | undefined> {
     if (!this.writer) {
       throw new Error(`target agent '${this.opts.id}' is not running`);
     }
@@ -179,9 +300,7 @@ export class AgentHost {
         channel: params.channel,
         guild: params.guild,
         allowedCapabilities,
-        onAccepted: params.onAccepted,
         onEmit: params.onEmit,
-        onPrivateChunk: params.onPrivateChunk,
         resolve,
         reject,
       });
@@ -197,7 +316,7 @@ export class AgentHost {
 
     if (params.chunks) {
       for (const ch of params.chunks) {
-        for (const frame of chunkMedia(id, ch.media, ch.bytes, ch.item)) {
+        for (const frame of chunkBytes(id, ch.media, ch.bytes, ch.item)) {
           await this.sendFrame(frame);
         }
       }
@@ -213,7 +332,6 @@ export class AgentHost {
     const [cmd, ...args] = this.opts.command;
     const command = new Deno.Command(cmd, {
       args,
-      cwd: this.opts.cwd,
       env: this.opts.env,
       stdin: "piped",
       stdout: "piped",
@@ -266,19 +384,20 @@ export class AgentHost {
       const completed = this.assembler.push(frame);
       if (!completed) return;
 
+      const pendingCap = this.pendingCaps.get(completed.id);
+      if (pendingCap) {
+        pendingCap.chunks.push(completed);
+        if (completed.item === "") {
+          this.pendingCaps.delete(completed.id);
+          void this.dispatchCapabilityCall(pendingCap.frame, pendingCap.chunks);
+        }
+        return;
+      }
+
       const active = this.activeCalls.get(completed.id);
       if (!active) return;
 
-      if (completed.media.emit) {
-        if (active.onEmit) await active.onEmit(completed);
-      } else if (completed.media.mime === ACCEPTED_MIME) {
-        if (active.onAccepted) {
-          const payload = JSON.parse(utf8Decoder.decode(completed.bytes)) as AcceptedPayload;
-          await active.onAccepted(payload);
-        }
-      } else if (active.onPrivateChunk) {
-        await active.onPrivateChunk(completed);
-      }
+      if (active.onEmit) await active.onEmit(completed);
       return;
     }
 
@@ -296,7 +415,7 @@ export class AgentHost {
   }
 
   private async handleCapabilityCall(frame: Extract<Frame, { type: "call" }>): Promise<void> {
-    if (!frame.to) {
+    if (!frame.to || !Array.isArray(frame.to)) {
       await this.sendFrame({
         type: "end",
         id: frame.id,
@@ -304,7 +423,18 @@ export class AgentHost {
       });
       return;
     }
-    const [parentCallId, capName] = frame.to;
+    if (frame.value === undefined) {
+      this.pendingCaps.set(frame.id, { frame, chunks: [] });
+      return;
+    }
+    await this.dispatchCapabilityCall(frame, []);
+  }
+
+  private async dispatchCapabilityCall(
+    frame: Extract<Frame, { type: "call" }>,
+    chunks: CompletedItem[],
+  ): Promise<void> {
+    const [parentCallId, capName] = frame.to!;
     const parent = this.activeCalls.get(parentCallId);
     if (!parent) {
       await this.sendFrame({
@@ -334,8 +464,9 @@ export class AgentHost {
           actor: parent.actor,
           channel: parent.channel,
           guild: parent.guild,
+          chunks,
           emitChunk: async (media, bytes, item) => {
-            for (const chFrame of chunkMedia(frame.id, media, bytes, item)) {
+            for (const chFrame of chunkBytes(frame.id, media, bytes, item)) {
               await this.sendFrame(chFrame);
             }
           },
@@ -358,7 +489,7 @@ export class AgentHost {
   }
 
   private sendFrame(frame: Frame): Promise<void> {
-    const encoded = encode(frame);
+    const encoded = textEncoder.encode(encode(frame));
     const task = this.writeQueue.then(async () => {
       if (!this.writer) throw new Error("cannot write frame: target stdin closed");
       await this.writer.write(encoded);

@@ -7,6 +7,7 @@ Their own license terms apply.
 
 - Package: `@portable-agents/sdk`
 - License: AGPL-3.0-only
+- The SDK revision is pinned in `deno.json`.
 - Source: https://github.com/darkhorseprojects/portable-agents
 
 ## Deno standard library

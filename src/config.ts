@@ -1,12 +1,14 @@
 import { basename } from "node:path";
+import type { Json } from "@portable-agents/sdk";
 import { defaultConfigPath } from "./paths.ts";
 
 export type TargetConfig = {
   id: string;
   command: string[];
-  cwd?: string;
   env?: Record<string, string>;
   imports?: string[];
+  options?: string[];
+  config?: Record<string, Json>;
   stop_ms?: number;
   restart_delay_ms?: number;
 };
@@ -42,9 +44,12 @@ export function loadConfigFile(path?: string): AgcConfig | null {
       targets[id] = {
         id,
         command: t.command.map(String),
-        cwd: typeof t.cwd === "string" ? t.cwd : undefined,
         env: t.env && typeof t.env === "object" ? t.env : undefined,
         imports: Array.isArray(t.imports) ? t.imports.map(String) : undefined,
+        options: Array.isArray(t.options) ? t.options.map(String) : undefined,
+        config: t.config && typeof t.config === "object" && !Array.isArray(t.config)
+          ? t.config as Record<string, Json>
+          : undefined,
         stop_ms: typeof t.stop_ms === "number" ? t.stop_ms : 5000,
         restart_delay_ms: typeof t.restart_delay_ms === "number" ? t.restart_delay_ms : 2000,
       };
@@ -70,24 +75,21 @@ export function loadConfigFile(path?: string): AgcConfig | null {
 
 export function singleTargetConfig(opts: {
   id?: string;
-  cwd?: string;
   command: string[];
   opaUrl?: string;
   defaultPolicy?: string;
   restartDelayMs?: number;
   allowedChannels?: string[];
 }): AgcConfig {
-  const id = opts.id ?? (opts.cwd ? basename(opts.cwd) : basename(opts.command[0]));
+  const id = opts.id ?? basename(opts.command[0]);
   return {
     opa_url: opts.opaUrl,
-    default_policy: opts.defaultPolicy?.toLowerCase() === "deny" ? "deny" : "allow",
+    default_policy: opts.defaultPolicy === "deny" ? "deny" : "allow",
     default_target: id,
     targets: {
       [id]: {
         id,
         command: opts.command,
-        cwd: opts.cwd,
-        stop_ms: 5000,
         restart_delay_ms: opts.restartDelayMs ?? 2000,
       },
     },

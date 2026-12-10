@@ -22,17 +22,16 @@ const USAGE = `Usage:
   agc connect                                             Save & validate Discord bot token
   agc login <name>                                        Save a named secret/API key
   agc run [--config <file>]                               Run targets from config.json
-  agc run [--id <dest>] [--cwd <dir>] -- <command...>     Run a single target directly
+  agc run [--id <dest>] -- <command...>                   Run a single target directly
   agc [--version | --help]
 
 State and credentials live in <os-data-dir>/agc/ (override with AGC_DATA_DIR).
-Target command can also be supplied via AGC_TARGET_CMD, AGC_TARGET_CWD, AGC_TARGET_ID.`;
+Target command can also be supplied via AGC_TARGET_CMD, AGC_TARGET_ID.`;
 
 type ParsedRun = {
   subcmd: "run";
   config?: string;
   id?: string;
-  cwd?: string;
   cmd: string[];
 };
 
@@ -57,7 +56,6 @@ function parseCli(args: string[]): ParsedCli {
   let i = first === "run" ? 1 : 0;
   let config: string | undefined;
   let id: string | undefined;
-  let cwd: string | undefined;
   let cmd: string[] = [];
 
   while (i < args.length) {
@@ -71,15 +69,12 @@ function parseCli(args: string[]): ParsedCli {
     } else if (a === "--id" && i + 1 < args.length) {
       id = args[i + 1];
       i += 2;
-    } else if (a === "--cwd" && i + 1 < args.length) {
-      cwd = args[i + 1];
-      i += 2;
     } else {
       cmd = args.slice(i);
       break;
     }
   }
-  return { subcmd: "run", config, id, cwd, cmd };
+  return { subcmd: "run", config, id, cmd };
 }
 
 function resolveConfig(parsed: ParsedRun, creds: LocalCredentialStore): AgcConfig {
@@ -88,7 +83,6 @@ function resolveConfig(parsed: ParsedRun, creds: LocalCredentialStore): AgcConfi
     const allowed = allowedRaw.split(",").map((s) => s.trim()).filter(Boolean);
     return singleTargetConfig({
       id: parsed.id ?? creds.get("AGC_TARGET_ID"),
-      cwd: parsed.cwd ?? creds.get("AGC_TARGET_CWD"),
       command: parsed.cmd,
       opaUrl: creds.get("OPA_URL"),
       defaultPolicy: creds.get("AGC_DEFAULT_POLICY"),
@@ -106,7 +100,6 @@ function resolveConfig(parsed: ParsedRun, creds: LocalCredentialStore): AgcConfi
     const allowed = allowedRaw.split(",").map((s) => s.trim()).filter(Boolean);
     return singleTargetConfig({
       id: parsed.id ?? creds.get("AGC_TARGET_ID"),
-      cwd: parsed.cwd ?? creds.get("AGC_TARGET_CWD"),
       command: envCmd,
       opaUrl: creds.get("OPA_URL"),
       defaultPolicy: creds.get("AGC_DEFAULT_POLICY"),
@@ -171,7 +164,8 @@ async function main(): Promise<void> {
     const host = new AgentHost({
       id: target.id,
       command: target.command,
-      cwd: target.cwd,
+      allowedOptions: target.options,
+      baseConfig: target.config,
       env: target.env,
       allowedImports: target.imports,
       capabilities,
@@ -182,18 +176,21 @@ async function main(): Promise<void> {
     hosts.set(target.id, host);
   }
 
-  // Register peer-agent capabilities (peer:<targetId>) so targets can call authorized peers over PA.
+  // Register peer targets directly as PA imports (no separate proxy layer).
   for (const [peerId, peerHost] of hosts.entries()) {
+    const peerHandler = (value: import("@portable-agents/sdk").Json | undefined, ctx: import("./capabilities.ts").CapabilityContext) =>
+      peerHost.call({
+        value,
+        chunks: ctx.chunks.map((c) => ({ item: c.item || undefined, media: c.media, bytes: c.bytes })),
+        actor: ctx.actor,
+        channel: ctx.channel,
+        guild: ctx.guild,
+        onEmit: (item) => ctx.emitChunk(item.media, item.bytes, item.item || undefined),
+      });
     capabilities.register({
-      name: `peer:${peerId}`,
+      name: peerId,
       doc: `Invoke peer agent '${peerId}' over Portable Agents.`,
-      handler: (value, ctx) =>
-        peerHost.call({
-          value,
-          actor: ctx.actor,
-          channel: ctx.channel,
-          guild: ctx.guild,
-        }),
+      handler: peerHandler,
     });
   }
 
