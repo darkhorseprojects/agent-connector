@@ -3,10 +3,12 @@
   "version": "0.1.0",
   "exports": "./src/main.ts",
   "imports": {
-    "@portable-agents/sdk": "https://raw.githubusercontent.com/darkhorseprojects/portable-agents/32dbcdc16313de005f42684740d63d7217845a9f/sdk/mod.ts"
+    "@portable-agents/sdk": "https://raw.githubusercontent.com/darkhorseprojects/portable-agents/48f714a1d1e1cd7243d2b4e5bd1ac8829d4b8451/sdk/mod.ts"
   },
   "tasks": {
-    "start": "deno run --allow-env --allow-net --allow-read --allow-write --allow-run src/main.ts",
+    "start": "deno run --allow-env --allow-net --allow-read --allow-write --allow-run --allow-sys=homedir src/main.ts",
+    "install": "deno install --global --compile --force --name agc --config deno.json --lock=deno.lock --frozen-lockfile --allow-env --allow-net --allow-read --allow-write --allow-run --allow-sys=homedir src/main.ts",
+    "compile": "deno compile --frozen --allow-env --allow-net --allow-read --allow-write --allow-run --allow-sys=homedir --output dist/agc src/main.ts",
     "check": "deno check --frozen src/main.ts"
   },
   "compilerOptions": {

@@ -1,42 +1,70 @@
-# Agent Connector (`agent-connector`)
+# Agent Connector (`agc`)
 
-TypeScript (Deno) host process connecting external platforms (Discord Gateway + REST) to any Portable Agents (`pa`) target such as `zinc`.
+Host-side Discord Gateway & capability connector for any Portable Agents (PA) child process. `agc` owns routing, sync cursors, policy enforcement, Discord I/O, and capability execution (`route -> sync -> invoke -> perform`); it knows only PA.
 
-## Responsibilities
+## Install
 
-- **Process supervision (`src/host.ts`)**: Spawns and supervises the target process (default `elu run` in `../zinc`) over stdio NDJSON using `@portable-agents/sdk`.
-- **Bidirectional PA bridge (`src/host.ts`, `src/capabilities.ts`)**:
-  - Sends positive-ID root `call` frames with scoped `imports` declarations and `chunk` media items to the target.
-  - Receives `chunk` outputs (ordered `emit: true` user-facing content and private `application/vnd.zinc.accepted+json` durable-acceptance frames) and `end` completions.
-  - Serves negative-ID capability `call` frames (`to: [parentCallId, capabilityName]`) back from the target after OPA policy checks.
-- **External sync (`src/sync.ts`)**: Sole owner of the `sync(source, destination, cursor)` SQLite table (`node:sqlite`), advancing cursors only after durable acceptance (`application/vnd.zinc.accepted+json`) or clean completion.
-- **Policy enforcement (`src/policy.ts`)**: Pluggable `Policy` interface with an OPA HTTP client (`OpaPolicy`) and a local fallback (`AllowAllPolicy` / `DenyByDefaultPolicy`).
-- **Discord adapter (`src/discord.ts`, `src/format.ts`)**: Gateway v10 WebSocket consumer, code-fence-aware 2,000-character message splitter, attachment uploader, and ordered reply delivery.
-- **Credentials (`src/credentials/mod.ts`)**: Reads connector configuration and credentials from environment variables.
+Install `agc` natively as a single executable with Deno:
+
+```bash
+git clone https://github.com/darkhorseprojects/agent-connector.git
+cd agent-connector
+deno task install
+```
 
 ## Quick Start
 
-With `elu` on your `PATH` and `zinc/` alongside `agent-connector/` (Zinc fetches and builds `:sqlite` and `:pa` automatically from its `pkg.elu`):
+Connect a Discord bot (validates the token, stores it in `<os-data-dir>/agc/credentials.json`, and prints the invite URL):
 
 ```bash
-export DISCORD_BOT_TOKEN="..."
-export ZINC_DB_PATH="./zinc.db"
-export AGC_SYNC_DB_PATH="./agc-sync.db"
-export AGC_TARGET_CMD="elu run --db ./zinc.db"
-export AGC_TARGET_CWD="../zinc"
-
-cd agent-connector
-deno task start
+agc connect
 ```
 
-### Optional Environment Variables
+Run a single PA agent directly (for example an agent installed in `~/.agents/my-agent`):
 
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `DISCORD_BOT_TOKEN` | (required for Discord) | Bot token for Discord Gateway & REST |
-| `DISCORD_ALLOWED_CHANNELS` | `""` (all) | Comma-separated Discord channel IDs |
-| `AGC_TARGET_CMD` | `elu run` (with `AGC_TARGET_CWD=../zinc`) | Space-separated target command |
-| `AGC_SYNC_DB_PATH` | `./agc-sync.db` | SQLite database path for external sync cursors |
-| `OPA_URL` | `""` (disabled) | OPA decision endpoint (e.g. `http://127.0.0.1:8181/v1/data/agc/allow`) |
-| `AGC_DEFAULT_POLICY` | `allow` | Fallback when `OPA_URL` is unset (`allow` or `deny`) |
-| `AGC_RESTART_DELAY_MS` | `2000` | Delay before restarting an exited target process |
+```bash
+agc run --id my-agent --cwd ~/.agents/my-agent -- elu run
+```
+
+Or configure multiple targets, routes, and OPA policy in `<os-data-dir>/agc/config.json` and run:
+
+```bash
+agc run
+```
+
+```json
+{
+  "opa_url": "http://127.0.0.1:8181",
+  "default_target": "my-agent",
+  "targets": {
+    "my-agent": {
+      "command": ["elu", "run"],
+      "cwd": "/home/user/.agents/my-agent",
+      "stop_ms": 5000
+    }
+  },
+  "routes": {
+    "channels": {},
+    "guilds": {},
+    "members": {}
+  }
+}
+```
+
+## Sync & Data Directory
+
+`agc` stores its SQLite sync cursor database (`sync.db`), `config.json`, and `credentials.json` in the OS-native application data directory:
+
+- **Linux**: `${XDG_DATA_HOME:-~/.local/share}/agc/`
+- **macOS**: `~/Library/Application Support/agc/`
+- **Windows**: `%LOCALAPPDATA%\agc\`
+
+Override with `AGC_DATA_DIR` (or `AGC_SYNC_DB_PATH` for the sync DB alone).
+
+## Capabilities
+
+Offered to child processes over PA reverse-calls (`to: [parentId, name]`):
+
+- `time/now`, `http/fetch`
+- `discord/send`, `discord/react`, `discord/history`, `discord/thread`
+- `peer:<targetId>` (cross-agent PA calls when multiple targets are configured)

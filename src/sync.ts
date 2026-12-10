@@ -1,3 +1,4 @@
+import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 export const SYNC_SCHEMA_SQL = `
@@ -19,8 +20,12 @@ export type SyncRow = {
 
 export class SyncStore {
   private readonly db: DatabaseSync;
+  private readonly locks = new Map<string, Promise<void>>();
 
   constructor(dbPath: string) {
+    if (dbPath !== ":memory:") {
+      Deno.mkdirSync(dirname(dbPath), { recursive: true });
+    }
     this.db = new DatabaseSync(dbPath);
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec(SYNC_SCHEMA_SQL);
@@ -49,6 +54,25 @@ export class SyncStore {
       "SELECT source, destination, cursor, updated_at FROM sync ORDER BY updated_at DESC",
     );
     return stmt.all() as SyncRow[];
+  }
+
+  // Serialize sync/admission operations per (source, destination) pair.
+  withLock<T>(source: string, destination: string, fn: () => Promise<T>): Promise<T> {
+    const key = `${source}\0${destination}`;
+    const prev = this.locks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((r) => {
+      release = r;
+    });
+    const chained = prev.then(() => next);
+    this.locks.set(key, chained);
+
+    return prev.then(fn).finally(() => {
+      release();
+      if (this.locks.get(key) === chained) {
+        this.locks.delete(key);
+      }
+    });
   }
 
   close(): void {

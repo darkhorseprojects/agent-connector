@@ -5,8 +5,7 @@ Their own license terms apply.
 
 ## Portable Agents SDK
 
-- Package: `@darkhorseprojects/portable-agents`
-- Source: sibling checkout selected at build time (package version 0.2.0)
+- Package: `@portable-agents/sdk`
 - License: AGPL-3.0-only
 - Source: https://github.com/darkhorseprojects/portable-agents
 

@@ -1,65 +1,230 @@
-import { CapabilityRegistry, registerDefaultCapabilities } from "./capabilities.ts";
-import { EnvCredentials, splitCommand } from "./credentials/mod.ts";
+import manifest from "../deno.json" with { type: "json" };
+import {
+  CapabilityRegistry,
+  registerDefaultCapabilities,
+  registerDiscordCapabilities,
+} from "./capabilities.ts";
+import { loadConfigFile, singleTargetConfig, type AgcConfig } from "./config.ts";
+import {
+  discordInviteUrl,
+  LocalCredentialStore,
+  readSecret,
+  splitCommand,
+  validateDiscordToken,
+} from "./credentials/mod.ts";
 import { DiscordAdapter } from "./discord.ts";
 import { AgentHost } from "./host.ts";
+import { defaultSyncDbPath } from "./paths.ts";
 import { createPolicy } from "./policy.ts";
 import { SyncStore } from "./sync.ts";
 
+const USAGE = `Usage:
+  agc connect                                             Save & validate Discord bot token
+  agc login <name>                                        Save a named secret/API key
+  agc run [--config <file>]                               Run targets from config.json
+  agc run [--id <dest>] [--cwd <dir>] -- <command...>     Run a single target directly
+  agc [--version | --help]
+
+State and credentials live in <os-data-dir>/agc/ (override with AGC_DATA_DIR).
+Target command can also be supplied via AGC_TARGET_CMD, AGC_TARGET_CWD, AGC_TARGET_ID.`;
+
+type ParsedRun = {
+  subcmd: "run";
+  config?: string;
+  id?: string;
+  cwd?: string;
+  cmd: string[];
+};
+
+type ParsedCli =
+  | { subcmd: "help" }
+  | { subcmd: "version" }
+  | { subcmd: "connect" }
+  | { subcmd: "login"; name: string }
+  | ParsedRun;
+
+function parseCli(args: string[]): ParsedCli {
+  if (args.length === 0) return { subcmd: "run", cmd: [] };
+  const first = args[0];
+  if (first === "--help" || first === "-h" || first === "help") return { subcmd: "help" };
+  if (first === "--version" || first === "-V") return { subcmd: "version" };
+  if (first === "connect") return { subcmd: "connect" };
+  if (first === "login") {
+    if (!args[1]) throw new Error("usage: agc login <name>");
+    return { subcmd: "login", name: args[1] };
+  }
+
+  let i = first === "run" ? 1 : 0;
+  let config: string | undefined;
+  let id: string | undefined;
+  let cwd: string | undefined;
+  let cmd: string[] = [];
+
+  while (i < args.length) {
+    const a = args[i];
+    if (a === "--") {
+      cmd = args.slice(i + 1);
+      break;
+    } else if (a === "--config" && i + 1 < args.length) {
+      config = args[i + 1];
+      i += 2;
+    } else if (a === "--id" && i + 1 < args.length) {
+      id = args[i + 1];
+      i += 2;
+    } else if (a === "--cwd" && i + 1 < args.length) {
+      cwd = args[i + 1];
+      i += 2;
+    } else {
+      cmd = args.slice(i);
+      break;
+    }
+  }
+  return { subcmd: "run", config, id, cwd, cmd };
+}
+
+function resolveConfig(parsed: ParsedRun, creds: LocalCredentialStore): AgcConfig {
+  if (parsed.cmd.length > 0) {
+    const allowedRaw = creds.get("DISCORD_ALLOWED_CHANNELS") ?? "";
+    const allowed = allowedRaw.split(",").map((s) => s.trim()).filter(Boolean);
+    return singleTargetConfig({
+      id: parsed.id ?? creds.get("AGC_TARGET_ID"),
+      cwd: parsed.cwd ?? creds.get("AGC_TARGET_CWD"),
+      command: parsed.cmd,
+      opaUrl: creds.get("OPA_URL"),
+      defaultPolicy: creds.get("AGC_DEFAULT_POLICY"),
+      restartDelayMs: Number(creds.get("AGC_RESTART_DELAY_MS") ?? "2000") || 2000,
+      allowedChannels: allowed.length > 0 ? allowed : undefined,
+    });
+  }
+
+  const fromFile = loadConfigFile(parsed.config);
+  if (fromFile) return fromFile;
+
+  const envCmd = splitCommand(creds.get("AGC_TARGET_CMD") ?? "");
+  if (envCmd.length > 0) {
+    const allowedRaw = creds.get("DISCORD_ALLOWED_CHANNELS") ?? "";
+    const allowed = allowedRaw.split(",").map((s) => s.trim()).filter(Boolean);
+    return singleTargetConfig({
+      id: parsed.id ?? creds.get("AGC_TARGET_ID"),
+      cwd: parsed.cwd ?? creds.get("AGC_TARGET_CWD"),
+      command: envCmd,
+      opaUrl: creds.get("OPA_URL"),
+      defaultPolicy: creds.get("AGC_DEFAULT_POLICY"),
+      restartDelayMs: Number(creds.get("AGC_RESTART_DELAY_MS") ?? "2000") || 2000,
+      allowedChannels: allowed.length > 0 ? allowed : undefined,
+    });
+  }
+
+  throw new Error("missing target command or config.json\n\n" + USAGE);
+}
+
 async function main(): Promise<void> {
-  const creds = new EnvCredentials();
+  const parsed = parseCli(Deno.args);
+  if (parsed.subcmd === "help") {
+    console.log(USAGE);
+    return;
+  }
+  if (parsed.subcmd === "version") {
+    console.log(manifest.version);
+    return;
+  }
 
-  const targetCmdRaw = creds.get("AGC_TARGET_CMD") ?? "elu run";
-  const targetCwd = creds.get("AGC_TARGET_CWD") ?? "../zinc";
-  const targetCmd = splitCommand(targetCmdRaw);
-  const syncDbPath = creds.get("AGC_SYNC_DB_PATH") ?? "./agc-sync.db";
-  const restartDelayMs = Number(creds.get("AGC_RESTART_DELAY_MS") ?? "2000");
+  const creds = new LocalCredentialStore();
 
-  const policy = createPolicy(
-    creds.get("OPA_URL"),
-    creds.get("AGC_DEFAULT_POLICY") ?? "allow",
-  );
+  if (parsed.subcmd === "connect") {
+    const token = await readSecret("Discord bot token");
+    const identity = await validateDiscordToken(token);
+    creds.set("DISCORD_BOT_TOKEN", token);
+    console.log(`Connected as ${identity.botName} (${identity.bot})`);
+    console.log(`Invite URL: ${discordInviteUrl(identity.application)}`);
+    return;
+  }
+
+  if (parsed.subcmd === "login") {
+    const secret = await readSecret(`${parsed.name} secret`);
+    creds.set(parsed.name, secret);
+    console.log(`Saved credential '${parsed.name}'.`);
+    return;
+  }
+
+  const cfg = resolveConfig(parsed, creds);
+  const syncDbPath = creds.get("AGC_SYNC_DB_PATH") ?? defaultSyncDbPath();
+  const sync = new SyncStore(syncDbPath);
+
+  const policy = createPolicy({
+    opaUrl: cfg.opa_url ?? creds.get("OPA_URL"),
+    defaultMode: cfg.default_policy ?? creds.get("AGC_DEFAULT_POLICY") ?? "allow",
+    defaultTarget: cfg.default_target,
+    routes: cfg.routes,
+  });
 
   const capabilities = new CapabilityRegistry();
   registerDefaultCapabilities(capabilities);
 
-  const sync = new SyncStore(syncDbPath);
-  const host = new AgentHost({
-    command: targetCmd,
-    cwd: targetCwd,
-    capabilities,
-    policy,
-    restartDelayMs: Number.isFinite(restartDelayMs) ? restartDelayMs : 2000,
-  });
-
-  host.start();
-  console.log(`[agc] started target: ${targetCmd.join(" ")}`);
-
-  let discord: DiscordAdapter | null = null;
   const discordToken = creds.get("DISCORD_BOT_TOKEN");
   if (discordToken) {
-    const allowedRaw = creds.get("DISCORD_ALLOWED_CHANNELS") ?? "";
-    const allowedChannels = new Set(
-      allowedRaw
-        .split(",")
-        .map((s) => s.trim())
-        .filter((s) => s.length > 0),
-    );
+    registerDiscordCapabilities(capabilities, discordToken);
+  }
+
+  const hosts = new Map<string, AgentHost>();
+  for (const target of Object.values(cfg.targets)) {
+    const host = new AgentHost({
+      id: target.id,
+      command: target.command,
+      cwd: target.cwd,
+      env: target.env,
+      allowedImports: target.imports,
+      capabilities,
+      policy,
+      stopMs: target.stop_ms,
+      restartDelayMs: target.restart_delay_ms,
+    });
+    hosts.set(target.id, host);
+  }
+
+  // Register peer-agent capabilities (peer:<targetId>) so targets can call authorized peers over PA.
+  for (const [peerId, peerHost] of hosts.entries()) {
+    capabilities.register({
+      name: `peer:${peerId}`,
+      doc: `Invoke peer agent '${peerId}' over Portable Agents.`,
+      handler: (value, ctx) =>
+        peerHost.call({
+          value,
+          actor: ctx.actor,
+          channel: ctx.channel,
+          guild: ctx.guild,
+        }),
+    });
+  }
+
+  for (const host of hosts.values()) {
+    host.start();
+    console.log(`[agc] started target (${host.id}): ${host.opts.command.join(" ")}`);
+  }
+  console.log(`[agc] sync store: ${syncDbPath}`);
+
+  let discord: DiscordAdapter | null = null;
+  if (discordToken) {
+    const allowedChannels = cfg.allowed_channels && cfg.allowed_channels.length > 0
+      ? new Set(cfg.allowed_channels)
+      : undefined;
     discord = new DiscordAdapter({
       token: discordToken,
-      host,
+      hosts,
+      policy,
       sync,
       allowedChannels,
     });
     discord.start();
-    console.log("[agc] Discord Gateway adapter connected");
+    console.log("[agc] Discord Gateway adapter started");
   } else {
-    console.log("[agc] DISCORD_BOT_TOKEN not set; running host supervisor without Discord adapter");
+    console.log("[agc] DISCORD_BOT_TOKEN not set; run 'agc connect' to enable Discord");
   }
 
   const shutdown = async () => {
     console.log("[agc] shutting down...");
     discord?.stop();
-    await host.stop();
+    await Promise.all([...hosts.values()].map((h) => h.stop()));
     sync.close();
     Deno.exit(0);
   };
@@ -67,10 +232,12 @@ async function main(): Promise<void> {
   Deno.addSignalListener("SIGINT", () => void shutdown());
   Deno.addSignalListener("SIGTERM", () => void shutdown());
 
-  // Keep process alive until signal.
   await new Promise<void>(() => {});
 }
 
 if (import.meta.main) {
-  await main();
+  main().catch((err) => {
+    console.error(`agc: ${err instanceof Error ? err.message : String(err)}`);
+    Deno.exit(1);
+  });
 }

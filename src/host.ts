@@ -3,11 +3,14 @@ import {
   Assembler,
   chunkMedia,
   encode,
+  formatError,
   frames,
+  isDiagnostic,
   type AcceptedPayload,
   type CompletedItem,
-  type Declaration,
+  type Diagnostic,
   type Frame,
+  type FrameError,
   type Json,
   type Media,
 } from "@portable-agents/sdk";
@@ -20,9 +23,40 @@ export type CallMediaInput = {
   bytes: Uint8Array;
 };
 
+export type CommandOptionSpec = {
+  name: string;
+  type: "string" | "integer" | "boolean";
+  description: string;
+};
+
+export type CommandSpec = {
+  name: string;
+  description: string;
+  options?: CommandOptionSpec[];
+};
+
+export type AgentDescription = {
+  name: string;
+  version?: string;
+  commands: CommandSpec[];
+};
+
+export class PaCallError extends Error {
+  readonly diagnostic?: Diagnostic;
+
+  constructor(readonly frameError: FrameError) {
+    super(formatError(frameError));
+    this.name = "PaCallError";
+    if (isDiagnostic(frameError)) {
+      this.diagnostic = frameError;
+    }
+  }
+}
+
 export type ActiveCallHooks = {
   actor?: string;
   channel?: string;
+  guild?: string;
   allowedCapabilities: Set<string>;
   onAccepted?: (payload: AcceptedPayload) => void | Promise<void>;
   onEmit?: (item: CompletedItem) => void | Promise<void>;
@@ -32,11 +66,14 @@ export type ActiveCallHooks = {
 };
 
 export type HostOptions = {
+  id: string;
   command: string[];
   cwd?: string;
   env?: Record<string, string>;
+  allowedImports?: string[];
   capabilities: CapabilityRegistry;
   policy: Policy;
+  stopMs?: number;
   restartDelayMs?: number;
 };
 
@@ -51,7 +88,11 @@ export class AgentHost {
   private readonly assembler = new Assembler();
   private stopping = false;
 
-  constructor(private readonly opts: HostOptions) {}
+  constructor(readonly opts: HostOptions) {}
+
+  get id(): string {
+    return this.opts.id;
+  }
 
   start(): void {
     this.stopping = false;
@@ -74,33 +115,69 @@ export class AgentHost {
       try {
         child.kill("SIGTERM");
       } catch {
-        // process may already have exited
+        // already exited
+      }
+      const stopMs = this.opts.stopMs ?? 5000;
+      const timer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // already exited
+        }
+      }, stopMs);
+      try {
+        await child.status;
+      } catch {
+        // ignore
+      } finally {
+        clearTimeout(timer);
       }
     }
     this.failAllCalls(new Error("agent host stopped"));
   }
 
+  async describe(timeoutMs = 5000): Promise<AgentDescription | null> {
+    try {
+      const res = await Promise.race([
+        this.call({ value: { op: "describe" }, imports: {} }),
+        new Promise<never>((_, rej) => setTimeout(() => rej(new Error("describe timeout")), timeoutMs)),
+      ]);
+      if (!res || typeof res !== "object" || Array.isArray(res)) return null;
+      const obj = res as Record<string, unknown>;
+      const commands = Array.isArray(obj.commands) ? obj.commands as CommandSpec[] : [];
+      return {
+        name: typeof obj.name === "string" ? obj.name : this.opts.id,
+        version: typeof obj.version === "string" ? obj.version : undefined,
+        commands,
+      };
+    } catch {
+      return null;
+    }
+  }
+
   async call(params: {
     value?: Json;
-    imports?: Record<string, Declaration>;
+    imports?: Record<string, string>;
     chunks?: CallMediaInput[];
     actor?: string;
     channel?: string;
+    guild?: string;
     onAccepted?: (payload: AcceptedPayload) => void | Promise<void>;
     onEmit?: (item: CompletedItem) => void | Promise<void>;
     onPrivateChunk?: (item: CompletedItem) => void | Promise<void>;
   }): Promise<Json | undefined> {
     if (!this.writer) {
-      throw new Error("target agent process is not running");
+      throw new Error(`target agent '${this.opts.id}' is not running`);
     }
     const id = this.nextCallId++;
-    const imports = params.imports ?? this.opts.capabilities.declarations();
+    const imports = params.imports ?? this.opts.capabilities.declarations(this.opts.allowedImports);
     const allowedCapabilities = new Set(Object.keys(imports));
 
     const resultPromise = new Promise<Json | undefined>((resolve, reject) => {
       this.activeCalls.set(id, {
         actor: params.actor,
         channel: params.channel,
+        guild: params.guild,
         allowedCapabilities,
         onAccepted: params.onAccepted,
         onEmit: params.onEmit,
@@ -131,7 +208,7 @@ export class AgentHost {
 
   private spawnProcess(): void {
     if (this.opts.command.length === 0) {
-      throw new Error("AGC_TARGET_CMD must not be empty");
+      throw new Error("target command must not be empty");
     }
     const [cmd, ...args] = this.opts.command;
     const command = new Deno.Command(cmd, {
@@ -158,11 +235,11 @@ export class AgentHost {
       this.writer = null;
     }
     this.failAllCalls(
-      new Error(`target process exited (code=${status.code}, signal=${status.signal ?? "none"})`),
+      new Error(`target '${this.opts.id}' exited (code=${status.code}, signal=${status.signal ?? "none"})`),
     );
     if (!this.stopping) {
       const delay = this.opts.restartDelayMs ?? 2000;
-      console.error(`[agc] target exited with code ${status.code}; restarting in ${delay}ms`);
+      console.error(`[agc] target '${this.opts.id}' exited with code ${status.code}; restarting in ${delay}ms`);
       setTimeout(() => {
         if (!this.stopping) this.spawnProcess();
       }, delay);
@@ -175,13 +252,12 @@ export class AgentHost {
         await this.handleFrame(frame);
       }
     } catch (err) {
-      console.error("[agc] target stdout read error:", err);
+      console.error(`[agc] target '${this.opts.id}' stdout read error:`, err);
     }
   }
 
   private async handleFrame(frame: Frame): Promise<void> {
     if (frame.type === "call") {
-      // Child -> host capability call (negative id, with `to: [parentId, capName]`).
       void this.handleCapabilityCall(frame);
       return;
     }
@@ -212,7 +288,7 @@ export class AgentHost {
       if (!active) return;
       this.activeCalls.delete(frame.id);
       if (frame.error !== undefined) {
-        active.reject(new Error(frame.error));
+        active.reject(new PaCallError(frame.error));
       } else {
         active.resolve(frame.value);
       }
@@ -224,7 +300,7 @@ export class AgentHost {
       await this.sendFrame({
         type: "end",
         id: frame.id,
-        error: "child capability call missing required `to: [parentCallId, capabilityName]`",
+        error: { code: "InvalidCall", message: "child capability call missing required to: [parentCallId, name]" },
       });
       return;
     }
@@ -234,7 +310,7 @@ export class AgentHost {
       await this.sendFrame({
         type: "end",
         id: frame.id,
-        error: `parent call ${parentCallId} is not active`,
+        error: { code: "InactiveParent", message: `parent call ${parentCallId} is not active` },
       });
       return;
     }
@@ -242,7 +318,7 @@ export class AgentHost {
       await this.sendFrame({
         type: "end",
         id: frame.id,
-        error: `capability not imported on call ${parentCallId}: ${capName}`,
+        error: { code: "Unauthorized", message: `capability not imported on call ${parentCallId}: ${capName}` },
       });
       return;
     }
@@ -254,8 +330,10 @@ export class AgentHost {
         {
           parentCallId,
           callId: frame.id,
+          target: this.opts.id,
           actor: parent.actor,
           channel: parent.channel,
+          guild: parent.guild,
           emitChunk: async (media, bytes, item) => {
             for (const chFrame of chunkMedia(frame.id, media, bytes, item)) {
               await this.sendFrame(chFrame);
@@ -274,7 +352,7 @@ export class AgentHost {
       await this.sendFrame({
         type: "end",
         id: frame.id,
-        error: msg,
+        error: { code: "CapabilityError", message: msg },
       });
     }
   }
@@ -282,9 +360,7 @@ export class AgentHost {
   private sendFrame(frame: Frame): Promise<void> {
     const encoded = encode(frame);
     const task = this.writeQueue.then(async () => {
-      if (!this.writer) {
-        throw new Error("cannot write frame: target stdin closed");
-      }
+      if (!this.writer) throw new Error("cannot write frame: target stdin closed");
       await this.writer.write(encoded);
     });
     this.writeQueue = task.catch(() => {});

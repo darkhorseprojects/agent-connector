@@ -1,6 +1,7 @@
-import type { CompletedItem } from "@portable-agents/sdk";
+import type { CompletedItem, Json } from "@portable-agents/sdk";
 import { extensionForMime, splitDiscordMessage } from "./format.ts";
-import type { AgentHost, CallMediaInput } from "./host.ts";
+import { PaCallError, type AgentDescription, type AgentHost, type CallMediaInput, type CommandSpec } from "./host.ts";
+import type { Policy } from "./policy.ts";
 import type { SyncStore } from "./sync.ts";
 
 const DISCORD_API = "https://discord.com/api/v10";
@@ -8,6 +9,7 @@ const DISCORD_GATEWAY = "wss://gateway.discord.gg/?v=10&encoding=json";
 
 // GUILDS (1<<0) | GUILD_MESSAGES (1<<9) | DIRECT_MESSAGES (1<<12) | MESSAGE_CONTENT (1<<15)
 const DEFAULT_INTENTS = (1 << 0) | (1 << 9) | (1 << 12) | (1 << 15);
+const MAX_REPLY_MAP = 1000;
 
 type DiscordAttachment = {
   id: string;
@@ -23,20 +25,33 @@ type DiscordMessage = {
   guild_id?: string;
   content: string;
   timestamp: string;
-  author: {
-    id: string;
-    username: string;
-    bot?: boolean;
-  };
+  author: { id: string; username: string; bot?: boolean };
+  member?: { roles?: string[] };
+  mentions?: Array<{ id: string }>;
   attachments?: DiscordAttachment[];
+};
+
+type DiscordInteraction = {
+  id: string;
+  type: number;
+  token: string;
+  application_id: string;
+  channel_id?: string;
+  guild_id?: string;
+  member?: { user: { id: string; username: string }; roles?: string[] };
+  user?: { id: string; username: string };
+  data?: {
+    name: string;
+    options?: Array<{ name: string; value: string | number | boolean }>;
+  };
 };
 
 export type DiscordAdapterOptions = {
   token: string;
-  host: AgentHost;
+  hosts: Map<string, AgentHost>;
+  policy: Policy;
   sync: SyncStore;
   allowedChannels?: Set<string>;
-  destinationId?: string;
 };
 
 const utf8Decoder = new TextDecoder("utf-8", { fatal: false });
@@ -45,12 +60,15 @@ export class DiscordAdapter {
   private ws: WebSocket | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private seq: number | null = null;
+  private sessionId: string | null = null;
+  private resumeUrl: string | null = null;
+  private botUserId: string | null = null;
+  private applicationId: string | null = null;
   private stopped = false;
-  private readonly destination: string;
+  private readonly itemReplyMap = new Map<string, string>();
+  private commandsRegistered = false;
 
-  constructor(private readonly opts: DiscordAdapterOptions) {
-    this.destination = opts.destinationId ?? "zinc";
-  }
+  constructor(private readonly opts: DiscordAdapterOptions) {}
 
   start(): void {
     this.stopped = false;
@@ -69,8 +87,24 @@ export class DiscordAdapter {
     }
   }
 
+  private rememberItem(item: string, discordMessageId: string): void {
+    if (!item) return;
+    if (this.itemReplyMap.has(item)) this.itemReplyMap.delete(item);
+    this.itemReplyMap.set(item, discordMessageId);
+    if (this.itemReplyMap.size > MAX_REPLY_MAP) {
+      const oldest = this.itemReplyMap.keys().next().value;
+      if (oldest !== undefined) this.itemReplyMap.delete(oldest);
+    }
+  }
+
+  private resolveReply(reply: string | undefined, fallback: string): string {
+    if (!reply) return fallback;
+    return this.itemReplyMap.get(reply) ?? reply;
+  }
+
   private connect(): void {
-    const ws = new WebSocket(DISCORD_GATEWAY);
+    const url = this.resumeUrl ?? DISCORD_GATEWAY;
+    const ws = new WebSocket(url);
     this.ws = ws;
 
     ws.onmessage = (ev) => {
@@ -80,20 +114,52 @@ export class DiscordAdapter {
         t?: string | null;
         d?: unknown;
       };
-      if (typeof payload.s === "number") {
-        this.seq = payload.s;
-      }
+      if (typeof payload.s === "number") this.seq = payload.s;
 
       if (payload.op === 10) {
         const d = payload.d as { heartbeat_interval: number };
         this.startHeartbeat(d.heartbeat_interval);
-        this.identify();
+        if (this.sessionId && this.seq !== null) {
+          this.sendGateway({
+            op: 6,
+            d: { token: this.opts.token, session_id: this.sessionId, seq: this.seq },
+          });
+        } else {
+          this.identify();
+        }
       } else if (payload.op === 1) {
         this.sendGateway({ op: 1, d: this.seq });
-      } else if (payload.op === 7 || payload.op === 9) {
+      } else if (payload.op === 7) {
         ws.close(4000, "reconnect");
-      } else if (payload.op === 0 && payload.t === "MESSAGE_CREATE") {
-        void this.onMessageCreate(payload.d as DiscordMessage);
+      } else if (payload.op === 9) {
+        // Invalid session: clear resume state unless resumable
+        if (!payload.d) {
+          this.sessionId = null;
+          this.resumeUrl = null;
+          this.seq = null;
+        }
+        ws.close(4000, "invalid session");
+      } else if (payload.op === 0) {
+        if (payload.t === "READY") {
+          const d = payload.d as {
+            session_id: string;
+            resume_gateway_url?: string;
+            user: { id: string; username: string };
+            application?: { id: string };
+          };
+          this.sessionId = d.session_id;
+          this.resumeUrl = d.resume_gateway_url
+            ? `${d.resume_gateway_url.replace(/\/$/, "")}/?v=10&encoding=json`
+            : null;
+          this.botUserId = d.user.id;
+          this.applicationId = d.application?.id ?? null;
+          console.log(`[discord] ready as ${d.user.username} (${d.user.id})`);
+          void this.onReady();
+        } else if (payload.t === "MESSAGE_CREATE") {
+          void this.onMessageCreate(payload.d as DiscordMessage);
+        } else if (payload.t === "INTERACTION_CREATE") {
+          void this.onInteractionCreate(payload.d as DiscordInteraction);
+        }
       }
     };
 
@@ -140,22 +206,124 @@ export class DiscordAdapter {
     }
   }
 
+  private async onReady(): Promise<void> {
+    if (!this.commandsRegistered && this.applicationId) {
+      this.commandsRegistered = true;
+      await this.discoverAndRegisterCommands(this.applicationId);
+    }
+    await this.catchUpTrackedChannels();
+  }
+
+  private async discoverAndRegisterCommands(appId: string): Promise<void> {
+    const descriptions: AgentDescription[] = [];
+    for (const host of this.opts.hosts.values()) {
+      const desc = await host.describe();
+      if (desc) descriptions.push(desc);
+    }
+    const byName = new Map<string, CommandSpec>();
+    for (const desc of descriptions) {
+      for (const cmd of desc.commands) {
+        if (!byName.has(cmd.name)) byName.set(cmd.name, cmd);
+      }
+    }
+    if (byName.size === 0) return;
+
+    const typeMap: Record<string, number> = { string: 3, integer: 4, boolean: 5 };
+    const defs = [...byName.values()].map((cmd) => ({
+      name: cmd.name,
+      description: cmd.description.slice(0, 100),
+      contexts: [0, 1, 2],
+      options: (cmd.options ?? []).slice(0, 25).map((opt) => ({
+        type: typeMap[opt.type] ?? 3,
+        name: opt.name,
+        description: opt.description.slice(0, 100),
+      })),
+    }));
+
+    const res = await fetch(`${DISCORD_API}/applications/${appId}/commands`, {
+      method: "PUT",
+      headers: {
+        authorization: `Bot ${this.opts.token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(defs),
+    });
+    if (res.ok) {
+      console.log(`[discord] registered ${defs.length} slash command(s): ${defs.map((d) => "/" + d.name).join(", ")}`);
+    } else {
+      console.error(`[discord] slash command registration failed (${res.status}): ${await res.text()}`);
+    }
+  }
+
+  private async catchUpTrackedChannels(): Promise<void> {
+    const rows = this.opts.sync.listAll();
+    for (const row of rows) {
+      if (!row.source.startsWith("discord:channel:")) continue;
+      const channelId = row.source.slice("discord:channel:".length);
+      const host = this.opts.hosts.get(row.destination);
+      if (!host) continue;
+      if (this.opts.allowedChannels && this.opts.allowedChannels.size > 0 && !this.opts.allowedChannels.has(channelId)) {
+        continue;
+      }
+      await this.opts.sync.withLock(row.source, row.destination, async () => {
+        const cursor = this.opts.sync.getCursor(row.source, row.destination);
+        if (!cursor) return;
+        const res = await fetch(`${DISCORD_API}/channels/${channelId}/messages?after=${cursor}&limit=50`, {
+          headers: { authorization: `Bot ${this.opts.token}` },
+        });
+        if (!res.ok) return;
+        const missed = (await res.json() as DiscordMessage[])
+          .filter((m) => !m.author.bot && BigInt(m.id) > BigInt(cursor))
+          .sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1));
+        for (const m of missed) {
+          await this.deliverToHost(host, row.source, m, true);
+        }
+      });
+    }
+  }
+
   private async onMessageCreate(msg: DiscordMessage): Promise<void> {
     if (msg.author.bot) return;
-    if (
-      this.opts.allowedChannels &&
-      this.opts.allowedChannels.size > 0 &&
-      !this.opts.allowedChannels.has(msg.channel_id)
-    ) {
+    if (this.opts.allowedChannels && this.opts.allowedChannels.size > 0 && !this.opts.allowedChannels.has(msg.channel_id)) {
       return;
     }
 
     const sourceKey = `discord:channel:${msg.channel_id}`;
-    const prevCursor = this.opts.sync.getCursor(sourceKey, this.destination);
-    if (prevCursor && BigInt(msg.id) <= BigInt(prevCursor)) {
+    const mentioned = Boolean(
+      this.botUserId && msg.mentions?.some((u) => u.id === this.botUserId),
+    );
+    const route = await this.opts.policy.dispatch({
+      source: sourceKey,
+      channel: msg.channel_id,
+      guild: msg.guild_id ?? null,
+      author: {
+        id: msg.author.id,
+        username: msg.author.username,
+        roles: msg.member?.roles,
+      },
+      dm: !msg.guild_id,
+      mentioned,
+    });
+    if (!route.target) return;
+    const host = this.opts.hosts.get(route.target);
+    if (!host) {
+      console.error(`[discord] routed to unknown target '${route.target}'`);
       return;
     }
 
+    await this.opts.sync.withLock(sourceKey, host.id, async () => {
+      const prevCursor = this.opts.sync.getCursor(sourceKey, host.id);
+      if (prevCursor && BigInt(msg.id) <= BigInt(prevCursor)) return;
+      await this.deliverToHost(host, sourceKey, msg, false);
+    });
+  }
+
+  private async deliverToHost(
+    host: AgentHost,
+    sourceKey: string,
+    msg: DiscordMessage,
+    admitOnly: boolean,
+  ): Promise<void> {
     const chunks: CallMediaInput[] = [];
     if (msg.attachments) {
       for (const att of msg.attachments) {
@@ -163,36 +331,36 @@ export class DiscordAdapter {
         try {
           const res = await fetch(att.url);
           if (!res.ok) continue;
-          const bytes = new Uint8Array(await res.arrayBuffer());
           chunks.push({
             item: att.filename,
-            media: {
-              mime: att.content_type ?? "application/octet-stream",
-              disposition: "attachment",
-            },
-            bytes,
+            media: { mime: att.content_type ?? "application/octet-stream", disposition: "attachment" },
+            bytes: new Uint8Array(await res.arrayBuffer()),
           });
         } catch (err) {
-          console.error(`[discord] failed downloading attachment ${att.filename}:`, err);
+          console.error(`[discord] attachment download failed (${att.filename}):`, err);
         }
       }
     }
 
+    const stopTyping = admitOnly ? () => {} : this.startTyping(msg.channel_id);
     let accepted = false;
     let deliveryQueue = Promise.resolve();
 
     try {
-      await this.opts.host.call({
+      await host.call({
         actor: msg.author.id,
         channel: msg.channel_id,
+        guild: msg.guild_id,
         value: {
+          ...(admitOnly ? { admit_only: true } : {}),
+          destination: {
+            authority: msg.guild_id ? `discord:${msg.guild_id}` : "discord:dm",
+            conversation: msg.channel_id,
+          },
           channel: msg.channel_id,
           guild: msg.guild_id ?? null,
           message_id: msg.id,
-          author: {
-            id: msg.author.id,
-            username: msg.author.username,
-          },
+          author: { id: msg.author.id, username: msg.author.username },
           text: msg.content,
           timestamp: msg.timestamp,
         },
@@ -200,7 +368,7 @@ export class DiscordAdapter {
         onAccepted: (payload) => {
           if (payload.durable) {
             accepted = true;
-            this.opts.sync.setCursor(sourceKey, this.destination, msg.id);
+            this.opts.sync.setCursor(sourceKey, host.id, msg.id);
           }
         },
         onEmit: (item) => {
@@ -212,11 +380,119 @@ export class DiscordAdapter {
       });
       await deliveryQueue;
       if (!accepted) {
-        this.opts.sync.setCursor(sourceKey, this.destination, msg.id);
+        this.opts.sync.setCursor(sourceKey, host.id, msg.id);
       }
     } catch (err) {
-      console.error(`[discord] call failed for message ${msg.id}:`, err);
+      if (!admitOnly) {
+        const rendered = this.renderError(err);
+        await this.postMessage(msg.channel_id, rendered, msg.id);
+      } else {
+        console.error(`[discord] catch-up admit failed for ${msg.id}:`, err);
+      }
+    } finally {
+      stopTyping();
     }
+  }
+
+  private async onInteractionCreate(inter: DiscordInteraction): Promise<void> {
+    if (inter.type !== 2 || !inter.data) return;
+    const channelId = inter.channel_id ?? "dm";
+    const user = inter.member?.user ?? inter.user;
+    if (!user) return;
+
+    // Acknowledge immediately with deferred reply (type 5)
+    await fetch(`${DISCORD_API}/interactions/${inter.id}/${inter.token}/callback`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ type: 5 }),
+    });
+
+    const sourceKey = `discord:channel:${channelId}`;
+    const route = await this.opts.policy.dispatch({
+      source: sourceKey,
+      channel: channelId,
+      guild: inter.guild_id ?? null,
+      author: { id: user.id, username: user.username, roles: inter.member?.roles },
+      dm: !inter.guild_id,
+      mentioned: true,
+      command: inter.data.name,
+    });
+    const host = route.target ? this.opts.hosts.get(route.target) : undefined;
+    if (!host) {
+      await this.editInteractionReply(inter, route.reason ?? "No authorized agent target for this channel.");
+      return;
+    }
+
+    const args: Record<string, Json> = {
+      op: inter.data.name,
+      destination: {
+        authority: inter.guild_id ? `discord:${inter.guild_id}` : "discord:dm",
+        conversation: channelId,
+      },
+      channel: channelId,
+      guild: inter.guild_id ?? null,
+    };
+    for (const opt of inter.data.options ?? []) {
+      args[opt.name] = opt.value;
+    }
+
+    const emitted: string[] = [];
+    try {
+      const val = await host.call({
+        actor: user.id,
+        channel: channelId,
+        guild: inter.guild_id,
+        value: args,
+        onEmit: (item) => {
+          if (item.media.mime.startsWith("text/")) {
+            emitted.push(utf8Decoder.decode(item.bytes));
+          }
+        },
+      });
+      const text = emitted.length > 0
+        ? emitted.join("\n\n")
+        : (typeof val === "string" ? val : JSON.stringify(val ?? "ok"));
+      await this.editInteractionReply(inter, text);
+    } catch (err) {
+      await this.editInteractionReply(inter, this.renderError(err));
+    }
+  }
+
+  private async editInteractionReply(inter: DiscordInteraction, content: string): Promise<void> {
+    const parts = splitDiscordMessage(content);
+    const first = parts[0] ?? "(empty response)";
+    await fetch(`${DISCORD_API}/webhooks/${inter.application_id}/${inter.token}/messages/@original`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ content: first }),
+    });
+    for (let i = 1; i < parts.length; i++) {
+      await fetch(`${DISCORD_API}/webhooks/${inter.application_id}/${inter.token}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ content: parts[i] }),
+      });
+    }
+  }
+
+  private renderError(err: unknown): string {
+    if (err instanceof PaCallError && err.diagnostic) {
+      return `**[${err.diagnostic.code}]** ${err.diagnostic.message}`;
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    return `**Error:** ${msg}`;
+  }
+
+  private startTyping(channelId: string): () => void {
+    const fire = () => {
+      void fetch(`${DISCORD_API}/channels/${channelId}/typing`, {
+        method: "POST",
+        headers: { authorization: `Bot ${this.opts.token}` },
+      }).catch(() => {});
+    };
+    fire();
+    const timer = setInterval(fire, 8000);
+    return () => clearInterval(timer);
   }
 
   private async deliverItem(
@@ -224,31 +500,30 @@ export class DiscordAdapter {
     item: CompletedItem,
     fallbackReplyId: string,
   ): Promise<void> {
-    const replyTo = item.media.reply ?? fallbackReplyId;
-    if (
-      item.media.disposition === "inline" &&
-      item.media.mime.startsWith("text/")
-    ) {
+    const replyTo = this.resolveReply(item.media.reply, fallbackReplyId);
+    const disposition = item.media.disposition ?? "inline";
+    if (disposition === "inline" && item.media.mime.startsWith("text/")) {
       const text = utf8Decoder.decode(item.bytes);
       const parts = splitDiscordMessage(text);
       for (let i = 0; i < parts.length; i++) {
-        await this.postMessage(channelId, parts[i], i === 0 ? replyTo : undefined);
+        const postedId = await this.postMessage(channelId, parts[i], i === 0 ? replyTo : undefined);
+        if (i === 0 && postedId) this.rememberItem(item.item, postedId);
       }
       return;
     }
 
-    const filename =
-      item.item && item.item.length > 0
-        ? item.item
-        : `output.${extensionForMime(item.media.mime)}`;
-    await this.postAttachment(channelId, filename, item.media.mime, item.bytes, replyTo);
+    const filename = item.item && item.item.length > 0
+      ? item.item
+      : `output.${extensionForMime(item.media.mime)}`;
+    const postedId = await this.postAttachment(channelId, filename, item.media.mime, item.bytes, replyTo);
+    if (postedId) this.rememberItem(item.item, postedId);
   }
 
   private async postMessage(
     channelId: string,
     content: string,
     replyTo?: string,
-  ): Promise<void> {
+  ): Promise<string | null> {
     const body: Record<string, unknown> = { content };
     if (replyTo) {
       body.message_reference = { message_id: replyTo, fail_if_not_exists: false };
@@ -263,7 +538,10 @@ export class DiscordAdapter {
     });
     if (!res.ok) {
       console.error(`[discord] POST message failed (${res.status}): ${await res.text()}`);
+      return null;
     }
+    const posted = await res.json() as { id?: string };
+    return posted.id ?? null;
   }
 
   private async postAttachment(
@@ -272,7 +550,7 @@ export class DiscordAdapter {
     mime: string,
     bytes: Uint8Array,
     replyTo?: string,
-  ): Promise<void> {
+  ): Promise<string | null> {
     const form = new FormData();
     const payload: Record<string, unknown> = {};
     if (replyTo) {
@@ -289,6 +567,9 @@ export class DiscordAdapter {
     });
     if (!res.ok) {
       console.error(`[discord] POST attachment failed (${res.status}): ${await res.text()}`);
+      return null;
     }
+    const posted = await res.json() as { id?: string };
+    return posted.id ?? null;
   }
 }

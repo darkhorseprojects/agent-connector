@@ -1,6 +1,6 @@
 {
   "version": "5",
   "remote": {
-    "https://raw.githubusercontent.com/darkhorseprojects/portable-agents/32dbcdc16313de005f42684740d63d7217845a9f/sdk/mod.ts": "c063590c3d0a5e538a6df5fc6b2e2c49e3714d1696cfabadf48b5b86ec299bff"
+    "https://raw.githubusercontent.com/darkhorseprojects/portable-agents/48f714a1d1e1cd7243d2b4e5bd1ac8829d4b8451/sdk/mod.ts": "c4b14031c5cbee63cafc24e6e88c9e5d20053ef7249a7e66525782c1aa5c66e5"
   }
 }
