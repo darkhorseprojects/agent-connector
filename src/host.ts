@@ -1,314 +1,301 @@
 import {
-  AgentDescription,
-  type LiveAgent,
-  openAgent,
-  type Output,
-  Prepared,
-  type Schema,
-} from "@darkhorseprojects/portable-agents";
-import { API } from "@discordjs/core/http-only";
-import { REST } from "@discordjs/rest";
-import { setTimeout } from "node:timers/promises";
-import { isDeepStrictEqual } from "node:util";
-import { z } from "zod";
-import { context, type Decision, type Settings, type Source } from "./config.ts";
-import { trace } from "./process.ts";
-import { Policy } from "./policy.ts";
-import { loadCredential } from "./credentials/discord.ts";
-import { webBindings, webRequest } from "./imports/web.ts";
-import { discord, discordBindings } from "./imports/discord.ts";
+  ACCEPTED_MIME,
+  Assembler,
+  chunkMedia,
+  encode,
+  frames,
+  type AcceptedPayload,
+  type CompletedItem,
+  type Declaration,
+  type Frame,
+  type Json,
+  type Media,
+} from "@portable-agents/sdk";
+import type { CapabilityRegistry } from "./capabilities.ts";
+import type { Policy } from "./policy.ts";
 
-type Hosted = { settings: Settings; client: LiveAgent };
-type Binding = { documentation: string; invoke: (params: unknown, signal: AbortSignal) => Promise<unknown> };
+export type CallMediaInput = {
+  item?: string;
+  media: Media;
+  bytes: Uint8Array;
+};
 
-export class Host {
-  readonly #agents = new Map<string, Hosted>();
-  readonly #apis = new Map<string, API>();
-  readonly #stop = new AbortController();
-  constructor(readonly policy: Policy) {}
-  get signal() {
-    return this.#stop.signal;
+export type ActiveCallHooks = {
+  actor?: string;
+  channel?: string;
+  allowedCapabilities: Set<string>;
+  onAccepted?: (payload: AcceptedPayload) => void | Promise<void>;
+  onEmit?: (item: CompletedItem) => void | Promise<void>;
+  onPrivateChunk?: (item: CompletedItem) => void | Promise<void>;
+  resolve: (value: Json | undefined) => void;
+  reject: (err: Error) => void;
+};
+
+export type HostOptions = {
+  command: string[];
+  cwd?: string;
+  env?: Record<string, string>;
+  capabilities: CapabilityRegistry;
+  policy: Policy;
+  restartDelayMs?: number;
+};
+
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
+
+export class AgentHost {
+  private child: Deno.ChildProcess | null = null;
+  private writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
+  private writeQueue: Promise<void> = Promise.resolve();
+  private nextCallId = 1;
+  private readonly activeCalls = new Map<number, ActiveCallHooks>();
+  private readonly assembler = new Assembler();
+  private stopping = false;
+
+  constructor(private readonly opts: HostOptions) {}
+
+  start(): void {
+    this.stopping = false;
+    this.spawnProcess();
   }
-  open(settings: Settings) {
-    this.signal.throwIfAborted();
-    const existing = this.#agents.get(settings.handle);
-    if (existing) {
-      if (!isDeepStrictEqual(existing.settings.janet, settings.janet)) {
-        throw new Error("Conflicting runtime for the same agent handle");
-      }
-      return existing;
-    }
-    const client = openAgent(settings.handle, settings.janet);
-    trace("agent-open", { handle: settings.handle, directory: settings.janet.directory });
-    const hosted = { settings, client };
-    this.#agents.set(settings.handle, hosted);
-    void client.closed.then(() => this.#agents.delete(settings.handle));
-    return hosted;
-  }
-  async api(handle: string) {
-    const credential = await loadCredential(handle);
-    let api = this.#apis.get(credential.application);
-    if (!api) {
-      api = new API(new REST({ version: "10", retries: 0 }));
-      this.#apis.set(credential.application, api);
-    }
-    api.rest.setToken(credential.token);
-    return api;
-  }
-  async authorize(
-    decision: Decision,
-    source: Source,
-    operation: Readonly<Record<string, unknown>>,
-    signal: AbortSignal,
-  ) {
-    signal.throwIfAborted();
-    let current = source;
-    if (source.platform === "discord") {
-      const credential = await loadCredential(source.connector!);
-      if (credential.application !== source.resource.application) throw new Error("Discord application changed");
-      if (source.resource.guild) {
-        const member = await (await this.api(source.connector!)).guilds.getMember(
-          source.resource.guild,
-          source.subject.handle.slice("discord:user:".length),
-          { signal },
-        );
-        current = { ...source, subject: { ...source.subject, roles: member.roles } };
-      }
-    }
-    await this.policy.authorize(decision, current, operation, signal);
-  }
-  async describe(settings: Settings) {
-    const started = performance.now();
-    const discovery = AgentDescription.parse(
-      await this.open(settings).client.call(
-        settings.handle,
-        "describe",
-        settings.config,
-        () => Promise.reject(new Error("Discovery cannot invoke imports")),
-        this.signal,
-      ),
-    );
-    trace("describe", {
-      handle: settings.handle,
-      ms: Math.round(performance.now() - started),
-      commands: discovery.commands.length,
-    });
-    const discord = settings.imports.discord;
-    const options = Object.fromEntries(
-      (typeof discord === "object" && "options" in discord ? discord.options : []).map((path) => {
-        let field: Schema | boolean | undefined = discovery.configSchema;
-        for (const name of path.split(".")) {
-          if (
-            !["__proto__", "prototype", "constructor"].includes(name) && field && typeof field === "object" &&
-            field.type === "object" && field.properties &&
-            Object.hasOwn(field.properties, name)
-          ) field = field.properties[name];
-          else throw new Error(`Unknown config path: ${path}`);
-        }
-        if (
-          !field || typeof field !== "object" ||
-          (field.type !== "integer" && field.type !== "boolean" && field.type !== "string")
-        ) {
-          throw new Error(`Unsupported Discord option: ${path}`);
-        }
-        return [path, { ...field, type: field.type }] as const;
-      }),
-    );
-    return { ...discovery, options };
-  }
-  activate(settings: Settings, policy: string) {
-    return this.open(settings).client.call(
-      settings.handle,
-      "activate",
-      [settings.config, policy],
-      () => Promise.reject(new Error("Activation cannot invoke imports")),
-      this.signal,
-    );
-  }
-  async call(decision: Decision, source: Source, kind: string, method: string, params: unknown, signal: AbortSignal) {
-    const started = performance.now();
-    await this.authorize(decision, source, { kind }, signal);
-    try {
-      return await this.open(decision.settings).client.call(
-        source.subject.handle,
-        method,
-        params,
-        () => Promise.reject(new Error(`${method} cannot invoke imports`)),
-        signal,
-      );
-    } finally {
-      trace("agent-call", { handle: decision.settings.handle, method, ms: Math.round(performance.now() - started) });
-    }
-  }
-  async invoke(
-    decision: Decision,
-    source: Source,
-    input: Uint8Array,
-    emit?: (output: Output, signal: AbortSignal) => Promise<void> | void,
-    signal: AbortSignal = this.signal,
-    chain: readonly string[] = [],
-  ): Promise<unknown> {
-    let settings = decision.settings;
-    const started = performance.now();
-    if (chain.includes(settings.handle)) throw new Error("Agent invocation would form a cycle");
-    const hosted = this.open(settings);
-    const active = AbortSignal.any([
-      this.signal,
-      signal,
-      ...(settings.limits.invocation_ms ? [AbortSignal.timeout(settings.limits.invocation_ms)] : []),
-    ]);
-    if (source.platform === "agent" && (await this.describe(settings)).methods.includes("prepare")) {
-      const prepared = Prepared.parse(
-        await this.call(decision, source, "configure", "prepare", [
-          settings.config,
-          context(source, decision.policy),
-          {
-            key: source.event.id,
-            at: new Date().toISOString(),
-            text: new TextDecoder("utf-8", { fatal: true }).decode(input),
-            policy: decision.policy,
-          },
-        ], active),
-      );
-      settings = { ...settings, config: prepared.config };
-      decision = { ...decision, settings };
-      input = new TextEncoder().encode(JSON.stringify(prepared.input));
-    }
-    await this.authorize(decision, source, { kind: "invoke" }, active);
-    const bindings = new Map<string, Binding>();
-    for (const provider of ["exa", "tinyfish"] as const) {
-      if (settings.imports[provider] !== true) continue;
-      for (const [method, documentation] of Object.entries(webBindings[provider])) {
-        bindings.set(method, {
-          documentation,
-          invoke: (params, signal) =>
-            webRequest(
-              provider,
-              method.endsWith("/search") ? "search" : "fetch",
-              params,
-              settings.limits,
-              signal,
-            ),
-        });
-      }
-    }
-    if (settings.imports.discord) {
-      for (const [method, documentation] of Object.entries(discordBindings)) {
-        bindings.set(method, {
-          documentation,
-          invoke: async (params, signal) =>
-            discord(
-              await this.api(settings.handle),
-              method.slice("discord/".length),
-              params,
-              source.resource.channel,
-              signal,
-            ),
-        });
-      }
-    }
-    for (const [alias, peer] of Object.entries(settings.imports)) {
-      if (typeof peer === "boolean" || !("policy" in peer)) continue;
-      bindings.set(`${alias}/invoke`, {
-        documentation: peer.documentation,
-        invoke: async (params, signal) => {
-          const input = z.string().parse(params);
-          const source: Source = {
-            platform: "agent",
-            connector: null,
-            subject: { handle: settings.handle, roles: [] },
-            resource: {
-              application: null,
-              channel: null,
-              parent: null,
-              guild: null,
-              conversation: crypto.randomUUID(),
-            },
-            event: { id: crypto.randomUUID(), dm: false, mentioned: false, command: null },
-            requested_policy: peer.policy,
-          };
-          const decision = await this.policy.select(source, signal);
-          if (!decision || decision.policy !== peer.policy) {
-            throw new Error("Peer policy does not authorize this agent");
-          }
-          return await this.invoke(
-            decision,
-            source,
-            new TextEncoder().encode(input),
-            undefined,
-            signal,
-            [...chain, settings.handle],
-          );
-        },
-      });
-    }
-    if (emit) {
-      bindings.set("output", {
-        documentation:
-          '(output {:type "text/plain" :data bytes :final true}) sends a chunk. Optional id and reply name published items. Wait for acknowledgement before continuing.',
-        invoke: async (params, signal) => {
-          await emit(params as Output, signal);
-          return null;
-        },
-      });
-    }
-    const stopTyping = new AbortController();
-    const typing = async () => {
-      if (source.platform !== "discord" || source.event.command && source.event.command.name !== "agent") return;
-      const signal = AbortSignal.any([active, stopTyping.signal]);
+
+  async stop(): Promise<void> {
+    this.stopping = true;
+    const child = this.child;
+    this.child = null;
+    if (this.writer) {
       try {
-        await setTimeout(700, undefined, { signal });
-        while (!signal.aborted) {
-          const channel = source.resource.channel!;
-          await this.authorize(decision, source, { kind: "typing", channel }, signal);
-          await (await this.api(source.connector!)).channels.showTyping(channel, { signal });
-          await setTimeout(8000, undefined, { signal });
-        }
-      } catch (error) {
-        if (!signal.aborted) console.error(error);
+        await this.writer.close();
+      } catch {
+        // ignore close errors on shutdown
       }
-    };
-    const indicator = typing();
-    try {
-      const value = await hosted.client.invoke(
-        source.subject.handle,
-        input,
-        settings.config,
-        Object.fromEntries([...bindings].map(([name, binding]) => [name, binding.documentation])),
-        async (call, connection) => {
-          const binding = bindings.get(call.method);
-          if (!binding) throw new Error("Import is not granted");
-          const signal = AbortSignal.any([active, connection]);
-          const provider = call.method.split("/")[0];
-          const channel = provider === "discord"
-            ? z.record(z.string(), z.unknown()).parse(call.params).channel ?? source.resource.channel
-            : source.resource.channel;
-          await this.authorize(decision, source, {
-            kind: call.method === "output" ? "output" : "import",
-            provider,
-            method: call.method,
-            channel,
-            params: call.method === "output"
-              ? { ...call.params as Output, data: (call.params as Output).data.toBase64() }
-              : call.params,
-          }, signal);
-          return await binding.invoke(call.params, signal);
-        },
-        active,
-      );
-      trace("invoke", {
-        handle: settings.handle,
-        bytes: input.length,
-        ms: Math.round(performance.now() - started),
+      this.writer = null;
+    }
+    if (child) {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // process may already have exited
+      }
+    }
+    this.failAllCalls(new Error("agent host stopped"));
+  }
+
+  async call(params: {
+    value?: Json;
+    imports?: Record<string, Declaration>;
+    chunks?: CallMediaInput[];
+    actor?: string;
+    channel?: string;
+    onAccepted?: (payload: AcceptedPayload) => void | Promise<void>;
+    onEmit?: (item: CompletedItem) => void | Promise<void>;
+    onPrivateChunk?: (item: CompletedItem) => void | Promise<void>;
+  }): Promise<Json | undefined> {
+    if (!this.writer) {
+      throw new Error("target agent process is not running");
+    }
+    const id = this.nextCallId++;
+    const imports = params.imports ?? this.opts.capabilities.declarations();
+    const allowedCapabilities = new Set(Object.keys(imports));
+
+    const resultPromise = new Promise<Json | undefined>((resolve, reject) => {
+      this.activeCalls.set(id, {
+        actor: params.actor,
+        channel: params.channel,
+        allowedCapabilities,
+        onAccepted: params.onAccepted,
+        onEmit: params.onEmit,
+        onPrivateChunk: params.onPrivateChunk,
+        resolve,
+        reject,
       });
-      return value;
-    } finally {
-      stopTyping.abort();
-      await indicator;
+    });
+
+    const callFrame: Frame = {
+      type: "call",
+      id,
+      ...(params.value !== undefined ? { value: params.value } : {}),
+      ...(Object.keys(imports).length > 0 ? { imports } : {}),
+    };
+    await this.sendFrame(callFrame);
+
+    if (params.chunks) {
+      for (const ch of params.chunks) {
+        for (const frame of chunkMedia(id, ch.media, ch.bytes, ch.item)) {
+          await this.sendFrame(frame);
+        }
+      }
+    }
+
+    return await resultPromise;
+  }
+
+  private spawnProcess(): void {
+    if (this.opts.command.length === 0) {
+      throw new Error("AGC_TARGET_CMD must not be empty");
+    }
+    const [cmd, ...args] = this.opts.command;
+    const command = new Deno.Command(cmd, {
+      args,
+      cwd: this.opts.cwd,
+      env: this.opts.env,
+      stdin: "piped",
+      stdout: "piped",
+      stderr: "inherit",
+    });
+
+    const child = command.spawn();
+    this.child = child;
+    this.writer = child.stdin.getWriter();
+
+    void this.readLoop(child);
+    void this.watchExit(child);
+  }
+
+  private async watchExit(child: Deno.ChildProcess): Promise<void> {
+    const status = await child.status;
+    if (this.child === child) {
+      this.child = null;
+      this.writer = null;
+    }
+    this.failAllCalls(
+      new Error(`target process exited (code=${status.code}, signal=${status.signal ?? "none"})`),
+    );
+    if (!this.stopping) {
+      const delay = this.opts.restartDelayMs ?? 2000;
+      console.error(`[agc] target exited with code ${status.code}; restarting in ${delay}ms`);
+      setTimeout(() => {
+        if (!this.stopping) this.spawnProcess();
+      }, delay);
     }
   }
-  async [Symbol.asyncDispose]() {
-    this.#stop.abort();
-    await Promise.all([...this.#agents.values()].map(({ client, settings }) => client.close(settings.limits.stop_ms)));
+
+  private async readLoop(child: Deno.ChildProcess): Promise<void> {
+    try {
+      for await (const frame of frames(child.stdout)) {
+        await this.handleFrame(frame);
+      }
+    } catch (err) {
+      console.error("[agc] target stdout read error:", err);
+    }
+  }
+
+  private async handleFrame(frame: Frame): Promise<void> {
+    if (frame.type === "call") {
+      // Child -> host capability call (negative id, with `to: [parentId, capName]`).
+      void this.handleCapabilityCall(frame);
+      return;
+    }
+
+    if (frame.type === "chunk") {
+      const completed = this.assembler.push(frame);
+      if (!completed) return;
+
+      const active = this.activeCalls.get(completed.id);
+      if (!active) return;
+
+      if (completed.media.emit) {
+        if (active.onEmit) await active.onEmit(completed);
+      } else if (completed.media.mime === ACCEPTED_MIME) {
+        if (active.onAccepted) {
+          const payload = JSON.parse(utf8Decoder.decode(completed.bytes)) as AcceptedPayload;
+          await active.onAccepted(payload);
+        }
+      } else if (active.onPrivateChunk) {
+        await active.onPrivateChunk(completed);
+      }
+      return;
+    }
+
+    if (frame.type === "end") {
+      this.assembler.dropCall(frame.id);
+      const active = this.activeCalls.get(frame.id);
+      if (!active) return;
+      this.activeCalls.delete(frame.id);
+      if (frame.error !== undefined) {
+        active.reject(new Error(frame.error));
+      } else {
+        active.resolve(frame.value);
+      }
+    }
+  }
+
+  private async handleCapabilityCall(frame: Extract<Frame, { type: "call" }>): Promise<void> {
+    if (!frame.to) {
+      await this.sendFrame({
+        type: "end",
+        id: frame.id,
+        error: "child capability call missing required `to: [parentCallId, capabilityName]`",
+      });
+      return;
+    }
+    const [parentCallId, capName] = frame.to;
+    const parent = this.activeCalls.get(parentCallId);
+    if (!parent) {
+      await this.sendFrame({
+        type: "end",
+        id: frame.id,
+        error: `parent call ${parentCallId} is not active`,
+      });
+      return;
+    }
+    if (!parent.allowedCapabilities.has(capName)) {
+      await this.sendFrame({
+        type: "end",
+        id: frame.id,
+        error: `capability not imported on call ${parentCallId}: ${capName}`,
+      });
+      return;
+    }
+
+    try {
+      const value = await this.opts.capabilities.invoke(
+        capName,
+        frame.value,
+        {
+          parentCallId,
+          callId: frame.id,
+          actor: parent.actor,
+          channel: parent.channel,
+          emitChunk: async (media, bytes, item) => {
+            for (const chFrame of chunkMedia(frame.id, media, bytes, item)) {
+              await this.sendFrame(chFrame);
+            }
+          },
+        },
+        this.opts.policy,
+      );
+      await this.sendFrame({
+        type: "end",
+        id: frame.id,
+        ...(value !== undefined ? { value } : {}),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await this.sendFrame({
+        type: "end",
+        id: frame.id,
+        error: msg,
+      });
+    }
+  }
+
+  private sendFrame(frame: Frame): Promise<void> {
+    const encoded = encode(frame);
+    const task = this.writeQueue.then(async () => {
+      if (!this.writer) {
+        throw new Error("cannot write frame: target stdin closed");
+      }
+      await this.writer.write(encoded);
+    });
+    this.writeQueue = task.catch(() => {});
+    return task;
+  }
+
+  private failAllCalls(err: Error): void {
+    for (const [id, active] of this.activeCalls.entries()) {
+      this.assembler.dropCall(id);
+      active.reject(err);
+    }
+    this.activeCalls.clear();
   }
 }

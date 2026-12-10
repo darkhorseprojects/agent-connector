@@ -1,7 +1,2 @@
-/target
-/bin
-*.log
-.env*
-.DS_Store
-
-/dist
+/agc-sync.db
+/agc-sync.db-*
